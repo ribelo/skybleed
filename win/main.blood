@@ -1,0 +1,367 @@
+/// Headless native Windows 11 CLI & MCP server for `DesktopWin`.
+namespace skybleed_win
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] is "--help" | "-h" {
+        return print_line(cli_help(), 0)
+    }
+    if args[0] is "--version" | "-V" {
+        return print_line("skybleed_win 0.1.0", 0)
+    }
+    provide { WinDesktopSys, WinTransport.Live, DesktopWin } {
+        match args[0] {
+            "targets" => run_targets()
+            "look" => run_look(args)
+            "act" => run_act(args)
+            "handoff" => run_handoff(args)
+            "conformance" => run_conformance(parse_opt_arg(args, "--target").map { move v => TargetId { value: v } })
+            "smoke" => run_smoke(parse_opt_arg(args, "--target").map { move v => TargetId { value: v } })
+            "bench" => run_bench(parse_opt_arg(args, "--target").map { move v => TargetId { value: v } })
+            "mcp" => run_mcp()
+            other => {
+                std.sys.Stdio.eprintln("skybleed_win: unknown command '$other'\n\n${cli_help()}")
+                2
+            }
+        }
+    }
+}
+
+priv fn cli_help() -> str {
+    """
+    usage: skybleed_win COMMAND [OPTIONS]
+
+      targets
+      look [--target ID] [--image] [--out PATH.png]
+      act [--target ID] --events JSON [--basis TOKEN] [--guard none|whole] [--settle-ms N]
+      handoff [--target ID] --reason TEXT
+      conformance [--target ID]
+      smoke [--target ID]
+      bench [--target ID]
+      mcp
+    """
+}
+
+priv fn parse_opt_arg(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 1..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn pick_target(given: Option<TargetId>) -> TargetId needs { Desktop } fails { DesktopError } {
+    if given is .Some(t) {
+        return t.clone()
+    }
+    let targets = Desktop.targets()?
+    if targets.is_empty() {
+        fail .NotFound { detail: "no monitor or window found" }
+    }
+    let focused_win = targets.find_index({ t => t.focused && t.id.value.starts_with("hwnd:") })
+    let idx = focused_win ?? targets.find_index({ t => t.focused }) ?? 0
+    targets[idx].id.clone()
+}
+
+priv fn run_targets() -> u8 needs { std.sys.Stdio, Desktop } {
+    let listed = Desktop.targets() catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    print_line(std.json.encode(WinTargetsResult { caps: Desktop.caps(), targets: listed }), 0)
+}
+
+priv fn run_look(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } {
+    let given = parse_opt_arg(args, "--target").map { move v => TargetId { value: v } }
+    let include_image = has_flag(args, "--image")
+    let out_path = parse_opt_arg(args, "--out")
+    let target = pick_target(given) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let frame = Desktop.capture(target, true) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let hash = std.enc.hex_str(std.hash.blake3(frame.rgba))
+    let png_b64: Option<str> = if include_image || out_path is .Some(_) {
+        let png = encode_frame_png(frame) catch {
+            e => {
+                std.sys.Stdio.eprintln("skybleed_win: $e")
+                return 1
+            }
+        }
+        if out_path is .Some(path) {
+            std.sys.Fs.write(path, png) catch {
+                e => {
+                    std.sys.Stdio.eprintln("skybleed_win: cannot write '$path': ${e.kind.message()}")
+                    return 1
+                }
+            }
+        }
+        if include_image { .Some(std.enc.base64_str(png, .Standard)) } else { .None }
+    } else {
+        .None
+    }
+    let res = WinLookResult {
+        target,
+        token: frame.token,
+        width: frame.width,
+        height: frame.height,
+        blake3_hex: hash,
+        image_png_base64: png_b64,
+    }
+    print_line(std.json.encode(res), 0)
+}
+
+priv fn run_act(args: [str]) -> u8 needs { std.sys.Stdio, Desktop } {
+    let .Some(raw_events) = parse_opt_arg(args, "--events") else {
+        std.sys.Stdio.eprintln("skybleed_win: missing --events JSON")
+        return 2
+    }
+    let events: Vec<DesktopEvent> = std.json.decode<Vec<DesktopEvent>>(raw_events) catch {
+        bad => {
+            std.sys.Stdio.eprintln("skybleed_win: invalid --events JSON: ${bad.format()}")
+            return 2
+        }
+    }
+    let guard: InputGuard = match parse_opt_arg(args, "--guard") ?? "none" {
+        "none" => .None
+        "whole" => .WholeTarget
+        other => {
+            std.sys.Stdio.eprintln("skybleed_win: --guard must be none or whole, not '$other'")
+            return 2
+        }
+    }
+    let settle_ms: u64 = match parse_opt_arg(args, "--settle-ms") {
+        .Some(v) => std.num.parse_u64(v) catch {
+            _ => {
+                std.sys.Stdio.eprintln("skybleed_win: invalid --settle-ms '$v'")
+                return 2
+            }
+        }
+        .None => 0
+    }
+    let given = parse_opt_arg(args, "--target").map { move v => TargetId { value: v } }
+    let target = pick_target(given) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let basis = match parse_opt_arg(args, "--basis") {
+        .Some(opaque) => FrameToken { opaque }
+        .None => {
+            if !(guard is .None) {
+                std.sys.Stdio.eprintln("skybleed_win: --basis TOKEN is required when --guard is not none")
+                return 2
+            }
+            (Desktop.capture(target, true) catch {
+                e => {
+                    std.sys.Stdio.eprintln("skybleed_win: $e")
+                    return 1
+                }
+            }).token
+        }
+    }
+    let outcome = Desktop.act(target, basis, events, guard) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let settled: Option<Settled> = if settle_ms > 0 && outcome is .Applied { now, .. } {
+        .Some(Desktop.settle(target, now, settle_ms, 2500, []) catch {
+            e => {
+                std.sys.Stdio.eprintln("skybleed_win: $e")
+                return 1
+            }
+        })
+    } else {
+        .None
+    }
+    let ok = outcome is .Applied { .. }
+    print_line(std.json.encode(WinActResult { target, outcome, settled }), if ok { 0 } else { 1 })
+}
+
+priv fn run_handoff(args: [str]) -> u8 needs { std.sys.Stdio, Desktop } {
+    let .Some(reason) = parse_opt_arg(args, "--reason") else {
+        std.sys.Stdio.eprintln("skybleed_win: missing --reason TEXT")
+        return 2
+    }
+    let given = parse_opt_arg(args, "--target").map { move v => TargetId { value: v } }
+    let target = pick_target(given) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let handed_off = Desktop.handoff(target, reason) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    print_line(std.json.encode(WinHandoffResult { target, handed_off, reason }), if handed_off { 0 } else { 1 })
+}
+
+priv fn run_mcp() -> u8 needs { std.sys.Stdio, Desktop } {
+    run_mcp_stdio() catch {
+        mcp.Error { message, .. } | mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("skybleed_win: mcp: $message")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run_conformance(given: Option<TargetId>) -> u8 needs { std.sys.Stdio, Desktop } {
+    let target = pick_target(given) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    verify_desktop_conformance(target) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: conformance failed on '${target.value}': $e")
+            return 1
+        }
+    }
+    print_line("'${target.value}' conforms", 0)
+}
+
+/// Live Windows 11 smoke test: capture target -> click center -> type "skybleed-win-ok" -> settle -> verify pixel diff.
+priv fn run_smoke(given: Option<TargetId>) -> u8 needs { std.sys.Stdio, Desktop } {
+    let target = pick_target(given) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let before = Desktop.capture(target, true) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: capture failed: $e")
+            return 1
+        }
+    }
+    let cx = (before.width / 2).to_f64()
+    let cy = (before.height / 2).to_f64()
+    let events: Vec<DesktopEvent> = [
+        .Click { x: cx, y: cy },
+        .Type { text: "skybleed-win-ok" },
+    ]
+    let outcome = Desktop.act(target, before.token, events, .None) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: act failed: $e")
+            return 1
+        }
+    }
+    let .Applied { applied, now, .. } = outcome else {
+        std.sys.Stdio.eprintln("skybleed_win: unexpected outcome: $outcome")
+        return 1
+    }
+    let settled = Desktop.settle(target, before.token, 120, 2000, []) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: settle failed: $e")
+            return 1
+        }
+    }
+    let after = Desktop.capture(target, true) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: second capture failed: $e")
+            return 1
+        }
+    }
+    let changed_pixels: u64 = 0
+    if before.rgba.len() == after.rgba.len() {
+        let pixels = before.rgba.len() / 4
+        for i in 0..pixels {
+            let off = i * 4
+            if before.rgba[off] != after.rgba[off]
+                || before.rgba[off + 1] != after.rgba[off + 1]
+                || before.rgba[off + 2] != after.rgba[off + 2]
+            {
+                changed_pixels += 1
+            }
+        }
+    }
+    let status = print_line(
+        "smoke ok: target='${target.value}' size=${before.width}x${before.height} applied=$applied quiet=${settled.quiet} changed_rects=${settled.changed_rects.len()} changed_pixels=$changed_pixels token=${now.opaque}",
+        0,
+    )
+    if changed_pixels == 0 {
+        std.sys.Stdio.eprintln("skybleed_win: warning: 0 pixels changed")
+        return 1
+    }
+    status
+}
+
+/// Captures 60 frames and reports average capture latency, FPS, and DXGI vs GDI backend count.
+priv fn run_bench(given: Option<TargetId>) -> u8 needs { std.sys.Stdio, std.sys.Clock, Desktop, WinTransport } {
+    let target = pick_target(given) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let place = place_of_win_target(target) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: $e")
+            return 1
+        }
+    }
+    let _ = WinTransport.capture_rect(place.origin_x, place.origin_y, place.width, place.height) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed_win: warmup failed: $e")
+            return 1
+        }
+    }
+    let frames: u64 = 60
+    let dxgi_hits: u64 = 0
+    let dirty_total: u64 = 0
+    let start_ns = std.sys.Clock.now()
+    for _ in 0..frames {
+        let cap = WinTransport.capture_rect(place.origin_x, place.origin_y, place.width, place.height) catch {
+            e => {
+                std.sys.Stdio.eprintln("skybleed_win: capture failed: $e")
+                return 1
+            }
+        }
+        if cap.from_dxgi { dxgi_hits += 1 }
+        dirty_total += cap.dirty.len()
+    }
+    let elapsed_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000
+    let avg_us = elapsed_us / frames
+    let fps = if elapsed_us > 0 { frames * 1_000_000 / elapsed_us } else { 0 }
+    print_line(
+        "bench: target='${target.value}' size=${place.width}x${place.height} frames=$frames dxgi=$dxgi_hits/$frames dirty_rects=$dirty_total total_ms=${elapsed_us / 1000} avg_us=$avg_us fps=$fps",
+        0,
+    )
+}
+
+priv fn print_line(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out("$text\n")) {
+        .Ok(_) => status
+        .Err(e) => {
+            std.sys.Stdio.eprintln("skybleed_win: stdout error: ${e.kind.message()}")
+            1
+        }
+    }
+}

@@ -1,0 +1,223 @@
+/// Headless stdio MCP server for `DesktopWin`: `desktop_targets`, `desktop_look`, `desktop_act`, `desktop_handoff`.
+/// Zero cloud / zero API key / zero Python dependencies.
+namespace skybleed_win
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WinTargetsResult {
+    pub caps: DesktopCaps
+    pub targets: Vec<TargetInfo>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WinLookResult {
+    pub target: TargetId
+    pub token: FrameToken
+    pub width: u32
+    pub height: u32
+    pub blake3_hex: str
+    pub image_png_base64: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WinActResult {
+    pub target: TargetId
+    pub outcome: InputOutcome
+    pub settled: Option<Settled> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WinHandoffResult {
+    pub target: TargetId
+    pub handed_off: bool
+    pub reason: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTargetsArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpLookArgs {
+    target: Option<str> = .None
+    include_image: bool = false
+    include_popups: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpActArgs {
+    target: Option<str> = .None
+    basis: Option<str> = .None
+    events: Vec<DesktopEvent>
+    guard: InputGuard = .None
+    settle_quiet_ms: u64 = 0
+    settle_timeout_ms: u64 = 1500
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpHandoffArgs {
+    target: str
+    reason: str
+}
+
+priv const TARGETS_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"Target ID from desktop_targets (e.g. monitor:DISPLAY1 or hwnd:12345). Omit for focused target."},
+"include_image":{"type":"boolean","default":false,"description":"Include a PNG image of the captured frame."},
+"include_popups":{"type":"boolean","default":true}
+},"additionalProperties":false}"#
+
+priv const ACT_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"Target ID from desktop_targets (e.g. hwnd:12345 or monitor:DISPLAY1). Omit for focused window."},
+"basis":{"type":"string","description":"FrameToken opaque string from desktop_look. Required when guard is not None; omit only when guard is None."},
+"events":{"type":"array","items":{"type":"object"},"description":"Ordered externally-tagged DesktopEvent list, e.g. [{\"Click\":{\"x\":100,\"y\":200,\"button\":\"left\",\"clicks\":1}},{\"Type\":{\"text\":\"hi\"}},{\"Key\":{\"key\":\"Return\",\"mods\":[]}},{\"Move\":{\"x\":10,\"y\":20}},{\"Scroll\":{\"x\":10,\"y\":20,\"dx\":0,\"dy\":45}},{\"Drag\":{\"x1\":0,\"y1\":0,\"x2\":50,\"y2\":50}},{\"Path\":{\"points\":[{\"x\":0,\"y\":0},{\"x\":10,\"y\":10}]}}]."},
+"guard":{"description":"Externally-tagged InputGuard: \"None\", \"WholeTarget\", or {\"Region\":{\"rects\":[{\"x\":0,\"y\":0,\"width\":50,\"height\":50}],\"ignore\":[]}}."},
+"settle_quiet_ms":{"type":"integer","minimum":0,"default":0,"description":"If > 0, settle after applying events until quiet for this many ms."},
+"settle_timeout_ms":{"type":"integer","minimum":0,"default":1500}
+},"required":["events"],"additionalProperties":false}"#
+
+priv const HANDOFF_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"Target ID from desktop_targets."},
+"reason":{"type":"string","description":"Why control is handed back to the user."}
+},"required":["target","reason"],"additionalProperties":false}"#
+
+pub fn encode_frame_png(frame: DesktopFrame) -> Vec<u8> fails { DesktopError } {
+    image.png_encode(image.Image { w: frame.width, h: frame.height, pixels: frame.rgba.clone() }) catch {
+        e => fail .Protocol { detail: "cannot encode ${frame.width}x${frame.height} PNG: $e" }
+    }
+}
+
+priv fn win_desktop_look(target: TargetId, include_image: bool, include_popups: bool) -> WinLookResult
+    needs { Desktop }
+    fails { DesktopError }
+{
+    let frame = Desktop.capture(target, include_popups)?
+    let hash = std.enc.hex_str(std.hash.blake3(frame.rgba))
+    let png_b64: Option<str> = if include_image {
+        let png = encode_frame_png(frame)?
+        .Some(std.enc.base64_str(png, .Standard))
+    } else {
+        .None
+    }
+    WinLookResult {
+        target: target.clone(),
+        token: frame.token.clone(),
+        width: frame.width,
+        height: frame.height,
+        blake3_hex: hash,
+        image_png_base64: png_b64,
+    }
+}
+
+priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let targets_tool = mcp.Tool.new(
+        "desktop_targets", "List addressable Windows monitors and top-level windows with DesktopCaps.", mcp.Schema.parse(TARGETS_SCHEMA)?,
+    )
+    let look_tool = mcp.Tool.new(
+        "desktop_look", "Capture a Windows monitor or window via DXGI Desktop Duplication (RGBA8/PNG).", mcp.Schema.parse(LOOK_SCHEMA)?,
+    )
+    let act_tool = mcp.Tool.new(
+        "desktop_act", "Inject ordered mouse/keyboard DesktopEvents via Win32 SendInput with optional freshness guard and settle.", mcp.Schema.parse(ACT_SCHEMA)?,
+    )
+    let handoff_tool = mcp.Tool.new(
+        "desktop_handoff", "Hand a target back to the human user.", mcp.Schema.parse(HANDOFF_SCHEMA)?,
+    )
+    mcp.Catalog.new(tools: [
+        targets_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
+        look_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
+        act_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        handoff_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+    ])?
+}
+
+priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
+    let settings = mcp.Session.Config {
+        instructions: .Some("skybleed_win drives native Windows 11 monitors and windows via DXGI Desktop Duplication and Win32 SendInput."),
+        ..mcp.Session.Config.new("skybleed_win", "0.1.0")
+    }
+    mcp.Session.new(move settings, mcp_catalog()?)?
+}
+
+priv fn run_mcp_tool(name: str, args: str) -> mcp.Tool.Result needs { Desktop } {
+    try {
+        match name {
+            "desktop_targets" => {
+                let _: McpTargetsArgs = decode_mcp_args(args)?
+                let res = WinTargetsResult { caps: Desktop.caps(), targets: Desktop.targets()? }
+                mcp.Tool.Result.structured(res)?
+            }
+            "desktop_look" => {
+                let a: McpLookArgs = decode_mcp_args(args)?
+                let target = resolve_target(a.target)?
+                let res = win_desktop_look(target, a.include_image, a.include_popups)?
+                let png = std.mem.replace(mut res.image_png_base64, .None)
+                let out = mcp.Tool.Result.structured(res)?
+                if png is .Some(data) {
+                    out.content.push(.Image { data_base64: data, mime_type: "image/png" })
+                }
+                out
+            }
+            "desktop_act" => {
+                let a: McpActArgs = decode_mcp_args(args)?
+                let target = resolve_target(a.target)?
+                let basis = match a.basis {
+                    .Some(opaque) => FrameToken { opaque: opaque.clone() }
+                    .None => {
+                        if !(a.guard is .None) {
+                            fail DesktopError.InvalidToken { detail: "basis token is required when guard is not None" }
+                        }
+                        Desktop.capture(target, true)?.token
+                    }
+                }
+                let outcome = Desktop.act(target, basis, a.events, a.guard)?
+                let settled: Option<Settled> = if a.settle_quiet_ms > 0 && outcome is .Applied { now, .. } {
+                    .Some(Desktop.settle(target, now, a.settle_quiet_ms, a.settle_timeout_ms, [])?)
+                } else {
+                    .None
+                }
+                mcp.Tool.Result.structured(WinActResult { target, outcome, settled })?
+            }
+            "desktop_handoff" => {
+                let a: McpHandoffArgs = decode_mcp_args(args)?
+                let target = TargetId { value: a.target.clone() }
+                let handed_off = Desktop.handoff(target, a.reason)?
+                mcp.Tool.Result.structured(WinHandoffResult { target, handed_off, reason: a.reason })?
+            }
+            _ => mcp.Tool.Result.error("unknown tool '$name'")
+        }
+    } catch {
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message.clone())
+        e => mcp.Tool.Result.error("$e")
+    }
+}
+
+priv fn decode_mcp_args<A: std.Json>(args: str) -> A fails { DesktopError } {
+    std.json.decode<A>(args) catch { bad => fail .Protocol { detail: bad.format() } }
+}
+
+priv fn resolve_target(given: Option<str>) -> TargetId needs { Desktop } fails { DesktopError } {
+    if given is .Some(id) && !id.is_empty() {
+        return TargetId { value: id.clone() }
+    }
+    let targets = Desktop.targets()?
+    if targets.is_empty() {
+        fail .NotFound { detail: "no monitor or window found" }
+    }
+    let focused_win = targets.find_index({ t => t.focused && t.id.value.starts_with("hwnd:") })
+    let idx = focused_win ?? targets.find_index({ t => t.focused }) ?? 0
+    targets[idx].id.clone()
+}
+
+pub fn run_mcp_stdio() needs { std.sys.Stdio, Desktop } fails { mcp.Error, mcp.stdio.Error } {
+    let session = mcp_session()?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if move event is .CallTool(call) {
+            let result = run_mcp_tool(call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, move result)
+        }
+    }
+}

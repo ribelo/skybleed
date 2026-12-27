@@ -1,0 +1,52 @@
+/// Exact `service Desktop` conformance suite from `skybleed/desktop_conformance.blood`.
+namespace skybleed_win
+
+pub fn verify_desktop_conformance(target: TargetId) needs { Desktop } fails { DesktopError } {
+    let caps = Desktop.caps()
+    conform(caps.max_concurrent_targets >= 1, "max_concurrent_targets is 0")?
+    let listed = Desktop.targets()?
+    conform(listed.any(|t| t.id == target && t.width > 0 && t.height > 0), "targets() does not list the target with a size")?
+
+    let frame = Desktop.capture(target, true)?
+    conform(!frame.token.opaque.is_empty(), "capture gave an empty token")?
+    conform(frame.width > 0 && frame.height > 0, "capture gave a frame without a size")?
+    conform(frame.rgba.len() == frame.width.to_u64() * frame.height.to_u64() * 4, "capture gave not 4 bytes a pixel")?
+    let events: Vec<DesktopEvent> = [.Move { x: (frame.width / 2).to_f64(), y: (frame.height / 2).to_f64() }]
+
+    let unknown = TargetId { value: "${std.text.join([t.id.value.clone() for t in listed], "-")}-unknown" }
+    conform((try Desktop.capture(unknown, true)) is .Err(.NotFound { .. }), "capture of an unknown target is not NotFound")?
+    conform((try Desktop.settle(unknown, frame.token, 50, 500, [])) is .Err(.NotFound { .. }), "settle of an unknown target is not NotFound")?
+    conform((try Desktop.act(unknown, frame.token, events, .None)) is .Err(.NotFound { .. }), "act on an unknown target is not NotFound")?
+    let empty = FrameToken { opaque: "" }
+    conform((try Desktop.act(target, empty, events, .None)) is .Err(.InvalidToken { .. }), "act on an empty token is not InvalidToken")?
+
+    let before = settled_token(target, frame.token)?
+    let (unguarded, moved) = applied_proof(Desktop.act(target, before, events, .None)?, events.len())?
+    conform(unguarded is .Unchecked, "act without a guard claims a check")?
+
+    let basis = settled_token(target, moved)?
+    let whole = Rect { x: 0, y: 0, width: frame.width, height: frame.height }
+    let (guarded, _) = applied_proof(Desktop.act(target, basis, events, .Region { rects: [whole] })?, events.len())?
+    let honest = match caps.freshness {
+        .Atomic => guarded is .Atomic
+        .Checked => guarded is .Checked { .. }
+    }
+    conform(honest, "the proof of guarded input does not match caps.freshness")?
+}
+
+priv fn conform(holds: bool, breach: str) fails { DesktopError } {
+    if !holds { fail DesktopError.Protocol { detail: "not conformant: $breach" } }
+}
+
+priv fn settled_token(target: TargetId, since: FrameToken) -> FrameToken needs { Desktop } fails { DesktopError } {
+    let settled = Desktop.settle(target, since, 50, 500, [])?
+    conform(!settled.token.opaque.is_empty(), "settle gave an empty token")?
+    settled.token.clone()
+}
+
+priv fn applied_proof(outcome: InputOutcome, count: u64) -> (FreshnessProof, FrameToken) fails { DesktopError } {
+    let .Applied { applied, proof, now } = outcome else { fail .Protocol { detail: "not conformant: act gave $outcome" } }
+    conform(applied == count, "act applied $applied of $count events")?
+    conform(!now.opaque.is_empty(), "act gave an empty token")?
+    (proof, now.clone())
+}

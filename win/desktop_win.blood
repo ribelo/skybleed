@@ -1,0 +1,456 @@
+/// [[Desktop]] over the live Windows 11 desktop behind [[WinTransport]].
+/// Monitors (`monitor:<NAME>`) and visible top-level windows (`hwnd:<HWND>`) are addressable targets.
+///
+/// Mirrors `DesktopNiri`: `Checked` freshness, `OutputCrop` capture, `Polling` damage, `SharedPhysical` seat,
+/// 4-frame ring for pixel-diff settle and region freshness guards, caret-blink and 33% off-target noise tolerance.
+namespace skybleed_win
+
+priv const KEPT_FRAMES: u64 = 4
+priv const GUARD_MARGIN: i64 = 16
+priv const NOISE_DENOM: u64 = 3
+priv const LATE_PAINT_GRACE_MS: u64 = 800
+
+priv const LOOK_EVERY_MS: u64 = 40
+priv const FOCUS_POLL_MS: u64 = 15
+priv const FOCUS_WAIT_MS: u64 = 500
+priv const MAX_FOCUS_POLLS: u64 = 40
+
+priv struct WinShot {
+    key: str
+    raw: RawFrame
+}
+
+priv struct WinShots {
+    last_seq: u64
+    kept: Vec<WinShot>
+}
+
+priv struct WinPlace {
+    key: str
+    origin_x: i32
+    origin_y: i32
+    width: u32
+    height: u32
+    hwnd: Option<u64>
+    focused: bool
+}
+
+priv struct GuardedRegion {
+    rects: Vec<Rect>
+    ignore: Vec<Rect>
+}
+
+pub layer DesktopWin(): Desktop needs { WinTransport, std.sys.Clock } {
+    let shots: std.sync.Shared<std.sync.Mutex<WinShots>> = no_win_shots()
+
+    fn caps() -> DesktopCaps {
+        DesktopCaps {
+            freshness: .Checked,
+            capture: .OutputCrop,
+            damage: .Polling,
+            seat: .SharedPhysical,
+            popups: .Margin { px: 0 },
+            max_concurrent_targets: 1,
+        }
+    }
+
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        win_targets() catch { e => fail win_failed(e) }
+    }
+
+    fn capture(target: TargetId, _include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let place = place_of_win_target(target)?
+        capture_win_place(shots, place) catch { e => fail win_failed(e) }
+    }
+
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled
+        fails { DesktopError }
+    {
+        let place = place_of_win_target(target)?
+        let seq = win_shot_seq(place.key, since)?
+        settle_win_place(shots, place, seq, quiet_ms, timeout_ms, ignore) catch { e => fail win_failed(e) }
+    }
+
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
+        fails { DesktopError }
+    {
+        let place = place_of_win_target(target)?
+        let seq = win_shot_seq(place.key, basis)?
+        check_win_paths(events)?
+        let _ = win_event_parts(place.origin_x, place.origin_y, place.width, place.height, events) catch {
+            WinClientError.Unsupported { detail } => fail .Unsupported { detail: detail.clone() }
+            e => fail win_failed(e)
+        }
+        act_on_win_place(shots, place, seq, events, guard) catch { e => fail win_failed(e) }
+    }
+
+    fn handoff(target: TargetId, _reason: str) -> bool fails { DesktopError } {
+        let _ = place_of_win_target(target)?
+        true
+    }
+}
+
+priv fn no_win_shots() -> std.sync.Shared<std.sync.Mutex<WinShots>> {
+    std.sync.Shared.new_mutex(WinShots { last_seq: 0, kept: [] })
+}
+
+priv fn check_win_paths(events: Vec<DesktopEvent>) fails { DesktopError } {
+    if events.any(|e| e is .Path { points, .. } && points.len() < 2) {
+        fail .Protocol { detail: "a path needs at least 2 points" }
+    }
+}
+
+/// Monitors first, then visible top-level windows.
+priv fn win_targets() -> Vec<TargetInfo> needs { WinTransport } fails { WinClientError } {
+    let listed: Vec<TargetInfo> = []
+    for m in WinTransport.list_monitors()? {
+        listed.push(TargetInfo {
+            id: TargetId { value: "monitor:${m.name}" },
+            app_id: "monitor",
+            title: m.name.clone(),
+            width: m.width,
+            height: m.height,
+            focused: m.focused,
+        })
+    }
+    for w in WinTransport.list_windows()? {
+        listed.push(TargetInfo {
+            id: TargetId { value: "hwnd:${w.hwnd}" },
+            app_id: w.app_id.clone(),
+            title: w.title.clone(),
+            width: w.width,
+            height: w.height,
+            focused: w.focused,
+        })
+    }
+    listed
+}
+
+priv fn place_of_win_target(target: TargetId) -> WinPlace needs { WinTransport } fails { DesktopError } {
+    let name = target.value.clone()
+    if name.starts_with("monitor:") {
+        let monitors = WinTransport.list_monitors() catch { e => fail win_failed(e) }
+        for m in monitors {
+            if name == "monitor:${m.name}" {
+                return WinPlace {
+                    key: name,
+                    origin_x: m.x,
+                    origin_y: m.y,
+                    width: m.width,
+                    height: m.height,
+                    hwnd: .None,
+                    focused: m.focused,
+                }
+            }
+        }
+    } else if name.starts_with("hwnd:") {
+        let windows = WinTransport.list_windows() catch { e => fail win_failed(e) }
+        for w in windows {
+            if name == "hwnd:${w.hwnd}" {
+                return WinPlace {
+                    key: "${w.hwnd}",
+                    origin_x: w.x,
+                    origin_y: w.y,
+                    width: w.width,
+                    height: w.height,
+                    hwnd: .Some(w.hwnd),
+                    focused: w.focused,
+                }
+            }
+        }
+    }
+    fail .NotFound { detail: "no monitor or window is named '$name'" }
+}
+
+priv fn WinPlace.refresh(mut place: WinPlace) needs { WinTransport } fails { WinClientError } {
+    let .Some(hwnd) = place.hwnd else { return }
+    let b = WinTransport.window_rect(hwnd)?
+    place.origin_x = b.x
+    place.origin_y = b.y
+    place.width = b.width
+    place.height = b.height
+    place.focused = b.focused
+}
+
+priv fn WinPlace.bring_up(mut place: WinPlace) needs { WinTransport, std.sys.Clock } fails { WinClientError } {
+    let .Some(hwnd) = place.hwnd else { return }
+    if place.focused {
+        place.refresh()?
+        return
+    }
+    WinTransport.focus_window(hwnd)?
+    let deadline = monotonic_ms().saturating_add(FOCUS_WAIT_MS)
+    for _ in 0..MAX_FOCUS_POLLS {
+        place.refresh()?
+        if place.focused {
+            return
+        }
+        if monotonic_ms() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: FOCUS_POLL_MS.to_i64() * 1_000_000 })
+    }
+    fail .Protocol { detail: "target '${place.key}' did not take focus within $FOCUS_WAIT_MS ms" }
+}
+
+priv fn WinPlace.look_cap(place: WinPlace) -> (RawFrame, Vec<Rect>, bool) needs { WinTransport } fails { WinClientError } {
+    let taken = WinTransport.capture_rect(place.origin_x, place.origin_y, place.width, place.height)?
+    let WinCapture { origin_x, origin_y, width, height, rgba, dirty, from_dxgi } = move taken
+    (RawFrame { win_id: place.hwnd ?? 0, width, height, origin_x, origin_y, damage_seq: 0, rgba }, dirty, from_dxgi)
+}
+
+priv fn WinPlace.look(place: WinPlace) -> RawFrame needs { WinTransport } fails { WinClientError } {
+    place.look_cap()?.0
+}
+
+priv fn keep_win_shot(shots: std.sync.Shared<std.sync.Mutex<WinShots>>, key: str, raw: RawFrame) -> u64 needs { std.sys.Clock } {
+    let now_us = std.sys.Clock.now() / 1000
+    shots.with_mutex(|mut s: WinShots| -> u64 {
+        s.last_seq = std.num.max(s.last_seq + 1, now_us)
+        if s.kept.len() >= KEPT_FRAMES {
+            s.kept.try_remove(0)
+        }
+        s.kept.push(WinShot { key: key.clone(), raw: RawFrame { damage_seq: s.last_seq, ..raw.clone() } })
+        s.last_seq
+    })
+}
+
+priv fn kept_win_shot(shots: std.sync.Shared<std.sync.Mutex<WinShots>>, key: str, seq: u64) -> Option<RawFrame> {
+    shots.with_mutex(|mut s: WinShots| -> Option<RawFrame> {
+        let .Some(at) = s.kept.find_index({ k => k.raw.damage_seq == seq && k.key == key }) else { return .None }
+        .Some(s.kept[at].raw.clone())
+    })
+}
+
+priv fn capture_win_place(shots: std.sync.Shared<std.sync.Mutex<WinShots>>, place: WinPlace) -> DesktopFrame
+    needs { WinTransport, std.sys.Clock }
+    fails { WinClientError }
+{
+    let live = place.clone()
+    live.bring_up()?
+    let raw = live.look()?
+    let seq = keep_win_shot(shots, live.key, raw)
+    let RawFrame { width, height, rgba, .. } = move raw
+    DesktopFrame { token: win_shot_token(live.key, seq), width, height, rgba }
+}
+
+priv fn settle_win_place(
+    shots: std.sync.Shared<std.sync.Mutex<WinShots>>,
+    place: WinPlace,
+    seq: u64,
+    quiet_ms: u64,
+    timeout_ms: u64,
+    ignore: Vec<Rect>,
+) -> Settled
+    needs { WinTransport, std.sys.Clock }
+    fails { WinClientError }
+{
+    let live = place.clone()
+    live.refresh()?
+    let before = kept_win_shot(shots, live.key, seq)
+    let start = monotonic_ms()
+    let deadline = start.saturating_add(timeout_ms)
+    let grace_deadline = std.num.min(deadline, start.saturating_add(quiet_ms).saturating_add(LATE_PAINT_GRACE_MS))
+    let latest = live.look()?
+    let still_since = monotonic_ms()
+    let ignored_updates: u64 = 0
+    let quiet = false
+    loop {
+        let now = monotonic_ms()
+        quiet = now.saturating_sub(still_since) >= quiet_ms
+        let unchanged = quiet && now < grace_deadline && before is .Some(_) && win_changed_since(before, latest, ignore).is_empty()
+        if (quiet && !unchanged) || now >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(LOOK_EVERY_MS, deadline - now).to_i64() * 1_000_000 })
+        live.refresh()?
+        let (next, dirty, from_dxgi) = live.look_cap()?
+        // Fast path: DXGI Desktop Duplication reported zero hardware dirty rects on same-sized, unmoved frame.
+        if from_dxgi
+            && dirty.is_empty()
+            && (latest.width, latest.height, latest.origin_x, latest.origin_y) == (next.width, next.height, next.origin_x, next.origin_y)
+        {
+            latest = next
+            continue
+        }
+        if win_changed_area(latest, next, ignore) is .Some(_) {
+            still_since = monotonic_ms()
+        } else if latest.rgba != next.rgba {
+            ignored_updates += 1
+        }
+        latest = next
+    }
+    Settled {
+        quiet,
+        token: win_shot_token(live.key, keep_win_shot(shots, live.key, latest)),
+        changed_rects: win_changed_since(before, latest, ignore),
+        damage_overflow: before is .None,
+        ignored_updates,
+    }
+}
+
+priv fn act_on_win_place(
+    shots: std.sync.Shared<std.sync.Mutex<WinShots>>,
+    place: WinPlace,
+    seq: u64,
+    events: Vec<DesktopEvent>,
+    guard: InputGuard,
+) -> InputOutcome
+    needs { WinTransport, std.sys.Clock }
+    fails { WinClientError }
+{
+    let live = place.clone()
+    live.bring_up()?
+    let before = kept_win_shot(shots, live.key, seq)
+    let guarded: Option<GuardedRegion> = match guard {
+        .Region { rects, ignore } => .Some(GuardedRegion { rects: [win_padded(r) for r in rects], ignore: ignore.clone() })
+        .WholeTarget => .Some(GuardedRegion { rects: [], ignore: [] })
+        .None => .None
+    }
+    if guarded is .None && before is .Some(_) {
+        WinTransport.send_events(live.origin_x, live.origin_y, live.width, live.height, events)?
+        return .Applied { applied: events.len(), proof: .Unchecked, now: win_shot_token(live.key, seq) }
+    }
+    let started_ns = std.sys.Clock.now()
+    let fresh = live.look()?
+    let now = win_shot_token(live.key, keep_win_shot(shots, live.key, fresh))
+    if guarded is .Some(g) {
+        let holds = if before is .Some(b) { win_only_noise(b, fresh, g) } else { false }
+        if !holds {
+            return .Stale { applied: 0, changed: win_changed_since(before, fresh, g.ignore), now }
+        }
+    }
+    WinTransport.send_events(live.origin_x, live.origin_y, fresh.width, fresh.height, events)?
+    let gap_us = std.sys.Clock.now().saturating_sub(started_ns) / 1000
+    .Applied { applied: events.len(), proof: if guarded is .None { .Unchecked } else { .Checked { gap_us } }, now }
+}
+
+priv fn win_shifted(v: i32, by: i64) -> i32 {
+    std.num.clamp(v.to_i64() + by, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn win_padded(r: Rect) -> Rect {
+    let margin = (2 * GUARD_MARGIN).to_u32()
+    Rect {
+        x: win_shifted(r.x, -GUARD_MARGIN),
+        y: win_shifted(r.y, -GUARD_MARGIN),
+        width: r.width.saturating_add(margin),
+        height: r.height.saturating_add(margin),
+    }
+}
+
+priv fn win_is_caret_rect(r: Rect) -> bool {
+    r.width >= 1 && r.width <= 4 && r.height >= 8 && r.height <= 48 && r.height >= r.width * 4
+}
+
+priv fn win_only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) -> bool {
+    if (before.width, before.height, before.origin_x, before.origin_y) != (after.width, after.height, after.origin_x, after.origin_y) {
+        return false
+    }
+    let stride = before.width.to_u64() * 4
+    let most = before.width.to_u64() * before.height.to_u64() / NOISE_DENOM
+    let dirty: u64 = 0
+    let in_dirty: u64 = 0
+    let (in_left, in_top, in_right, in_bottom): (u32, u32, u32, u32) = (before.width, before.height, 0, 0)
+    for y in 0..before.height {
+        let start = y.to_u64() * stride
+        let old = before.rgba[start..start + stride]
+        let new = after.rgba[start..start + stride]
+        if old == new {
+            continue
+        }
+        for x in 0..before.width {
+            let at = x.to_u64() * 4
+            if old[at] == new[at] && old[at + 1] == new[at + 1] && old[at + 2] == new[at + 2] && old[at + 3] == new[at + 3] {
+                continue
+            }
+            let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
+            if guarded.ignore.any(|i| rects_meet(i, pixel)) {
+                continue
+            }
+            if guarded.rects.is_empty() {
+                return false
+            }
+            if guarded.rects.any(|g| rects_meet(g, pixel)) {
+                in_dirty += 1
+                in_left = std.num.min(in_left, x)
+                in_top = std.num.min(in_top, y)
+                in_right = std.num.max(in_right, x + 1)
+                in_bottom = std.num.max(in_bottom, y + 1)
+                continue
+            }
+            dirty += 1
+            if dirty > most {
+                return false
+            }
+        }
+    }
+    in_dirty == 0
+        || win_is_caret_rect(Rect { x: in_left.to_i32(), y: in_top.to_i32(), width: in_right - in_left, height: in_bottom - in_top })
+}
+
+priv fn win_changed_since(before: Option<RawFrame>, after: RawFrame, ignore: Vec<Rect>) -> Vec<Rect> {
+    let area: Option<Rect> = match before {
+        .Some(b) => win_changed_area(b, after, ignore)
+        .None => .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
+    }
+    if area is .Some(r) { [r] } else { [] }
+}
+
+priv fn win_changed_area(before: RawFrame, after: RawFrame, ignore: Vec<Rect>) -> Option<Rect> {
+    if (before.width, before.height) != (after.width, after.height) {
+        return .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
+    }
+    let stride = after.width.to_u64() * 4
+    let (left, top, right, bottom): (u32, u32, u32, u32) = (after.width, after.height, 0, 0)
+    for y in 0..after.height {
+        let start = y.to_u64() * stride
+        let old = before.rgba[start..start + stride]
+        let new = after.rgba[start..start + stride]
+        if old == new {
+            continue
+        }
+        for x in 0..after.width {
+            let at = x.to_u64() * 4
+            if old[at] == new[at] && old[at + 1] == new[at + 1] && old[at + 2] == new[at + 2] && old[at + 3] == new[at + 3] {
+                continue
+            }
+            let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
+            if ignore.any(|i| rects_meet(i, pixel)) {
+                continue
+            }
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x + 1)
+            bottom = y + 1
+        }
+    }
+    if right == 0 {
+        return .None
+    }
+    let area = Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }
+    if win_is_caret_rect(area) { .None } else { .Some(area) }
+}
+
+priv fn win_shot_token(key: str, seq: u64) -> FrameToken {
+    FrameToken { opaque: "win:$key:$seq" }
+}
+
+priv fn win_shot_seq(key: str, token: FrameToken) -> u64 fails { DesktopError } {
+    let start = "win:$key:"
+    if !token.opaque.starts_with(start) {
+        fail .InvalidToken { detail: "'${token.opaque}' is no token of '$key'" }
+    }
+    std.num.parse_u64(token.opaque[start.len()..token.opaque.len()]) catch {
+        _ => fail .InvalidToken { detail: "'${token.opaque}' names no frame" }
+    }
+}
+
+priv fn win_failed(e: WinClientError) -> DesktopError {
+    match e {
+        .Io { detail } => .Io { detail: "win: $detail" }
+        .Protocol { detail } => .Protocol { detail: "win: $detail" }
+        .Unsupported { detail } => .Unsupported { detail: detail.clone() }
+        .NotFound { detail } => .NotFound { detail: detail.clone() }
+    }
+}

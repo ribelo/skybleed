@@ -1,0 +1,32 @@
+/// `skybleed_win`: Native Windows 11 `service Desktop` backend (`DesktopWin`) for `skybleed`.
+/// Zero Wayland / `bwl` / POSIX dependencies.
+Package {
+    name: "skybleed_win"
+    entry: "skybleed_win.main"
+    src: "."
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: []
+    ffi: Ffi {
+        symbols: ["win_desktop_*"]
+        windows: Link {
+            c_sources: ["c/win_desktop.c", "c/win_dxgi.c"]
+            c_flags: [
+                "-std=c23",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-DWIN32_LEAN_AND_MEAN",
+                "-DNOMINMAX",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-DCOBJMACROS",
+            ]
+            libs: ["user32", "gdi32", "dwmapi", "shcore", "d3d11", "dxgi", "dxguid"]
+        }
+    }
+}
