@@ -7,6 +7,7 @@ pub fn cli_usage() -> str {
     usage: skybleed COMMAND [OPTIONS]
 
       doctor [--json]
+      serve [--socket PATH] [SESSION]    default: XDG_RUNTIME_DIR/skybleed.sock; use --argos-socket for argos
       connect claude-code|codex|opencode|cursor|antigravity [SESSION] [--config-path FILE] [--dry-run]
       targets [SESSION]
       look [SESSION] [--target ID] [--image] [--roi x,y,w,h] [--zoom N] [--max-size N] [--since-token TOKEN] [--ask-json FILE] [MODELS]
@@ -29,7 +30,8 @@ pub fn cli_usage() -> str {
       --backend hyprland [--hyprland-socket PATH] [--wayland-display NAME|PATH], instead of HYPRLAND_INSTANCE_SIGNATURE and WAYLAND_DISPLAY
       --backend niri [--niri-socket PATH] [--wayland-display NAME|PATH], instead of NIRI_SOCKET and WAYLAND_DISPLAY
       --backend bleed [--bleed-socket PATH], otherwise BLEED_SOCKET or XDG_RUNTIME_DIR/bleed-ctl.sock
-      [--backend argos] --socket PATH, the agent.sock of an argos session
+      --broker PATH or --backend broker with SKYBLEED_BROKER_SOCKET
+      [--backend argos] --socket PATH or --argos-socket PATH, the agent.sock of an argos session
     MODELS is [--model local|small|ultra] [--endpoint URL] [--local-endpoint URL], or --local, which is short for the
     model local at http://127.0.0.1:8712/decisions/v1/systemone unless --local-endpoint tells another place.
     --local auto tries Liquid, Ollama then LM Studio. --offline allows only loopback and never escalates.
@@ -80,6 +82,7 @@ priv const LOCAL_ENDPOINT: str = "http://127.0.0.1:8712/decisions/v1/systemone"
 /// The desktop session to act on.
 @derive(std.Eq, std.Show)
 pub enum BackendChoice {
+    Broker { socket: Option<str> }
     /// The `agent.sock` of an argos session.
     Argos { socket: str }
     Bleed { socket: Option<str> }
@@ -132,6 +135,7 @@ pub enum ScriptSource {
 /// A parsed command line. Without a target it is for the one that [[pick_target]] finds.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
+    Serve { socket: Option<str>, backend: BackendChoice }
     Doctor { json: bool }
     Connect { client: str, backend: BackendChoice, path: Option<str>, dry_run: bool }
     Targets { backend: BackendChoice }
@@ -202,6 +206,12 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
         if access.offline || access.openai_url.is_some() || access.openai_model.is_some() { .None } else { tier }
     } else { .None }
     let command: CliCommand = match name {
+        "serve" => {
+            let socket = optional(mut options, "--socket")?
+            let backend = take_backend(mut options)?
+            if backend is .Broker { .. } { fail invalid("serve needs a desktop backend, not another broker") }
+            .Serve { socket, backend }
+        }
         "doctor" => .Doctor { json: options.remove("--json").is_some() }
         "connect" => {
             if words.len() != 1 || !(words[0] is "claude-code" | "codex" | "opencode" | "cursor" | "antigravity") {
@@ -390,7 +400,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
             }
             "--run-id" | "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
             | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
-            | "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
+            | "--socket" | "--broker" | "--argos-socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
             | "--bleed-socket" | "--hyprland-socket" | "--wayland-display" => match given {
                 .Some(value) => value.clone()
@@ -440,13 +450,18 @@ priv fn take_target(mut options: Map<str, str>) -> Option<TargetId> {
 
 /// Leave options of other backends unconsumed so the parser refuses them.
 priv fn take_backend(mut options: Map<str, str>) -> BackendChoice fails { ReflexError } {
-    let name = options.remove("--backend") ?? if options.contains("--socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else if options.contains("--hyprland-socket") { "hyprland" } else { "niri" }
+    let name = options.remove("--backend") ?? if options.contains("--broker") { "broker" }
+        else if options.contains("--socket") || options.contains("--argos-socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else if options.contains("--hyprland-socket") { "hyprland" } else { "niri" }
     match name {
         "bleed" => .Bleed { socket: optional(mut options, "--bleed-socket")? }
-        "argos" => .Argos { socket: required(mut options, "--socket")? }
+        "broker" => .Broker { socket: optional(mut options, "--broker")? }
+        "argos" => {
+            let option = if options.contains("--socket") { "--socket" } else { "--argos-socket" }
+            .Argos { socket: required(mut options, option)? }
+        }
         "hyprland" => .Hyprland { socket: optional(mut options, "--hyprland-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
         "niri" => .Niri { niri_socket: optional(mut options, "--niri-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
-        _ => fail invalid("a backend is argos, bleed, hyprland or niri, not '$name'")
+        _ => fail invalid("a backend is argos, bleed, broker, hyprland or niri, not '$name'")
     }
 }
 

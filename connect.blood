@@ -15,6 +15,7 @@ priv fn config_path(client: str) -> str needs { std.sys.Env } fails { ReflexErro
 
 priv fn server_args(backend: BackendChoice) -> Vec<str> {
     match backend {
+        .Broker { socket } => if socket is .Some(path) { ["mcp", "--broker", path.clone()] } else { ["mcp", "--backend", "broker"] }
         .Argos { socket } => ["mcp", "--backend", "argos", "--socket", socket.clone()]
         .Bleed { socket } => {
             let args: Vec<str> = ["mcp", "--backend", "bleed"]

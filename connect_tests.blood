@@ -43,3 +43,8 @@ test "connect: Hyprland registration carries both socket overrides" {
     assert args == ["mcp", "--backend", "hyprland", "--hyprland-socket", "/h", "--wayland-display", "wayland-7"]
     assert merge_codex("", args)?.contains(std.json.encode(args))
 }
+
+test "connect: pin a broker socket or resolve it in the launch environment" {
+    assert server_args(.Broker { socket: .Some("/seat.sock") }) == ["mcp", "--broker", "/seat.sock"]
+    assert server_args(.Broker { socket: .None }) == ["mcp", "--backend", "broker"]
+}

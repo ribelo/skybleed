@@ -108,14 +108,16 @@ priv fn doctor(json: bool) -> (str, u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, http.Client }
 {
     let checks: Map<str, bool> = Map.new()
-    for key in ["HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
+    for key in ["SKYBLEED_BROKER_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
         checks.insert(key.clone(), std.sys.Env.var_non_empty(key).is_some())
     }
     let niri = socket_ready(std.sys.Env.var_non_empty("NIRI_SOCKET") ?? "")
     let hyprland = socket_ready(hypr_socket(.None) ?? "")
     let argos = argos_ready()
     let bleed = socket_ready(bleed_socket(.None) ?? "")
-    let exit_code: u8 = if hyprland || niri || argos || bleed { 0 } else { EXIT_FAILURE }
+    let broker = socket_ready(broker_socket(.None) ?? "")
+    checks.insert("broker", broker)
+    let exit_code: u8 = if broker || hyprland || niri || argos || bleed { 0 } else { EXIT_FAILURE }
     checks.insert("niri", niri)
     checks.insert("hyprland", hyprland)
     checks.insert("argos", argos)

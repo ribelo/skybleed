@@ -13,7 +13,7 @@ pub fn version() -> str {
 pub fn main() -> u8
     needs {
         std.sys.Threads, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
-        std.sys.Dns, std.sys.TlsRoots
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Signals
     }
 {
     let control = RunControl.new()
@@ -37,6 +37,14 @@ pub fn main() -> u8
             (backend.clone(), access.clone())
         }
         .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
+        .Serve { socket, backend } => {
+            let signals = std.sys.Signals.open([.Int, .Term]) catch { e => return report_failure(.Desktop { err: broker_io(e) }) }
+            defer { std.sys.Signals.close(move signals) ?? () }
+            return provide { std.tasks.PoolTasks, bwl.ScmSys } {
+                run_broker(socket, backend, signals) catch { e => return report_failure(.Desktop { err: e }) }
+                0
+            }
+        }
         .Doctor { json } => {
             let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
             return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), bwl.ScmSys } {
@@ -65,6 +73,11 @@ pub fn main() -> u8
         ConfiguredDecider(access, api_key, chat_key)
     } {
         match backend {
+            .Broker { socket } => provide { bwl.SocketIo.Live } {
+                let path = broker_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
+                let _ = broker_caps(path) catch { e => return report_failure(.Desktop { err: e }) }
+                provide { Desktop.Broker(path), MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+            }
             .Bleed { socket } => {
                 let path = bleed_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
                 run_bleed_command(path, command, access.rects, secrets, control)
@@ -155,7 +168,7 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                 run_mcp_stdio(McpSetup { secrets: secrets.clone(), ..setup.clone() }, control)?
                 0
             }
-            .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } => EXIT_USAGE
+            .Serve { .. } | .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } => EXIT_USAGE
             .Journal { path } => print_journal(path)
             .Types => print_out(skybleed_dts(), 0)
         }
