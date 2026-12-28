@@ -2,52 +2,6 @@
 /// outputs into a shared memory file and sends input through virtual devices.
 namespace skybleed
 
-/// How long the compositor may take to answer.
-priv const NIRI_REPLY_LIMIT_MS: u64 = 5_000
-
-/// The socket's token in its poller.
-priv const NIRI_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
-
-/// The object every connection asks for first. [[NiriLink.new_id]] hands out the IDs after it.
-priv const REGISTRY_ID: u32 = 2
-
-/// The size of the file for captures until the first one.
-priv const CAPTURE_FILE_START: u64 = 4096
-
-// Highest versions that are spoken here.
-priv const OUTPUT_VERSION: u32 = 4
-priv const SCREENCOPY_VERSION: u32 = 3
-priv const POINTER_VERSION: u32 = 2
-
-/// `zwlr_screencopy_frame_v1.buffer_done` needs this version.
-priv const BUFFER_DONE_SINCE: u32 = 3
-/// `zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output` needs this version.
-priv const POINTER_ON_OUTPUT_SINCE: u32 = 2
-
-// Pixel formats of `wl_shm`. Their names tell the channels from the highest bit, so the bytes lie the other way round.
-priv const ARGB8888: u32 = 0
-priv const XRGB8888: u32 = 1
-priv const ABGR8888: u32 = 0x34324241
-priv const XBGR8888: u32 = 0x34324258
-
-/// How many positions of a virtual pointer there are to a pixel of a frame.
-priv const POINTER_PARTS: u32 = 16
-
-/// The longest side of a frame whose points a virtual pointer is sent to.
-priv const MAX_FRAME_SIDE: u32 = 65_535
-
-/// Between two moves of a drag.
-priv const DRAG_MOVE_NS: i64 = 4_000_000
-
-/// Between a click and the keys after it, for the focus handlers of Electron and browsers to settle.
-priv const CLICK_FOCUS_NS: i64 = 35_000_000
-
-/// Between a chord with modifiers, such as Ctrl+a, and the keys after it.
-priv const CHORD_SETTLE_NS: i64 = 10_000_000
-
-/// Pairs of the character that a key of a US keyboard gives with Shift, and the one it gives without.
-priv const SHIFTED: str = "~`!1@2#3$$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/"
-
 // What niri tells. It tells more, which is skipped.
 
 @derive(Copy, std.Json)
@@ -87,83 +41,9 @@ priv struct WireWindow {
     layout: WireLayout = WireLayout {}
 }
 
-/// An output as the Wayland connection knows it.
-priv struct LinkedOutput {
-    global: u32
-    obj: u32
-    /// Empty until the compositor tells it.
-    name: str = ""
-    /// The virtual pointer on it, or 0 until one is needed.
-    pointer: u32 = 0
-}
-
-/// How the pixels of a capture lie in the file.
-@derive(Copy, std.Eq, std.Show)
-priv struct ShotLayout {
-    format: u32
-    width: u32
-    height: u32
-    stride: u32
-}
-
-/// What the compositor told so far of the capture at hand.
-priv struct Shot {
-    frame: u32
-    layout: Option<ShotLayout> = .None
-    /// Every kind of buffer was told.
-    described: bool = false
-    y_invert: bool = false
-    /// In pixels of the buffer.
-    damage: Vec<Rect> = []
-    /// Whether there is a picture, once that is known.
-    ready: Option<bool> = .None
-}
-
-/// An event that means something here.
-priv enum LinkEvent {
-    Display(bwl.proto.wayland.WlDisplayEvent)
-    Registry(bwl.proto.wayland.WlRegistryEvent)
-    Synced
-    Output(bwl.proto.wayland.WlOutputEvent)
-    Frame(bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Event)
-}
-
-/// A Wayland connection with a virtual keyboard, and the file into which outputs are captured.
 pub linear struct NiriLink {
-    priv held_mods: u32 = 0
-    priv held_buttons: Map<u32, u32> = Map.new()
     priv niri_socket: str
-    priv sock: std.os.Fd
-    priv poller: std.sys.Poller
-    /// Requests that are not sent yet.
-    priv tx: bwl.WireWriter
-    priv rx: bwl.ConnBuf
-    priv chunk: std.bytes.Bytes
-    priv next_id: u32 = 3
-    /// IDs that the compositor is done with.
-    priv free_ids: Vec<u32> = []
-    /// The callback that is waited for, or 0.
-    priv sync_id: u32 = 0
-    // Object IDs, 0 while there is none.
-    priv shm: u32 = 0
-    priv seat: u32 = 0
-    priv screencopy: u32 = 0
-    priv pointers: u32 = 0
-    priv keyboards: u32 = 0
-    priv pool: u32 = 0
-    priv keyboard: u32 = 0
-    priv screencopy_version: u32 = 0
-    priv pointer_version: u32 = 0
-    priv outputs: Vec<LinkedOutput> = []
-    priv shot: Option<Shot> = .None
-    priv file: std.os.Fd
-    priv file_len: u64 = CAPTURE_FILE_START
-    /// The bytes of the last capture. Kept for their room.
-    priv raw: std.bytes.Bytes
-    /// The logical size of each output when they were last listed.
-    priv sizes: Map<str, (u32, u32)>
-    /// False during an exchange, and so forever after one that broke off: late events must not answer the next.
-    priv usable: bool = true
+    priv wl: WlLink
 }
 
 /// Talks over `link`, which closes with the layer. A layer of a package without C code of its own cannot need
@@ -174,23 +54,26 @@ pub layer NiriTransport.Live(move link: NiriLink): NiriTransport
     let held: std.sync.Shared<std.sync.Mutex<NiriLink>> = share_niri_link(move link)
     defer release_niri_link(move held)
 
-    fn list_outputs() -> Vec<NiriOutputInfo> fails { NiriClientError } {
+    fn list_outputs() -> Vec<NiriOutputInfo> fails { WlClientError } {
         held.with_mutex(|mut l: NiriLink| -> Vec<NiriOutputInfo> { l.fetch_outputs()? })
     }
-    fn list_windows() -> Vec<NiriWindowInfo> fails { NiriClientError } {
+    fn list_windows() -> Vec<NiriWindowInfo> fails { WlClientError } {
         held.with_mutex(|mut l: NiriLink| -> Vec<NiriWindowInfo> { fetch_niri_windows(l.niri_socket)? })
     }
-    fn focus_window(window_id: u64) fails { NiriClientError } {
+    fn focus_window(window_id: u64) fails { WlClientError } {
         held.with_mutex(|mut l: NiriLink| -> () { take_niri_action(l.niri_socket, focus_window_action(window_id))? })
     }
-    fn focus_output(output_name: str) fails { NiriClientError } {
+    fn focus_output(output_name: str) fails { WlClientError } {
         held.with_mutex(|mut l: NiriLink| -> () { take_niri_action(l.niri_socket, focus_output_action(output_name))? })
     }
-    fn capture_output(output_name: str, with_damage: bool) -> NiriCapture fails { NiriClientError } {
-        held.with_mutex(|mut l: NiriLink| -> NiriCapture { l.capture(output_name, with_damage)? })
+    fn capture_output(output_name: str, with_damage: bool) -> WlCapture fails { WlClientError } {
+        held.with_mutex(|mut l: NiriLink| -> WlCapture {
+            if !l.wl.hints.contains(output_name) { l.fetch_outputs()? }
+            l.wl.capture(output_name, with_damage)?
+        })
     }
-    fn send_events(output_name: str, frame_width: u32, frame_height: u32, events: Vec<DesktopEvent>) fails { NiriClientError } {
-        held.with_mutex(|mut l: NiriLink| -> () { l.send_input(output_name, frame_width, frame_height, events)? })
+    fn send_events(output_name: str, frame_width: u32, frame_height: u32, events: Vec<DesktopEvent>) fails { WlClientError } {
+        held.with_mutex(|mut l: NiriLink| -> () { l.wl.send_input(output_name, frame_width, frame_height, events)? })
     }
 }
 
@@ -208,344 +91,16 @@ priv fn release_niri_link(move held: std.sync.Shared<std.sync.Mutex<NiriLink>>) 
 /// `WAYLAND_DISPLAY`. A display is a path, or a name in `XDG_RUNTIME_DIR`.
 pub fn NiriLink.open(niri_socket: Option<str>, wayland_display: Option<str>) -> NiriLink
     needs { std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
-    fails { NiriClientError }
+    fails { WlClientError }
 {
     let requests = given_or_env(niri_socket, "NIRI_SOCKET")?
-    let display = given_or_env(wayland_display, "WAYLAND_DISPLAY")?
-    let path = if display.starts_with("/") { display } else { std.path.join(given_or_env(.None, "XDG_RUNTIME_DIR")?, display) }
-    let link = connect_link(requests, path)?
-    errdefer close_niri_link(move link)
-    link.shake_hands()?
-    link
-}
-
-/// A connection to the compositor at `path` that has asked for nothing yet.
-priv fn connect_link(niri_socket: str, path: str) -> NiriLink
-    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
-    fails { NiriClientError }
-{
-    let (sock, poller) = connect_niri(path)?
-    errdefer std.sys.Net.close_quiet(move sock)
-    errdefer { std.sys.Poll.close(mut poller) ?? () }
-    let file = bwl.memfd_alloc_bytes(c"skybleed-capture", CAPTURE_FILE_START) catch {
-        std.os.Errno { code } => fail niri_io("make a file for captures", std.sys.io_of(code, ""))
-    }
-    NiriLink {
-        niri_socket: niri_socket.clone(), sock: move sock, poller: move poller, tx: bwl.WireWriter.new(), rx: bwl.ConnBuf.new(),
-        chunk: std.bytes.Bytes.new(), file: move file, raw: std.bytes.Bytes.new(), sizes: Map.new(),
-    }
-}
-
-priv fn given_or_env(given: Option<str>, name: str) -> str needs { std.sys.Env } fails { NiriClientError } {
-    if given is .Some(value) {
-        return value.clone()
-    }
-    let .Some(value) = std.sys.Env.var_non_empty(name) else { fail .MissingEnv { var: name.clone() } }
-    value
-}
-
-/// A connection to the socket at `path` that never blocks, and a poller that watches it.
-priv fn connect_niri(path: str) -> (std.os.Fd, std.sys.Poller)
-    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
-{
-    let sock = std.sys.Unix.connect(path) catch { e => fail niri_io("connect to '$path'", e) }
-    errdefer std.sys.Net.close_quiet(move sock)
-    let poller = std.sys.Poll.open() catch { e => fail niri_io("open a poller", e) }
-    errdefer { std.sys.Poll.close(mut poller) ?? () }
-    try {
-        std.sys.Net.set_nonblocking(sock, true)?
-        std.sys.Poll.register_fd(mut poller, sock.borrow(), NIRI_TOKEN, std.sys.Interest.of(.Readable))?
-    } catch {
-        e => fail niri_io("watch '$path'", e)
-    }
-    (move sock, move poller)
+    let wl = WlLink.open(wayland_display)?
+    NiriLink { niri_socket: requests, wl: move wl }
 }
 
 priv fn close_niri_link(move link: NiriLink) needs { std.sys.Net, std.sys.Poll } {
-    let NiriLink { sock, poller, file, .. } = move link
-    std.sys.Net.close_quiet(move file)
-    std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Net.close_quiet(move sock)
-}
-
-/// Binds the globals, learns the names of the outputs, and hands over the file for captures and a keymap.
-priv fn NiriLink.shake_hands(mut l: NiriLink)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, bwl.ScmSys }
-    fails { NiriClientError }
-{
-    l.put() { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, bwl.WL_DISPLAY_ID, REGISTRY_ID) }?
-    l.round_trip()?
-    for (obj, interface) in [
-        (l.shm, "wl_shm"), (l.seat, "wl_seat"), (l.screencopy, "zwlr_screencopy_manager_v1"),
-        (l.pointers, "zwlr_virtual_pointer_manager_v1"), (l.keyboards, "zwp_virtual_keyboard_manager_v1"),
-    ] {
-        if obj == 0 {
-            fail .MissingGlobal { interface: interface.clone() }
-        }
-    }
-    // The outputs tell their names once they are bound.
-    l.round_trip()?
-
-    let text = std.bytes.of_str(bwl.MINIMAL_XKB_KEYMAP)
-    text.push(0)
-    let keymap = bwl.memfd_from_bytes(c"skybleed-keymap", text, false) catch {
-        std.os.Errno { code } => fail niri_io("make a file for the keymap", std.sys.io_of(code, ""))
-    }
-    defer std.sys.Net.close_quiet(move keymap)
-    let (keymap_fd, keymap_len, file_fd) = (keymap.borrow().raw_fd(), text.len().to_u32(), l.file.borrow().raw_fd())
-    let (shm, seat, keyboards, keyboard, pool) = (l.shm, l.seat, l.keyboards, l.new_id(), l.new_id())
-    l.put() { mut w =>
-        try {
-            bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, keyboards, seat, keyboard)?
-            let format = bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
-            bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_keymap(mut w, keyboard, format, keymap_fd, keymap_len)?
-            bwl.proto.wayland.encode_wl_shm_create_pool(mut w, shm, pool, file_fd, CAPTURE_FILE_START.to_i32())?
-        }
-    }?
-    l.keyboard = keyboard
-    l.pool = pool
-    let sent = bwl.scm_send_raw(l.sock.borrow().raw_fd(), l.tx.bytes.view_of(), l.tx.fds.view_of()) catch {
-        std.os.Errno { code } => fail niri_io("send files", std.sys.io_of(code, ""))
-    }
-    l.send_after(sent)?
-    l.round_trip()?
-}
-
-// The Wayland connection.
-
-/// Takes an ID for a new object. Objects must be asked for in the order in which they take their IDs.
-priv fn NiriLink.new_id(mut l: NiriLink) -> u32 {
-    if l.free_ids.try_pop() is .Some(id) {
-        return id
-    }
-    l.next_id += 1
-    l.next_id - 1
-}
-
-/// Writes the requests of `build`, which [[NiriLink.flush]] sends.
-priv fn NiriLink.put(mut l: NiriLink, build: (mut bwl.WireWriter) -> Result<(), bwl.WireError>) fails { NiriClientError } {
-    if build(mut l.tx) is .Err(e) {
-        fail .Protocol { detail: "a request cannot be encoded: $e" }
-    }
-}
-
-priv fn NiriLink.flush(mut l: NiriLink) needs { std.sys.Clock, std.sys.Net } fails { NiriClientError } {
-    l.send_after(0)?
-}
-
-/// Sends what is written after the first `sent` bytes, which are gone already.
-priv fn NiriLink.send_after(mut l: NiriLink, sent: u64) needs { std.sys.Clock, std.sys.Net } fails { NiriClientError } {
-    if (try send_bytes(l.sock, l.tx.bytes, sent)) is .Err(e) {
-        // The compositor may have told why before it hung up.
-        l.take_in()?
-        fail niri_io("send to the compositor", e)
-    }
-    l.tx.clear()
-}
-
-/// Waits until the compositor has done all it was asked for, and has told what came of it.
-priv fn NiriLink.round_trip(mut l: NiriLink) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { NiriClientError } {
-    let callback = l.new_id()
-    l.put() { mut w => try bwl.proto.wayland.encode_wl_display_sync(mut w, bwl.WL_DISPLAY_ID, callback) }?
-    l.sync_id = callback
-    l.flush()?
-    let deadline = niri_deadline()
-    while l.sync_id != 0 {
-        if !l.await_events(deadline)? {
-            fail .Io { detail: "the compositor did not answer in time" }
-        }
-    }
-}
-
-/// Waits for events and handles them. Returns false when none came until `deadline`.
-priv fn NiriLink.await_events(mut l: NiriLink, deadline: u64) -> bool
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
-{
-    if !wait_readable(mut l.poller, deadline)? {
-        return false
-    }
-    l.take_in()?
-    true
-}
-
-/// Handles the events that have arrived, and never waits.
-priv fn NiriLink.take_in(mut l: NiriLink) needs { std.sys.Net } fails { NiriClientError } {
-    loop {
-        l.chunk.clear()
-        match (try std.sys.Net.recv_upto(l.sock, mut l.chunk, READ_CHUNK)) {
-            .Ok(0) => fail .Io { detail: "the compositor closed the connection" }
-            .Ok(_) => {
-                l.rx.push_rx(l.chunk.view_of(), [])
-                l.handle_messages()?
-            }
-            .Err(e) => {
-                if e.kind is .WouldBlock {
-                    return
-                }
-                fail niri_io("read from the compositor", e)
-            }
-        }
-    }
-}
-
-priv fn NiriLink.handle_messages(mut l: NiriLink) fails { NiriClientError } {
-    loop {
-        let head = l.rx.peek_frame() catch { e => fail .Protocol { detail: "a message has a broken header: $e" } }
-        let .Some(header) = head else { return }
-        let event = l.decode(header) catch {
-            e => fail .Protocol { detail: "event ${header.opcode} of object ${header.object_id} is broken: $e" }
-        }
-        l.rx.consume_rx(header.size.to_u64(), 0)
-        if event is .Some(known) {
-            l.handle(header.object_id, known)?
-        }
-    }
-}
-
-/// The first message received, or `.None` when it means nothing here.
-priv fn NiriLink.decode(l: NiriLink, header: bwl.WireHeader) -> Option<LinkEvent> fails { bwl.WireError } {
-    let data = l.rx.rx_bytes_view()
-    let r = bwl.WireReader.begin(data, 0, 0)?
-    let (id, opcode) = (header.object_id, header.opcode)
-    if id == bwl.WL_DISPLAY_ID {
-        return (bwl.proto.wayland.decode_wl_display_event(opcode, mut r, data, [])?).map { move e => LinkEvent.Display(e) }
-    }
-    if id == REGISTRY_ID {
-        return (bwl.proto.wayland.decode_wl_registry_event(opcode, mut r, data, [])?).map { move e => LinkEvent.Registry(e) }
-    }
-    if id == l.sync_id {
-        return .Some(.Synced)
-    }
-    if l.shot is .Some(shot) && shot.frame == id {
-        let told = bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(opcode, mut r, data, [])?
-        return (told).map { move e => LinkEvent.Frame(e) }
-    }
-    if l.outputs.any({ o => o.obj == id }) {
-        return (bwl.proto.wayland.decode_wl_output_event(opcode, mut r, data, [])?).map { move e => LinkEvent.Output(e) }
-    }
-    .None
-}
-
-priv fn NiriLink.handle(mut l: NiriLink, id: u32, event: LinkEvent) fails { NiriClientError } {
-    match event {
-        .Display(.Error { object_id, code, message }) => {
-            fail .Protocol { detail: "the compositor refused object $object_id with error $code: $message" }
-        }
-        .Display(.DeleteId(gone)) => l.free_ids.push(gone)
-        .Registry(.Global { name, interface, version }) => l.bind_known(name, interface, version)?
-        .Registry(.GlobalRemove(name)) => l.outputs.retain { o => o.global != name }
-        .Synced => l.sync_id = 0
-        .Output(.Name(name)) => {
-            for o in mut l.outputs {
-                if o.obj == id { o.name = name.clone() }
-            }
-        }
-        .Output(_) => ()
-        .Frame(told) => {
-            if l.shot is .Some(shot) {
-                l.shot = .Some(shot.with(told))
-            }
-        }
-    }
-}
-
-/// Binds the first global of each interface that is needed, and every output.
-priv fn NiriLink.bind_known(mut l: NiriLink, name: u32, interface: str, version: u32) fails { NiriClientError } {
-    match interface {
-        "wl_shm" if l.shm == 0 => l.shm = l.bind(name, interface, 1)?
-        "wl_seat" if l.seat == 0 => l.seat = l.bind(name, interface, 1)?
-        "zwlr_screencopy_manager_v1" if l.screencopy == 0 => {
-            l.screencopy_version = std.num.min(version, SCREENCOPY_VERSION)
-            l.screencopy = l.bind(name, interface, l.screencopy_version)?
-        }
-        "zwlr_virtual_pointer_manager_v1" if l.pointers == 0 => {
-            l.pointer_version = std.num.min(version, POINTER_VERSION)
-            l.pointers = l.bind(name, interface, l.pointer_version)?
-        }
-        "zwp_virtual_keyboard_manager_v1" if l.keyboards == 0 => l.keyboards = l.bind(name, interface, 1)?
-        "wl_output" => {
-            let obj = l.bind(name, interface, std.num.min(version, OUTPUT_VERSION))?
-            l.outputs.push(LinkedOutput { global: name, obj })
-        }
-        _ => ()
-    }
-}
-
-priv fn NiriLink.bind(mut l: NiriLink, name: u32, interface: str, version: u32) -> u32 fails { NiriClientError } {
-    let id = l.new_id()
-    let made = bwl.UntypedNewId { interface: interface.clone(), version, id }
-    l.put() { mut w => try bwl.proto.wayland.encode_wl_registry_bind(mut w, REGISTRY_ID, name, made) }?
-    id
-}
-
-/// Begins an exchange about the output named `name`, and returns its place in `outputs`.
-priv fn NiriLink.begin(mut l: NiriLink, name: str) -> u64
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
-{
-    if !l.usable {
-        fail .Io { detail: "the connection to the compositor was given up after an earlier failure" }
-    }
-    l.usable = false
-    // Outputs come and go.
-    l.take_in()?
-    if l.outputs.any({ o => o.name.is_empty() }) {
-        l.round_trip()?
-    }
-    let .Some(at) = l.outputs.find_index({ o => o.name == name }) else {
-        l.usable = true
-        fail .NotFound { detail: "no output is named '$name'" }
-    }
-    at
-}
-
-/// When an answer that is asked for now must be there.
-priv fn niri_deadline() -> u64 needs { std.sys.Clock } {
-    monotonic_ms().saturating_add(NIRI_REPLY_LIMIT_MS)
-}
-
-/// Waits until there is something to read, or returns false at `deadline`.
-priv fn wait_readable(mut poller: std.sys.Poller, deadline: u64) -> bool
-    needs { std.sys.Clock, std.sys.Poll }
-    fails { NiriClientError }
-{
-    let ready: Vec<std.sys.PollEvent> = []
-    while ready.is_empty() {
-        let now = monotonic_ms()
-        if now >= deadline {
-            return false
-        }
-        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some((deadline - now).saturating_mul(1_000_000))) catch {
-            e => fail niri_io("wait for an answer", e)
-        }
-    }
-    true
-}
-
-/// Sends `tx` from its byte `start` on, waiting while the socket is full.
-priv fn send_bytes(sock: std.os.Fd, tx: std.bytes.Bytes, start: u64) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    let deadline = niri_deadline()
-    let sent = start
-    while sent < tx.len() {
-        match (try std.sys.Net.send_from(sock, tx, sent)) {
-            .Ok(n) => sent += n
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) {
-                    fail e.clone()
-                }
-                if monotonic_ms() >= deadline {
-                    fail std.sys.io(.TimedOut, "")
-                }
-                std.sys.Clock.sleep(std.time.Duration { ns: SEND_RETRY_NS })
-            }
-        }
-    }
-}
-
-priv fn niri_io(what: str, e: std.sys.IoError) -> NiriClientError {
-    NiriClientError.Io { detail: "cannot $what: ${e.kind.message()}" }
+    let NiriLink { wl, .. } = move link
+    close_wl_link(move wl)
 }
 
 // Requests to niri.
@@ -553,24 +108,24 @@ priv fn niri_io(what: str, e: std.sys.IoError) -> NiriClientError {
 /// Sends `request` to niri on a connection of its own, and returns the line of the answer.
 priv fn ask_niri(socket: str, request: str) -> str
     needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
+    fails { WlClientError }
 {
-    let (sock, poller) = connect_niri(socket)?
+    let (sock, poller) = connect_polled(socket)?
     defer std.sys.Net.close_quiet(move sock)
     defer { std.sys.Poll.close(mut poller) ?? () }
     let line = std.bytes.Bytes.new()
     line.push_str(request)
     line.push_byte('\n')
-    send_bytes(sock, line, 0) catch { e => fail niri_io("ask niri", e) }
+    send_bytes(sock, line, 0) catch { e => fail socket_io("ask niri", e) }
     line.clear()
-    let deadline = niri_deadline()
+    let deadline = reply_deadline()
     while line.is_empty() || line.view_of()[line.len() - 1] != '\n' {
         match (try std.sys.Net.recv_upto(sock, mut line, READ_CHUNK)) {
             .Ok(0) => fail .Io { detail: "niri hung up before it answered" }
             .Ok(_) => ()
             .Err(e) => {
                 if !(e.kind is .WouldBlock) {
-                    fail niri_io("read the answer of niri", e)
+                    fail socket_io("read the answer of niri", e)
                 }
                 if !wait_readable(mut poller, deadline)? {
                     fail .Io { detail: "niri did not answer in time" }
@@ -582,7 +137,7 @@ priv fn ask_niri(socket: str, request: str) -> str
 }
 
 /// What niri answered to the request `name`.
-priv fn niri_answer<T: std.Json>(line: str, name: str) -> T fails { NiriClientError } {
+priv fn niri_answer<T: std.Json>(line: str, name: str) -> T fails { WlClientError } {
     let bytes = std.bytes.of_str(line)
     try {
         std.json.Cursor.new(bytes).field("Ok")?.field(name)?.decode<T>()?
@@ -598,18 +153,19 @@ priv fn shortened(line: str) -> str {
 
 priv fn NiriLink.fetch_outputs(mut l: NiriLink) -> Vec<NiriOutputInfo>
     needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
+    fails { WlClientError }
 {
     let listed = outputs_of(ask_niri(l.niri_socket, "\"Outputs\"")?, ask_niri(l.niri_socket, "\"Workspaces\"")?)?
-    l.sizes.clear()
+    l.wl.hints.clear()
     for o in listed {
-        l.sizes.insert(o.name.clone(), (o.logical_width, o.logical_height))
+        l.wl.hints.insert(o.name.clone(), OutputLayout { name: o.name.clone(), logical_x: o.logical_x, logical_y: o.logical_y,
+            logical_w: o.logical_width, logical_h: o.logical_height, physical_w: 0, physical_h: 0, scale_120: scale_in_120(o.scale), focused: o.focused })
     }
     listed
 }
 
 /// The outputs that are on. The one that shows the focused workspace has the focus.
-priv fn outputs_of(outputs: str, workspaces: str) -> Vec<NiriOutputInfo> fails { NiriClientError } {
+priv fn outputs_of(outputs: str, workspaces: str) -> Vec<NiriOutputInfo> fails { WlClientError } {
     let known: Map<str, WireOutput> = niri_answer(outputs, "Outputs")?
     let spaces: Vec<WireWorkspace> = niri_answer(workspaces, "Workspaces")?
     let listed: Vec<NiriOutputInfo> = []
@@ -626,12 +182,12 @@ priv fn outputs_of(outputs: str, workspaces: str) -> Vec<NiriOutputInfo> fails {
 
 priv fn fetch_niri_windows(socket: str) -> Vec<NiriWindowInfo>
     needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
+    fails { WlClientError }
 {
     windows_of(ask_niri(socket, "\"Windows\"")?, ask_niri(socket, "\"Workspaces\"")?)?
 }
 
-priv fn windows_of(windows: str, workspaces: str) -> Vec<NiriWindowInfo> fails { NiriClientError } {
+priv fn windows_of(windows: str, workspaces: str) -> Vec<NiriWindowInfo> fails { WlClientError } {
     let known: Vec<WireWindow> = niri_answer(windows, "Windows")?
     let spaces: Vec<WireWorkspace> = niri_answer(workspaces, "Workspaces")?
     let listed: Vec<NiriWindowInfo> = []
@@ -660,495 +216,10 @@ priv fn focus_output_action(name: str) -> str {
 /// Has niri take `action`. Returns once it did.
 priv fn take_niri_action(socket: str, action: str)
     needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
+    fails { WlClientError }
 {
     let line = ask_niri(socket, "{\"Action\":$action}")?
     if line.trim() != "{\"Ok\":\"Handled\"}" {
         fail .Protocol { detail: "niri answered $action with: ${shortened(line)}" }
     }
-}
-
-// Captures.
-
-/// Captures the output named `name` without its pointer. A picture that is a whole number of times as large as the output
-/// in logical pixels is brought down to those. `with_damage` waits until something changed since the last such capture.
-priv fn NiriLink.capture(mut l: NiriLink, name: str, with_damage: bool) -> NiriCapture
-    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs }
-    fails { NiriClientError }
-{
-    if !l.sizes.contains(name) {
-        l.fetch_outputs()?
-    }
-    let at = l.begin(name)?
-    let taken = l.take_shot(l.outputs[at].obj, with_damage)?
-    l.usable = true
-    let .Some((shot, layout)) = taken else { fail .Io { detail: "the compositor did not capture '$name'" } }
-    let by = shrink_by(layout, l.sizes.lookup(name) ?? (0, 0))
-    NiriCapture {
-        output: name.clone(),
-        width: layout.width / by,
-        height: layout.height / by,
-        rgba: rgba_of(l.raw.view_of(), layout, shot.y_invert, by),
-        damage: [frame_damage(d, layout, shot.y_invert, by) for d in shot.damage],
-    }
-}
-
-/// Has the compositor write a picture of `output` into the file, and reads it into `raw`. Returns `.None` when there is
-/// no picture.
-priv fn NiriLink.take_shot(mut l: NiriLink, output: u32, with_damage: bool) -> Option<(Shot, ShotLayout)>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
-    fails { NiriClientError }
-{
-    let (screencopy, frame, pool) = (l.screencopy, l.new_id(), l.pool)
-    l.put() { mut w =>
-        try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, screencopy, frame, 0, output)
-    }?
-    l.shot = .Some(Shot { frame })
-    l.flush()?
-    let one_kind = l.screencopy_version < BUFFER_DONE_SINCE
-    l.await_shot() { s => s.described || (one_kind && s.layout is .Some(_)) }?
-    let layout: Option<ShotLayout> = if l.shot is .Some(s) { s.layout } else { .None }
-    if layout is .Some(b) {
-        let len = shot_len(b)?
-        l.make_room(len)?
-        let buffer = l.new_id()
-        l.put() { mut w =>
-            try {
-                let (width, height, stride) = (b.width.to_i32(), b.height.to_i32(), b.stride.to_i32())
-                bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, pool, buffer, 0, width, height, stride, b.format)?
-                if with_damage {
-                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, frame, buffer)?
-                } else {
-                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, frame, buffer)?
-                }
-            }
-        }?
-        l.flush()?
-        l.await_shot() { s => s.ready is .Some(_) }?
-        l.put() { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, buffer) }?
-    }
-    l.put() { mut w => try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_destroy(mut w, frame) }?
-    l.flush()?
-    let .Some(shot) = std.mem.replace(mut l.shot, .None) else { return .None }
-    let .Some(b) = layout else { return .None }
-    if shot.ready != .Some(true) {
-        return .None
-    }
-    let len = shot_len(b)?
-    l.raw.clear()
-    let read = std.sys.Fs.read_at(l.file, 0, len, mut l.raw) catch { e => fail niri_io("read a capture", e) }
-    if read != len {
-        fail .Io { detail: "the file for captures ends after $read of $len bytes" }
-    }
-    .Some((shot, b))
-}
-
-/// Waits until `holds` is true of the capture at hand, or that failed, or the time is over.
-priv fn NiriLink.await_shot(mut l: NiriLink, holds: (Shot) -> bool)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
-{
-    let deadline = niri_deadline()
-    while l.shot is .Some(s) && s.ready != .Some(false) && !holds(s) {
-        if !l.await_events(deadline)? {
-            return
-        }
-    }
-}
-
-/// Makes the file for captures hold at least `len` bytes.
-priv fn NiriLink.make_room(mut l: NiriLink, len: u64) needs { std.sys.Fs } fails { NiriClientError } {
-    if len <= l.file_len {
-        return
-    }
-    std.sys.Fs.truncate(l.file, len) catch { e => fail niri_io("make room for a capture", e) }
-    let pool = l.pool
-    l.put() { mut w => try bwl.proto.wayland.encode_wl_shm_pool_resize(mut w, pool, len.to_i32()) }?
-    l.file_len = len
-}
-
-/// `shot` once the compositor told `event` of it.
-priv fn Shot.with(shot: Shot, event: bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Event) -> Shot {
-    let next = shot.clone()
-    match event {
-        .Buffer { format, width, height, stride } => {
-            if next.layout is .None && format is ARGB8888 | XRGB8888 | ABGR8888 | XBGR8888 {
-                next.layout = .Some(ShotLayout { format, width, height, stride })
-            }
-        }
-        .BufferDone => next.described = true
-        .Flags(flags) => next.y_invert = (flags & bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0
-        .Damage { x, y, width, height } => next.damage.push(Rect { x: x.to_i32(), y: y.to_i32(), width, height })
-        .Ready { .. } => next.ready = .Some(true)
-        .Failed => next.ready = .Some(false)
-        .LinuxDmabuf { .. } => ()
-    }
-    next
-}
-
-/// How many bytes the picture takes, which a pool must be able to hold.
-priv fn shot_len(b: ShotLayout) -> u64 fails { NiriClientError } {
-    let len = b.stride.to_u64() * b.height.to_u64()
-    if b.width == 0 || len == 0 || b.stride.to_u64() < b.width.to_u64() * 4 || len > std.i32.MAX.to_u64() {
-        fail .Protocol { detail: "a capture of ${b.width}x${b.height} pixels in lines of ${b.stride} bytes" }
-    }
-    len
-}
-
-/// How many pixels of the picture lie side by side in one of an output of `logical` size, or 1 when that is no whole
-/// number.
-priv fn shrink_by(b: ShotLayout, logical: (u32, u32)) -> u32 {
-    let (width, height) = logical
-    if width == 0 || height == 0 || b.width % width != 0 || b.height % height != 0 || b.width / width != b.height / height {
-        return 1
-    }
-    b.width / width
-}
-
-/// The picture in `raw` as RGBA with its top line first, where each pixel is the mean of `by` times `by`.
-priv fn rgba_of(raw: [u8], b: ShotLayout, y_invert: bool, by: u32) -> Vec<u8> {
-    let (width, height, side) = ((b.width / by).to_u64(), (b.height / by).to_u64(), by.to_u64())
-    let (red, blue): (u64, u64) = if b.format is ABGR8888 | XBGR8888 { (0, 2) } else { (2, 0) }
-    let opaque = b.format is XRGB8888 | XBGR8888
-    let parts = by * by
-    let out = Vec.filled<u8>(width * height * 4, 255)
-    for y in 0..height {
-        let row = out.slice_mut(y * width * 4, (y + 1) * width * 4)
-        for x in 0..width {
-            let (r, g, bl, a): (u32, u32, u32, u32) = (parts / 2, parts / 2, parts / 2, parts / 2)
-            for i in 0..side {
-                let line = y * side + i
-                let from_top = if y_invert { b.height.to_u64() - 1 - line } else { line }
-                let start = from_top * b.stride.to_u64() + x * side * 4
-                let cells = raw[start..start + side * 4]
-                for j in 0..side {
-                    r += cells[j * 4 + red].to_u32()
-                    g += cells[j * 4 + 1].to_u32()
-                    bl += cells[j * 4 + blue].to_u32()
-                    a += cells[j * 4 + 3].to_u32()
-                }
-            }
-            row[x * 4] = (r / parts).to_u8()
-            row[x * 4 + 1] = (g / parts).to_u8()
-            row[x * 4 + 2] = (bl / parts).to_u8()
-            if !opaque {
-                row[x * 4 + 3] = (a / parts).to_u8()
-            }
-        }
-    }
-    out
-}
-
-/// The damage `d` of the picture in pixels of the frame, with every pixel that it touches.
-priv fn frame_damage(d: Rect, b: ShotLayout, y_invert: bool, by: u32) -> Rect {
-    let (n, x, bottom_up) = (by.to_i64(), d.x.to_i64(), b.height.to_i64() - d.y.to_i64() - d.height.to_i64())
-    let y = if y_invert { bottom_up } else { d.y.to_i64() }
-    let (left, top) = (x / n, y / n)
-    let (right, bottom) = ((x + d.width.to_i64() + n - 1) / n, (y + d.height.to_i64() + n - 1) / n)
-    Rect { x: left.to_i32(), y: top.to_i32(), width: (right - left).to_u32(), height: (bottom - top).to_u32() }
-}
-
-// Input.
-
-/// One request to a virtual device. Buttons and keys are evdev codes.
-@derive(Copy, std.Eq, std.Show)
-priv enum DeviceMove {
-    /// In pixels of the frame.
-    Point { x: f64, y: f64 }
-    Button { code: u32, pressed: bool }
-    Wheel { dx: f64, dy: f64 }
-    Key { code: u32, pressed: bool }
-    /// Which modifiers are held from now on, as real modifiers of `bwl.MINIMAL_XKB_KEYMAP`.
-    Mods { mask: u32 }
-}
-
-/// Requests that go out together, some time after the part before them.
-@derive(std.Eq, std.Show)
-priv struct DevicePart {
-    pause_ns: i64 = 0
-    moves: Vec<DeviceMove>
-}
-
-/// A key and whether Shift is held with it.
-@derive(Copy, std.Eq, std.Show)
-priv struct KeyStroke {
-    code: u32
-    shift: bool = false
-}
-
-/// What the virtual devices do for `events`, in parts, for the client to see a drag or a path move, and to settle
-/// after a click or a chord before more keys. Fails when there is no key or button for something, or a path has no second point.
-priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<DevicePart> fails { NiriClientError } {
-    let parts: Vec<DevicePart> = []
-    let part: Vec<DeviceMove> = []
-    let pause_ns: i64 = 0
-    let settle_ns: i64 = 0
-    for event in events {
-        if settle_ns > 0 && (event is .Key { .. } || event is .Type { .. }) {
-            parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
-            pause_ns = settle_ns
-        }
-        settle_ns = match event {
-            .Click { .. } => CLICK_FOCUS_NS
-            .Key { mods, .. } if !mods.is_empty() => CHORD_SETTLE_NS
-            _ => 0
-        }
-        match event {
-            .Click { x, y, button, clicks } => {
-                let code = button_code(button)?
-                part.push(.Point { x, y })
-                for _ in 0..clicks {
-                    part.push(.Button { code, pressed: true })
-                    part.push(.Button { code, pressed: false })
-                }
-            }
-            .Drag { x1, y1, x2, y2, button, steps } => {
-                let code = button_code(button)?
-                part.push(.Point { x: x1, y: y1 })
-                part.push(.Button { code, pressed: true })
-                let moves = drag_moves(steps)
-                for i in 1..=moves {
-                    parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
-                    pause_ns = DRAG_MOVE_NS
-                    let done = i.to_f64() / moves.to_f64()
-                    part.push(.Point { x: x1 + (x2 - x1) * done, y: y1 + (y2 - y1) * done })
-                }
-                parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
-                part.push(.Button { code, pressed: false })
-            }
-            .Path { points, button, duration_ms } => {
-                if points.len() < 2 {
-                    fail .Protocol { detail: "a path needs at least 2 points" }
-                }
-                let code = button_code(button)?
-                part.push(.Point { x: points[0].x, y: points[0].y })
-                part.push(.Button { code, pressed: true })
-                for i in 1..points.len() {
-                    parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
-                    pause_ns = path_step_ms(points.len(), duration_ms).to_i64() * 1_000_000
-                    part.push(.Point { x: points[i].x, y: points[i].y })
-                }
-                parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
-                pause_ns = 0
-                part.push(.Button { code, pressed: false })
-            }
-            .Hold { key, button, x, y } | .Release { key, button, x, y } => {
-                let pressed = event is .Hold { .. }
-                if x is .Some(px) && y is .Some(py) { part.push(.Point { x: px, y: py }) }
-                if key is .Some(k) {
-                    let code = hold_keycode(k)?
-                    part.push(.Key { code, pressed })
-                    if modifier_bit(code) != 0 { part.push(.Mods { mask: 0 }) }
-                } else if button is .Some(b) {
-                    part.push(.Button { code: button_code(b)?, pressed })
-                }
-            }
-            .Move { x, y } => part.push(.Point { x, y })
-            .Scroll { x, y, dx, dy } => {
-                part.push(.Point { x, y })
-                part.push(.Wheel { dx, dy })
-            }
-            .Type { text, .. } => {
-                for i in 0..text.len() {
-                    let .Some(stroke) = ascii_stroke(text.byte(i)) else {
-                        fail .Protocol { detail: "the text has a character that a US keyboard has no key for" }
-                    }
-                    part.push(.Mods { mask: if stroke.shift { 1 } else { 0 } })
-                    part.push(.Key { code: stroke.code, pressed: true })
-                    part.push(.Key { code: stroke.code, pressed: false })
-                }
-                part.push(.Mods { mask: 0 })
-            }
-            .Key { key, mods } => part.append_copy(chord_moves(key, mods)?)
-        }
-    }
-    parts.push(DevicePart { pause_ns, moves: part })
-    parts
-}
-
-priv fn button_code(name: str) -> u32 fails { NiriClientError } {
-    match name {
-        "left" => 272
-        "right" => 273
-        "middle" => 274
-        _ => fail .Protocol { detail: "a button is left, right or middle, not '$name'" }
-    }
-}
-
-priv fn hold_keycode(key: str) -> u32 fails { NiriClientError } {
-    if key.len() == 1 && ascii_stroke(key.byte(0)) is .Some(s) { return s.code }
-    let name = alias_of(key, KEY_ALIASES) ?? alias_of(key, MOD_ALIASES) ?? key.clone()
-    let .Some(code) = bwl.evdev_key_from_name(name) else { fail .Protocol { detail: "there is no key '$key'" } }
-    code
-}
-
-priv fn modifier_bit(code: u32) -> u32 {
-    match code {
-        42 | 54 => 1
-        29 | 97 => 4
-        56 | 100 => 8
-        125 | 126 => 64
-        _ => 0
-    }
-}
-
-/// Presses and releases `key` while `mods` are held.
-priv fn chord_moves(key: str, mods: Vec<str>) -> Vec<DeviceMove> fails { NiriClientError } {
-    let found = if key.len() == 1 {
-        ascii_stroke(key.byte(0))
-    } else {
-        let name = alias_of(key, KEY_ALIASES) ?? alias_of(key, MOD_ALIASES) ?? key.clone()
-        bwl.evdev_key_from_name(name).map { move code => KeyStroke { code } }
-    }
-    let .Some(stroke) = found else { fail .Protocol { detail: "there is no key '$key'" } }
-    let held: Vec<(u32, u32)> = []
-    for name in mods {
-        let modifier: (u32, u32) = match alias_of(name, MOD_ALIASES) ?? "" {
-            "Shift" => (42, 1)
-            "Ctrl" => (29, 4)
-            "Alt" => (56, 8)
-            "Super" => (125, 64)
-            _ => fail .Protocol { detail: "a modifier is Ctrl, Shift, Alt or Super, not '$name'" }
-        }
-        if !held.contains(modifier) { held.push(modifier) }
-    }
-    if stroke.shift && !held.contains((42, 1)) { held.push((42, 1)) }
-    let moves: Vec<DeviceMove> = []
-    let mask: u32 = 0
-    for (code, bit) in held {
-        moves.push(.Key { code, pressed: true })
-        mask |= bit
-    }
-    moves.push(.Mods { mask })
-    moves.push(.Key { code: stroke.code, pressed: true })
-    moves.push(.Key { code: stroke.code, pressed: false })
-    held.reverse()
-    for (code, _) in held {
-        moves.push(.Key { code, pressed: false })
-    }
-    moves.push(.Mods { mask: 0 })
-    moves
-}
-
-/// The key of a US keyboard that gives `c`, or `.None` when there is none.
-priv fn ascii_stroke(c: u8) -> Option<KeyStroke> {
-    let name = match c {
-        '\n' => "Return"
-        '\t' => "Tab"
-        _ => {
-            if c < ' ' || c > '~' {
-                return .None
-            }
-            let (plain, shift) = (lower_byte(c), lower_byte(c) != c)
-            let pairs = std.bytes.of_str(SHIFTED)
-            for i in 0..pairs.len() / 2 {
-                if pairs[i * 2] == c {
-                    plain = pairs[i * 2 + 1]
-                    shift = true
-                }
-            }
-            return bwl.evdev_key_from_name(std.text.from_utf8_lossy([plain])).map { move code => KeyStroke { code, shift } }
-        }
-    }
-    bwl.evdev_key_from_name(name).map { move code => KeyStroke { code } }
-}
-
-/// Applies `events`, whose points are pixels of a frame of the output named `name`. Returns once the compositor took all.
-priv fn NiriLink.send_input(mut l: NiriLink, name: str, width: u32, height: u32, events: Vec<DesktopEvent>)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
-    fails { NiriClientError }
-{
-    if width == 0 || height == 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
-        fail .Protocol { detail: "input for a frame of ${width}x$height" }
-    }
-    let parts = device_moves(events)?
-    let pointer = if name.is_empty() && !events.any(|e| !(e is .Release { .. })) {
-        0u32
-    } else {
-        let at = l.begin(name)?
-        l.pointer_on(at)?
-    }
-    let keyboard = l.keyboard
-    for part in parts {
-        std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns })
-        let time = monotonic_ms().to_u32()
-        for step in part.moves {
-            let device = pointer
-            if step is .Button { code, pressed } {
-                if pressed { l.held_buttons.insert(code, pointer) }
-                else { device = l.held_buttons.remove(code) ?? pointer }
-                if device == 0 { continue }
-            }
-            if step is .Key { code, pressed } { l.held_mods = held_mask(l.held_mods, code, pressed) }
-            let actual = if step is .Mods { mask } { DeviceMove.Mods { mask: mask | l.held_mods } } else { step }
-            l.put() { mut w => try actual.encode(mut w, device, keyboard, time, width, height) }?
-        }
-        l.flush()?
-    }
-    l.round_trip()?
-    l.usable = true
-}
-
-/// The virtual pointer on the output at `at`, which is made when it is first needed.
-priv fn NiriLink.pointer_on(mut l: NiriLink, at: u64) -> u32 fails { NiriClientError } {
-    if l.outputs[at].pointer != 0 {
-        return l.outputs[at].pointer
-    }
-    let (pointers, seat, output, id) = (l.pointers, l.seat, l.outputs[at].obj, l.new_id())
-    let on_output = l.pointer_version >= POINTER_ON_OUTPUT_SINCE
-    l.put() { mut w =>
-        if on_output {
-            try bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
-                mut w, pointers, .Some(seat), .Some(output), id,
-            )
-        } else {
-            try bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer(mut w, pointers, .Some(seat), id)
-        }
-    }?
-    l.outputs[at].pointer = id
-    id
-}
-
-/// Writes the requests for `step` on a frame of `width` x `height` pixels.
-priv fn DeviceMove.encode(step: DeviceMove, mut w: bwl.WireWriter, pointer: u32, keyboard: u32, time: u32, width: u32, height: u32)
-    fails { bwl.WireError }
-{
-    match step {
-        .Point { x, y } => {
-            let (across, down) = (width * POINTER_PARTS, height * POINTER_PARTS)
-            let (left, top) = (pointer_part(x, across), pointer_part(y, down))
-            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_motion_absolute(mut w, pointer, time, left, top, across, down)?
-            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, pointer)?
-        }
-        .Button { code, pressed } => {
-            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_button(mut w, pointer, time, code, if pressed { 1 } else { 0 })?
-            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, pointer)?
-        }
-        .Wheel { dx, dy } => {
-            let source = bwl.proto.wayland.WL_POINTER_AXIS_SOURCE_WHEEL
-            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis_source(mut w, pointer, source)?
-            for (axis, by) in [
-                (bwl.proto.wayland.WL_POINTER_AXIS_VERTICAL_SCROLL, dy), (bwl.proto.wayland.WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx),
-            ] {
-                if by != 0.0 {
-                    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis(mut w, pointer, time, axis, bwl.Fixed.from_f64(by))?
-                }
-            }
-            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, pointer)?
-        }
-        .Key { code, pressed } => {
-            bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, keyboard, time, code, if pressed { 1 } else { 0 })?
-        }
-        .Mods { mask } => bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_modifiers(mut w, keyboard, mask, 0, 0, 0)?
-    }
-}
-
-/// The position of a virtual pointer that stands for the coordinate `v`, one of `extent`.
-priv fn pointer_part(v: f64, extent: u32) -> u32 {
-    std.num.clamp(std.f64.round(v * POINTER_PARTS.to_f64()).to_i64(), 0, extent.to_i64() - 1).to_u32()
-}
-
-priv fn held_mask(mask: u32, code: u32, pressed: bool) -> u32 {
-    let bit = modifier_bit(code)
-    if pressed { mask | bit } else { mask & (std.u32.MAX - bit) }
 }

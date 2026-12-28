@@ -47,7 +47,7 @@ priv fn serve_test_bleed(listener: std.os.Fd, cancel: () -> bool) -> TestBleedLo
         let result = match req.method {
             // The socket is an agent's until it has asked for a handoff, and then the human's.
             "status" => if log.handoff { r#"{"principal_world_id":1}"# } else { r#"{"principal_world_id":2}"# }
-            "windows" => r#"[{"win_id":6,"world_id":1,"client_id":12,"rect":{"x":0,"y":0,"w":4,"h":1},"title":"human","app_id":"foot","focused":true},{"win_id":7,"world_id":2,"client_id":42,"rect":{"x":9,"y":8,"w":640,"h":480},"title":"agent","app_id":"foot","focused":true}]"#
+            "windows" => r#"[{"win_id":6,"world_id":1,"client_id":12,"rect":{"x":0,"y":0,"w":4,"h":1},"title":"human","app_id":"foot","focused":true},{"win_id":7,"world_id":2,"client_id":42,"rect":{"x":9,"y":8,"w":2,"h":1},"title":"agent","app_id":"foot","focused":true}]"#
             "shot" => {
                 if raw.contains("\"win_id\":99") {
                     std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32003,\"message\":\"unknown window 99\"}}\n")?
@@ -110,7 +110,7 @@ priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { Desk
     verify_desktop_conformance(target)?
     assert Desktop.targets()?.len() == 1
     let frame = Desktop.capture(target, true)?
-    assert frame.rgba == test_bleed_pixels() && frame.token.opaque == "bleed:7:10"
+    assert frame.rgba == test_bleed_pixels() && frame.token.opaque == "bleed:7:10:2:1"
     let unknown = TargetId { value: "99" }
     assert (try Desktop.capture(unknown, false)) is .Err(.NotFound { .. })
     let wrong = FrameToken { opaque: "bleed:6:10" }
@@ -121,7 +121,7 @@ priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { Desk
     let mask = Rect { x: 1, y: 0, width: 1, height: 1 }
     let settled = Desktop.settle(target, frame.token, 0, 100, [mask])?
     assert settled.quiet && settled.changed_rects.is_empty() && settled.ignored_updates == 1
-    assert settled.token.opaque == "bleed:7:11"
+    assert settled.token.opaque == "bleed:7:11:2:1"
     let events: Vec<DesktopEvent> = [
         .Click { x: 1.0, y: 0.0, button: "right" },
         .Drag { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, steps: 2 },
@@ -132,7 +132,7 @@ priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { Desk
     assert Desktop.act(target, settled.token, events, guard)? is .Applied { applied: 5, proof: .Atomic, now } && now == settled.token
     // The click broke off after the first of its three steps, so it is not applied.
     let stale = Desktop.act(target, settled.token, [.Click { x: 1.0, y: 0.0 }], .WholeTarget)?
-    assert stale is .Stale { applied: 0, changed, now } && changed == [from_bleed_rect(r) for r in test_bleed_stale()] && now.opaque == "bleed:7:12"
+    assert stale is .Stale { applied: 0, changed, now } && changed == [from_bleed_rect(r) for r in test_bleed_stale()] && now.opaque == "bleed:7:12:2:1"
     assert Desktop.act(target, settled.token, events, .None)? is .Locked { applied: 0, .. }
     // Three steps of the click and two of the drag.
     assert Desktop.act(target, settled.token, events, .None)? is .TargetLost { applied: 1, .. }
@@ -278,7 +278,7 @@ test "bleed_plan: a path takes its duration, a click lets the focus settle, and 
 
 priv fn test_bleed_batch(guard: InputGuard) -> BleedBatch {
     let batch = BleedBatch { world_id: 1, steps: [], expect_seq: .None, guard_win_id: 7, target_win_id: 7 }
-    bleed_guard(mut batch, 5, guard)
+    bleed_guard(mut batch, 5, guard, BleedScale {})
     batch
 }
 
@@ -391,5 +391,70 @@ test "R2 AF_UNIX bleed mid-pause cancellation sends an up before EOF and returns
             seen
         }
         assert log.batches.len() == 2 && log.batches[1].steps == [.PointerButton { world_id: 2, button: 272, pressed: false }]
+    }
+}
+
+/// Test the actual Desktop layer, including the JSON handed to input_batch and stale/settled replies.
+priv layer ScaledBleed(scale: u32): BleedTransport {
+    fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) {
+        let side = scale / 3
+        (DesktopFrame { token: bleed_token(win_id, 7, side, side), width: side, height: side,
+            rgba: Vec.filled<u8>(side.to_u64() * side.to_u64() * 4, 0) }, [Rect { x: 2, y: 4, width: 4, height: 6 }])
+    }
+    fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError } {
+        let result = match method {
+            "status" => r#"{"principal_world_id":1}"#
+            "windows" => std.json.encode<Vec<BleedWindow>>([BleedWindow { win_id: 7, world_id: 2, client_id: 42, focused: true, title: "test", app_id: "app",
+                rect: BleedRect { x: 5, y: 4, w: 40, h: 40 }, scale_x120: scale }])
+            "wait" => std.json.encode(BleedWaited { satisfied: true, win_id: .Some(7), damage_seq: 7 })
+            "input_batch" => {
+                let batch = std.json.decode<BleedBatch>(params) catch { _ => fail .Protocol { detail: "batch" } }
+                let positions: Vec<(f64, f64)> = []
+                for step in batch.steps { if step is .PointerMotion { x, y, .. } { positions.push((x, y)) } }
+                if batch.expect_seq.is_some() {
+                    assert positions == [(6.0,12.0)]
+                    let margin: u32 = if scale == 120 { 16 } else { 0 }
+                    let guard: BleedRect = match scale {
+                        120 => BleedRect { x: 18, y: 18, w: 6, h: 6 }
+                        180 => BleedRect { x: 1, y: 1, w: 26, h: 26 }
+                        _ => BleedRect { x: 1, y: 1, w: 19, h: 19 }
+                    }
+                    assert batch.guard_rect == .Some(guard) && batch.guard_margin == margin
+                    let side = 720 / scale
+                    assert batch.guard_ignore_rects == [BleedRect { x: side.to_i32(), y: side.to_i32(), w: side, h: side }]
+                } else {
+                    assert positions == [(6.0,12.0),(12.0,6.0),(12.0,6.0),(6.0,12.0),(6.0,12.0),(12.0,6.0),(6.0,12.0),(12.0,6.0)]
+                }
+                std.json.encode(BleedApplied { applied: 0, aborted: true, reason: .Some("stale"), damage_seq: 8,
+                    stale_rects: [BleedRect { x: 2, y: 4, w: 4, h: 6 }] })
+            }
+            _ => fail .Protocol { detail: "unexpected $method" }
+        }
+        try { jsonrpc.parse_response_view_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}", jsonrpc.Options.default())?.to_response()? } catch { _ => fail .Protocol { detail: "response" } }
+    }
+}
+
+test "bleed: 1x, 1.5x and 2x pointer gestures, padded guards, masks, stale and settle damage" {
+    for scale in [120u32, 180, 240] {
+        provide { ScaledBleed(scale), Desktop.Bleed("fixture") } {
+            let target = TargetId { value: "7" }
+            let basis = Desktop.capture(target, true)?.token
+            let a = scale.to_f64() / 20.0
+            let b = a * 2.0
+            let guard = InputGuard.Region { rects: [Rect { x: 18, y: 18, width: 6, height: 6 }], ignore: [Rect { x: 6, y: 6, width: 6, height: 6 }] }
+            let unit = scale / 60
+            let changed = Rect { x: unit.to_i32(), y: (2 * unit).to_i32(), width: 2 * unit, height: 3 * unit }
+            let stale = Desktop.act(target, basis, [.Click { x: a, y: b }], guard)?
+            assert stale is .Stale { changed: damage, .. } && damage == [changed]
+            let events: Vec<DesktopEvent> = [
+                .Drag { x1: a, y1: b, x2: b, y2: a, steps: 1 }, .Path { points: [Pt { x: b, y: a }, Pt { x: a, y: b }] },
+                .Move { x: a, y: b }, .Scroll { x: b, y: a, dx: 0.0, dy: 2.0 },
+                .Hold { button: .Some("left"), x: .Some(a), y: .Some(b) }, .Release { button: .Some("left"), x: .Some(b), y: .Some(a) },
+            ]
+            assert Desktop.act(target, basis, events, .None)? is .Stale { .. }
+            let before = bleed_token(7, 6, scale / 3, scale / 3)
+            assert Desktop.settle(target, before, 0, 0, [])?.changed_rects == [changed]
+            assert Desktop.settle(target, before, 0, 0, [changed])?.ignored_updates == 1
+        }
     }
 }

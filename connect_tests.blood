@@ -37,3 +37,9 @@ test "connect: Codex keeps quoted dotted names and strings containing section te
     let merged = merge_codex(prefix, ["mcp"])?
     assert merged.starts_with(prefix) && merged.ends_with("args = [\"mcp\"]\n")
 }
+
+test "connect: Hyprland registration carries both socket overrides" {
+    let args = server_args(.Hyprland { socket: .Some("/h"), wayland_display: .Some("wayland-7") })
+    assert args == ["mcp", "--backend", "hyprland", "--hyprland-socket", "/h", "--wayland-display", "wayland-7"]
+    assert merge_codex("", args)?.contains(std.json.encode(args))
+}

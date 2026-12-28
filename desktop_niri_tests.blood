@@ -15,7 +15,7 @@ priv struct NiriScript {
         NiriWindowInfo { id: 13, app_id: "gone", title: "", width: 90, height: 80 },
     ]
     /// Served in order. The last one stays.
-    frames: Vec<NiriCapture>
+    frames: Vec<WlCapture>
     /// How many lists still show the old focus after a change of it, and what gets it then.
     focus_lag: u64 = 0
     pending: Option<str> = .None
@@ -55,8 +55,8 @@ priv layer ScriptedNiri(move start: NiriScript): NiriTransport, NiriSpy {
             s.ask_focus(output_name)
         })
     }
-    fn capture_output(output_name: str, with_damage: bool) -> NiriCapture {
-        held.with_mutex(|mut s: NiriScript| -> NiriCapture {
+    fn capture_output(output_name: str, with_damage: bool) -> WlCapture {
+        held.with_mutex(|mut s: NiriScript| -> WlCapture {
             s.calls.push("capture $output_name $with_damage")
             let frame = s.frames[0].clone()
             if s.frames.len() > 1 { s.frames.try_remove(0) }
@@ -97,10 +97,10 @@ priv fn NiriScript.shift_focus(mut s: NiriScript) {
 }
 
 /// A picture of 100x100 pixels in which those at `pixels` differ from the plain one.
-priv fn shown(pixels: [(u64, u64)]) -> NiriCapture {
+priv fn shown(pixels: [(u64, u64)]) -> WlCapture {
     let rgba = Vec.filled<u8>(40_000, 20)
     for (x, y) in pixels { rgba[(y * 100 + x) * 4 + 1] = 250 }
-    NiriCapture { output: "DP-4", width: 100, height: 100, rgba }
+    WlCapture { output: "DP-4", width: 100, height: 100, rgba }
 }
 
 priv fn dp4() -> TargetId { TargetId { value: "output:DP-4" } }
@@ -214,7 +214,7 @@ test "desktop niri: tokens of other targets and broken ones are InvalidToken, an
 }
 
 /// What [[press]] under `guard` comes to when `after` shows by then, and whether it was sent.
-priv fn pressed_on(guard: InputGuard, after: NiriCapture) -> (InputOutcome, bool) needs { std.sys.Clock } fails { DesktopError } {
+priv fn pressed_on(guard: InputGuard, after: WlCapture) -> (InputOutcome, bool) needs { std.sys.Clock } fails { DesktopError } {
     provide { ScriptedNiri(NiriScript { frames: [shown([]), after.clone()] }), DesktopNiri } {
         let basis = Desktop.capture(chrome(), true)?.token
         assert basis == tok("niri:947:1")
@@ -280,7 +280,7 @@ test "desktop niri: a whole target must stand still, and nothing is checked with
         let changed: Vec<Rect> = [Rect { x: 1, y: 2, width: 1, height: 1 }]
         assert pressed_on(.WholeTarget, shown([(1, 2)]))? == (.Stale { applied: 0, changed, now: tok("niri:947:2") }, false)
         // Another size tells nothing about what changed.
-        let wide = NiriCapture { width: 200, height: 50, ..shown([]) }
+        let wide = WlCapture { width: 200, height: 50, ..shown([]) }
         assert pressed_on(button_guard([]), wide)?.0
             == .Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: 200, height: 50 }], now: tok("niri:947:2") }
     }
@@ -323,7 +323,7 @@ test "desktop niri: a frame that is no longer known proves nothing" {
 
 test "desktop niri: settle waits until nothing but what is ignored moves" {
     let caret = Rect { x: 10, y: 10, width: 2, height: 2 }
-    let frames: Vec<NiriCapture> = [shown([]), shown([(50, 50)]), shown([(50, 50), (60, 70)]), shown([(50, 50), (60, 70), (11, 11)])]
+    let frames: Vec<WlCapture> = [shown([]), shown([(50, 50)]), shown([(50, 50), (60, 70)]), shown([(50, 50), (60, 70), (11, 11)])]
     provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames }), DesktopNiri } {
         let since = Desktop.capture(chrome(), true)?.token
         NiriSpy.take_niri_calls()
@@ -346,7 +346,7 @@ test "desktop niri: settle waits until nothing but what is ignored moves" {
 test "desktop niri: settle does not count a caret that blinks as a change" {
     let caret: Vec<(u64, u64)> = [(30, 40 + i) for i in 0u64..19]
     // It blinks in every other picture, so waiting for all pixels to stand still would take all the time there is.
-    let blinking: Vec<NiriCapture> = []
+    let blinking: Vec<WlCapture> = []
     for _ in 0..20 {
         blinking.push(shown([]))
         blinking.push(shown(caret))
@@ -418,9 +418,9 @@ test "desktop niri: a token of another process does not name a frame of this one
 }
 
 test "desktop niri: failures are told apart" {
-    assert niri_failed(.MissingEnv { var: "NIRI_SOCKET" }) == .Io { detail: "NIRI_SOCKET is not set" }
-    assert niri_failed(.Io { detail: "m" }) is .Io { .. } && niri_failed(.Protocol { detail: "m" }) is .Protocol { .. }
-    assert niri_failed(.MissingGlobal { interface: "wl_shm" }) is .Unsupported { .. } && niri_failed(.NotFound { detail: "m" }) is .NotFound { .. }
+    assert wl_failed(.MissingEnv { var: "NIRI_SOCKET" }) == .Io { detail: "NIRI_SOCKET is not set" }
+    assert wl_failed(.Io { detail: "m" }) is .Io { .. } && wl_failed(.Protocol { detail: "m" }) is .Protocol { .. }
+    assert wl_failed(.MissingGlobal { interface: "wl_shm" }) is .Unsupported { .. } && wl_failed(.NotFound { detail: "m" }) is .NotFound { .. }
 }
 
 test "M2 Niri expands explicit holds as individual virtual device edges" {

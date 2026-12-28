@@ -21,6 +21,12 @@ priv fn server_args(backend: BackendChoice) -> Vec<str> {
             if socket is .Some(path) { args.push("--bleed-socket"); args.push(path.clone()) }
             args
         }
+        .Hyprland { socket, wayland_display } => {
+            let args: Vec<str> = ["mcp", "--backend", "hyprland"]
+            if socket is .Some(path) { args.push("--hyprland-socket"); args.push(path.clone()) }
+            if wayland_display is .Some(name) { args.push("--wayland-display"); args.push(name.clone()) }
+            args
+        }
         .Niri { niri_socket, wayland_display } => {
             let args: Vec<str> = ["mcp", "--backend", "niri"]
             if niri_socket is .Some(path) { args.push("--niri-socket"); args.push(path.clone()) }

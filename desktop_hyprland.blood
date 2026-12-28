@@ -1,0 +1,93 @@
+/// Physical Hyprland targets use the same upright output frames as niri. Focus is confirmed
+/// against IPC before a picture or input; a release after target loss goes directly to the device.
+namespace skybleed
+
+pub layer Desktop.Hyprland(): Desktop needs { HyprlandTransport, std.sys.Clock } {
+    let shots: std.sync.Shared<std.sync.Mutex<SeatShots>> = no_shots()
+
+    fn caps() -> DesktopCaps { seat_caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { hypr_targets() catch { e => fail wl_failed(e) } }
+    fn capture(target: TargetId, _include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        provide { HyprWire } { seat_capture(shots, target)? }
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        provide { HyprWire } { seat_settle(shots, target, since, quiet_ms, timeout_ms, ignore)? }
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        provide { HyprWire } { seat_act(shots, target, basis, events, guard)? }
+    }
+    fn handoff(target: TargetId, _reason: str) -> bool fails { DesktopError } {
+        let _ = hypr_place(target) catch { e => fail wl_failed(e) }
+        true
+    }
+}
+
+priv fn hypr_targets() -> Vec<TargetInfo> needs { HyprlandTransport } fails { WlClientError } {
+    let listed: Vec<TargetInfo> = []
+    for monitor in HyprlandTransport.monitors()? {
+        let o = monitor.output
+        listed.push(TargetInfo { id: TargetId { value: "output:${o.name}" }, app_id: "output", title: o.name.clone(),
+            width: o.logical_w, height: o.logical_h, focused: o.focused })
+    }
+    for w in HyprlandTransport.clients()? {
+        listed.push(TargetInfo { id: TargetId { value: "hyprland:${w.address}" }, app_id: w.app_id.clone(), title: w.title.clone(),
+            width: w.rect.width, height: w.rect.height, focused: w.focused })
+    }
+    listed
+}
+
+priv fn hypr_place(target: TargetId) -> SeatPlace needs { HyprlandTransport } fails { WlClientError } {
+    if target.value.starts_with("output:") {
+        for m in HyprlandTransport.monitors()? {
+            if target.value == "output:${m.output.name}" {
+                return SeatPlace { key: "hyprland:${target.value}", output: m.output.name.clone(), window: .None, focused: m.output.focused }
+            }
+        }
+    } else if target.value.starts_with("hyprland:") {
+        for w in HyprlandTransport.clients()? {
+            if target.value != "hyprland:${w.address}" { continue }
+            let monitors = HyprlandTransport.monitors()?
+            // Some newly mapped clients report -1 before their monitor ID settles. Never route a gap to a neighbour.
+            if w.monitor < 0 {
+                let x = w.rect.x.to_f64() + w.rect.width.to_f64() / 2.0
+                let y = w.rect.y.to_f64() + w.rect.height.to_f64() / 2.0
+                if resolve_output_point([m.output.clone() for m in monitors], x, y) is .Some((name, _, _)) {
+                    return SeatPlace { key: target.value.clone(), output: name.clone(), window: .None, focused: w.focused }
+                }
+            }
+            for m in monitors {
+                if w.monitor == m.id {
+                    return SeatPlace { key: target.value.clone(), output: m.output.name.clone(), window: .None, focused: w.focused }
+                }
+            }
+        }
+    }
+    fail .NotFound { detail: "no Hyprland target '${target.value}' on a connected output" }
+}
+
+priv layer HyprWire(): OutputWire needs { HyprlandTransport, std.sys.Clock } {
+    fn locate(target: TargetId) -> SeatPlace fails { DesktopError } { hypr_place(target) catch { e => fail wl_failed(e) } }
+    fn focus(place: SeatPlace) -> SeatPlace fails { WlClientError } {
+        if place.focused { return place.clone() }
+        let id = place.key["hyprland:".len()..place.key.len()].clone()
+        let target = if id.starts_with("output:") {
+            HyprlandTransport.focus_monitor(place.output)?
+            TargetId { value: id }
+        } else {
+            HyprlandTransport.focus_window(id)?
+            TargetId { value: place.key.clone() }
+        }
+        let deadline = monotonic_ms().saturating_add(FOCUS_WAIT_MS)
+        for _ in 0..MAX_FOCUS_POLLS {
+            let current = hypr_place(target)?
+            if current.focused { return current }
+            if monotonic_ms() >= deadline { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: FOCUS_POLL_MS.to_i64() * 1_000_000 })
+        }
+        fail .Protocol { detail: "Hyprland did not focus ${target.value}" }
+    }
+    fn capture(name: str) -> WlCapture fails { WlClientError } { HyprlandTransport.capture_output(name)? }
+    fn send_events(name: str, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WlClientError } {
+        HyprlandTransport.send_events(name, width, height, events)?
+    }
+}

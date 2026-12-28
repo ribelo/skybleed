@@ -1,0 +1,1441 @@
+/// Shared Wayland capture, layout and virtual devices.
+namespace skybleed
+
+/// One captured output frame in logical pixel coordinates (`width * height * 4` straight RGBA8).
+///
+/// `send_events` maps `[0..width, 0..height]` directly onto the same output via
+/// `zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output`, so frame pixels and
+/// virtual pointer coordinates match 1:1 regardless of HiDPI scale or multi-monitor offsets.
+@derive(std.Eq, std.Show)
+pub struct WlCapture {
+    pub output: str
+    pub width: u32
+    pub height: u32
+    /// Tightly packed straight RGBA8 (`width * height * 4` bytes).
+    pub rgba: Vec<u8>
+    /// Optional damaged rectangles reported by `copy_with_damage` in logical frame coordinates.
+    pub damage: Vec<Rect> = []
+}
+
+/// Errors from compositor IPC and the Wayland display.
+@derive(std.Json, std.Eq, std.Show)
+pub enum WlClientError {
+    MissingEnv { var: str }
+    Io { detail: str }
+    Protocol { detail: str }
+    MissingGlobal { interface: str }
+    NotFound { detail: str }
+}
+
+/// How long the compositor may take to answer.
+priv const WL_REPLY_LIMIT_MS: u64 = 5_000
+
+/// The socket's token in its poller.
+priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// The object every connection asks for first. [[WlLink.new_id]] hands out the IDs after it.
+priv const REGISTRY_ID: u32 = 2
+
+/// The size of the file for captures until the first one.
+priv const CAPTURE_FILE_START: u64 = 4096
+
+// Highest versions that are spoken here.
+priv const OUTPUT_VERSION: u32 = 4
+priv const SCREENCOPY_VERSION: u32 = 3
+priv const POINTER_VERSION: u32 = 2
+
+/// `zwlr_screencopy_frame_v1.buffer_done` needs this version.
+priv const BUFFER_DONE_SINCE: u32 = 3
+/// `zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output` needs this version.
+priv const POINTER_ON_OUTPUT_SINCE: u32 = 2
+
+// Pixel formats of `wl_shm`. Their names tell the channels from the highest bit, so the bytes lie the other way round.
+priv const ARGB8888: u32 = 0
+priv const XRGB8888: u32 = 1
+priv const ABGR8888: u32 = 0x34324241
+priv const XBGR8888: u32 = 0x34324258
+
+/// How many positions of a virtual pointer there are to a pixel of a frame.
+priv const POINTER_PARTS: u32 = 16
+
+/// The longest side of a frame whose points a virtual pointer is sent to.
+priv const MAX_FRAME_SIDE: u32 = 65_535
+
+/// Between two moves of a drag.
+priv const DRAG_MOVE_NS: i64 = 4_000_000
+
+/// Between a click and the keys after it, for the focus handlers of Electron and browsers to settle.
+priv const CLICK_FOCUS_NS: i64 = 35_000_000
+
+/// Between a chord with modifiers, such as Ctrl+a, and the keys after it.
+priv const CHORD_SETTLE_NS: i64 = 10_000_000
+
+/// Pairs of the character that a key of a US keyboard gives with Shift, and the one it gives without.
+priv const SHIFTED: str = "~`!1@2#3$$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/"
+
+/// An output as the Wayland connection knows it.
+priv struct LinkedOutput {
+    global: u32
+    obj: u32
+    xdg: u32 = 0
+    position: Option<(i32, i32)> = .None
+    logical: Option<(u32, u32)> = .None
+    origin: (i32, i32)
+    mode: (u32, u32)
+    transform: Option<OutputTransform> = .None
+    scale: u32 = 1
+    /// Empty until the compositor tells it.
+    name: str = ""
+    /// The virtual pointer on it, or 0 until one is needed.
+    pointer: u32 = 0
+}
+
+/// How the pixels of a capture lie in the file.
+@derive(Copy, std.Eq, std.Show)
+priv struct ShotLayout {
+    format: u32
+    width: u32
+    height: u32
+    stride: u32
+}
+
+/// What the compositor told so far of the capture at hand.
+priv struct Shot {
+    frame: u32
+    layout: Option<ShotLayout> = .None
+    /// Every kind of buffer was told.
+    described: bool = false
+    y_invert: bool = false
+    /// In pixels of the buffer.
+    damage: Vec<Rect> = []
+    /// Whether there is a picture, once that is known.
+    ready: Option<bool> = .None
+}
+
+/// An event that means something here.
+priv enum LinkEvent {
+    Display(bwl.proto.wayland.WlDisplayEvent)
+    Registry(bwl.proto.wayland.WlRegistryEvent)
+    Synced
+    Xdg(bwl.proto.xdg_output_v1.ZxdgOutputV1Event)
+    Output(bwl.proto.wayland.WlOutputEvent)
+    Frame(bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Event)
+}
+
+/// A Wayland connection with a virtual keyboard, and the file into which outputs are captured.
+pub linear struct WlLink {
+    priv held_mods: u32 = 0
+    priv held_buttons: Map<u32, u32> = Map.new()
+    priv sock: std.os.Fd
+    priv poller: std.sys.Poller
+    /// Requests that are not sent yet.
+    priv tx: bwl.WireWriter
+    priv rx: bwl.ConnBuf
+    priv chunk: std.bytes.Bytes
+    priv next_id: u32 = 3
+    /// IDs that the compositor is done with.
+    priv free_ids: Vec<u32> = []
+    /// The callback that is waited for, or 0.
+    priv sync_id: u32 = 0
+    // Object IDs, 0 while there is none.
+    priv shm: u32 = 0
+    priv seat: u32 = 0
+    priv screencopy: u32 = 0
+    priv pointers: u32 = 0
+    priv keyboards: u32 = 0
+    priv pool: u32 = 0
+    priv keyboard: u32 = 0
+    priv screencopy_version: u32 = 0
+    priv pointer_version: u32 = 0
+    priv outputs: Vec<LinkedOutput> = []
+    priv shot: Option<Shot> = .None
+    priv file: std.os.Fd
+    priv file_len: u64 = CAPTURE_FILE_START
+    /// The bytes of the last capture. Kept for their room.
+    priv raw: std.bytes.Bytes
+    /// The logical size of each output when they were last listed.
+    priv hints: Map<str, OutputLayout> = Map.new()
+    priv xdg_manager: u32 = 0
+    /// False during an exchange, and so forever after one that broke off: late events must not answer the next.
+    priv usable: bool = true
+}
+
+/// A display is a path, or a name in `XDG_RUNTIME_DIR`.
+pub fn WlLink.open(wayland_display: Option<str>) -> WlLink
+    needs { std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    fails { WlClientError }
+{
+    let display = given_or_env(wayland_display, "WAYLAND_DISPLAY")?
+    let path = if display.starts_with("/") { display } else { std.path.join(given_or_env(.None, "XDG_RUNTIME_DIR")?, display) }
+    let link = connect_link(path)?
+    errdefer close_wl_link(move link)
+    link.shake_hands()?
+    link
+}
+
+/// A connection to the compositor at `path` that has asked for nothing yet.
+priv fn connect_link(path: str) -> WlLink
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    fails { WlClientError }
+{
+    let (sock, poller) = connect_polled(path)?
+    errdefer std.sys.Net.close_quiet(move sock)
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let file = bwl.memfd_alloc_bytes(c"skybleed-capture", CAPTURE_FILE_START) catch {
+        std.os.Errno { code } => fail socket_io("make a file for captures", std.sys.io_of(code, ""))
+    }
+    WlLink {
+        sock: move sock, poller: move poller, tx: bwl.WireWriter.new(), rx: bwl.ConnBuf.new(),
+        chunk: std.bytes.Bytes.new(), file: move file, raw: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn given_or_env(given: Option<str>, name: str) -> str needs { std.sys.Env } fails { WlClientError } {
+    if given is .Some(value) {
+        return value.clone()
+    }
+    let .Some(value) = std.sys.Env.var_non_empty(name) else { fail .MissingEnv { var: name.clone() } }
+    value
+}
+
+/// A connection to the socket at `path` that never blocks, and a poller that watches it.
+priv fn connect_polled(path: str) -> (std.os.Fd, std.sys.Poller)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { WlClientError }
+{
+    let sock = std.sys.Unix.connect(path) catch { e => fail socket_io("connect to '$path'", e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    let poller = std.sys.Poll.open() catch { e => fail socket_io("open a poller", e) }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail socket_io("watch '$path'", e)
+    }
+    (move sock, move poller)
+}
+
+pub fn close_wl_link(move link: WlLink) needs { std.sys.Net, std.sys.Poll } {
+    let WlLink { sock, poller, file, .. } = move link
+    std.sys.Net.close_quiet(move file)
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// Binds the globals, learns the names of the outputs, and hands over the file for captures and a keymap.
+priv fn WlLink.shake_hands(mut l: WlLink)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    fails { WlClientError }
+{
+    l.put() { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, bwl.WL_DISPLAY_ID, REGISTRY_ID) }?
+    l.round_trip()?
+    for (obj, interface) in [
+        (l.shm, "wl_shm"), (l.seat, "wl_seat"), (l.screencopy, "zwlr_screencopy_manager_v1"),
+        (l.keyboards, "zwp_virtual_keyboard_manager_v1"),
+    ] {
+        if obj == 0 {
+            fail .MissingGlobal { interface: interface.clone() }
+        }
+    }
+    // The outputs tell their names once they are bound.
+    l.round_trip()?
+
+    let text = std.bytes.of_str(bwl.MINIMAL_XKB_KEYMAP)
+    text.push(0)
+    let keymap = bwl.memfd_from_bytes(c"skybleed-keymap", text, false) catch {
+        std.os.Errno { code } => fail socket_io("make a file for the keymap", std.sys.io_of(code, ""))
+    }
+    defer std.sys.Net.close_quiet(move keymap)
+    let (keymap_fd, keymap_len, file_fd) = (keymap.borrow().raw_fd(), text.len().to_u32(), l.file.borrow().raw_fd())
+    let (shm, seat, keyboards, keyboard, pool) = (l.shm, l.seat, l.keyboards, l.new_id(), l.new_id())
+    l.put() { mut w =>
+        try {
+            bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, keyboards, seat, keyboard)?
+            let format = bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+            bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_keymap(mut w, keyboard, format, keymap_fd, keymap_len)?
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut w, shm, pool, file_fd, CAPTURE_FILE_START.to_i32())?
+        }
+    }?
+    l.keyboard = keyboard
+    l.pool = pool
+    let sent = bwl.scm_send_raw(l.sock.borrow().raw_fd(), l.tx.bytes.view_of(), l.tx.fds.view_of()) catch {
+        std.os.Errno { code } => fail socket_io("send files", std.sys.io_of(code, ""))
+    }
+    l.send_after(sent)?
+    l.round_trip()?
+}
+
+// The Wayland connection.
+
+/// Takes an ID for a new object. Objects must be asked for in the order in which they take their IDs.
+priv fn WlLink.new_id(mut l: WlLink) -> u32 {
+    if l.free_ids.try_pop() is .Some(id) {
+        return id
+    }
+    l.next_id += 1
+    l.next_id - 1
+}
+
+/// Writes the requests of `build`, which [[WlLink.flush]] sends.
+priv fn WlLink.put(mut l: WlLink, build: (mut bwl.WireWriter) -> Result<(), bwl.WireError>) fails { WlClientError } {
+    if build(mut l.tx) is .Err(e) {
+        fail .Protocol { detail: "a request cannot be encoded: $e" }
+    }
+}
+
+priv fn WlLink.flush(mut l: WlLink) needs { std.sys.Clock, std.sys.Net } fails { WlClientError } {
+    l.send_after(0)?
+}
+
+/// Sends what is written after the first `sent` bytes, which are gone already.
+priv fn WlLink.send_after(mut l: WlLink, sent: u64) needs { std.sys.Clock, std.sys.Net } fails { WlClientError } {
+    if (try send_bytes(l.sock, l.tx.bytes, sent)) is .Err(e) {
+        // The compositor may have told why before it hung up.
+        l.take_in()?
+        fail socket_io("send to the compositor", e)
+    }
+    l.tx.clear()
+}
+
+/// Waits until the compositor has done all it was asked for, and has told what came of it.
+priv fn WlLink.round_trip(mut l: WlLink) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { WlClientError } {
+    let callback = l.new_id()
+    l.put() { mut w => try bwl.proto.wayland.encode_wl_display_sync(mut w, bwl.WL_DISPLAY_ID, callback) }?
+    l.sync_id = callback
+    l.flush()?
+    let deadline = reply_deadline()
+    while l.sync_id != 0 {
+        if !l.await_events(deadline)? {
+            fail .Io { detail: "the compositor did not answer in time" }
+        }
+    }
+}
+
+/// Waits for events and handles them. Returns false when none came until `deadline`.
+priv fn WlLink.await_events(mut l: WlLink, deadline: u64) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { WlClientError }
+{
+    if !wait_readable(mut l.poller, deadline)? {
+        return false
+    }
+    l.take_in()?
+    true
+}
+
+/// Handles the events that have arrived, and never waits.
+priv fn WlLink.take_in(mut l: WlLink) needs { std.sys.Net } fails { WlClientError } {
+    loop {
+        l.chunk.clear()
+        match (try std.sys.Net.recv_upto(l.sock, mut l.chunk, READ_CHUNK)) {
+            .Ok(0) => fail .Io { detail: "the compositor closed the connection" }
+            .Ok(_) => {
+                l.rx.push_rx(l.chunk.view_of(), [])
+                l.handle_messages()?
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    return
+                }
+                fail socket_io("read from the compositor", e)
+            }
+        }
+    }
+}
+
+priv fn WlLink.handle_messages(mut l: WlLink) fails { WlClientError } {
+    loop {
+        let head = l.rx.peek_frame() catch { e => fail .Protocol { detail: "a message has a broken header: $e" } }
+        let .Some(header) = head else { return }
+        let event = l.decode(header) catch {
+            e => fail .Protocol { detail: "event ${header.opcode} of object ${header.object_id} is broken: $e" }
+        }
+        l.rx.consume_rx(header.size.to_u64(), 0)
+        if event is .Some(known) {
+            l.handle(header.object_id, known)?
+        }
+    }
+}
+
+/// The first message received, or `.None` when it means nothing here.
+priv fn WlLink.decode(l: WlLink, header: bwl.WireHeader) -> Option<LinkEvent> fails { bwl.WireError } {
+    let data = l.rx.rx_bytes_view()
+    let r = bwl.WireReader.begin(data, 0, 0)?
+    let (id, opcode) = (header.object_id, header.opcode)
+    if id == bwl.WL_DISPLAY_ID {
+        return (bwl.proto.wayland.decode_wl_display_event(opcode, mut r, data, [])?).map { move e => LinkEvent.Display(e) }
+    }
+    if id == REGISTRY_ID {
+        return (bwl.proto.wayland.decode_wl_registry_event(opcode, mut r, data, [])?).map { move e => LinkEvent.Registry(e) }
+    }
+    if id == l.sync_id {
+        return .Some(.Synced)
+    }
+    if l.shot is .Some(shot) && shot.frame == id {
+        let told = bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(opcode, mut r, data, [])?
+        return (told).map { move e => LinkEvent.Frame(e) }
+    }
+    if l.outputs.any({ o => o.xdg == id }) {
+        let told = bwl.proto.xdg_output_v1.decode_zxdg_output_v1_event(opcode, mut r, data, [])?
+        return (told).map { move e => LinkEvent.Xdg(e) }
+    }
+    if l.outputs.any({ o => o.obj == id }) {
+        return (bwl.proto.wayland.decode_wl_output_event(opcode, mut r, data, [])?).map { move e => LinkEvent.Output(e) }
+    }
+    .None
+}
+
+priv fn WlLink.handle(mut l: WlLink, id: u32, event: LinkEvent) fails { WlClientError } {
+    match event {
+        .Display(.Error { object_id, code, message }) => {
+            fail .Protocol { detail: "the compositor refused object $object_id with error $code: $message" }
+        }
+        .Display(.DeleteId(gone)) => l.free_ids.push(gone)
+        .Registry(.Global { name, interface, version }) => l.bind_known(name, interface, version)?
+        .Registry(.GlobalRemove(name)) => l.outputs.retain { o => o.global != name }
+        .Synced => l.sync_id = 0
+        .Output(told) => {
+            for o in mut l.outputs {
+                if o.obj != id { continue }
+                match told {
+                    .Geometry { x, y, transform, .. } => {
+                        o.origin = (x, y)
+                        o.transform = .Some(output_transform(transform)?)
+                    }
+                    .Mode { flags, width, height, .. } if (flags & 1) != 0 && width > 0 && height > 0 => o.mode = (width.to_u32(), height.to_u32())
+                    .Scale(factor) if factor > 0 => o.scale = factor.to_u32()
+                    .Name(name) => o.name = name.clone()
+                    _ => ()
+                }
+            }
+        }
+        .Xdg(told) => {
+            for o in mut l.outputs {
+                if o.xdg != id { continue }
+                match told {
+                    .LogicalPosition { x, y } => o.position = .Some((x, y))
+                    .LogicalSize { width, height } if width > 0 && height > 0 => o.logical = .Some((width.to_u32(), height.to_u32()))
+                    .Name(name) if o.name.is_empty() => o.name = name.clone()
+                    _ => ()
+                }
+            }
+        }
+        .Frame(told) => {
+            if l.shot is .Some(shot) {
+                l.shot = .Some(shot.with(told))
+            }
+        }
+    }
+}
+
+/// Binds the first global of each interface that is needed, and every output.
+priv fn WlLink.bind_known(mut l: WlLink, name: u32, interface: str, version: u32) fails { WlClientError } {
+    match interface {
+        "wl_shm" if l.shm == 0 => l.shm = l.bind(name, interface, 1)?
+        "wl_seat" if l.seat == 0 => l.seat = l.bind(name, interface, 1)?
+        "zwlr_screencopy_manager_v1" if l.screencopy == 0 => {
+            l.screencopy_version = std.num.min(version, SCREENCOPY_VERSION)
+            l.screencopy = l.bind(name, interface, l.screencopy_version)?
+        }
+        "zwlr_virtual_pointer_manager_v1" if l.pointers == 0 => {
+            l.pointer_version = std.num.min(version, POINTER_VERSION)
+            l.pointers = l.bind(name, interface, l.pointer_version)?
+        }
+        "zwp_virtual_keyboard_manager_v1" if l.keyboards == 0 => l.keyboards = l.bind(name, interface, 1)?
+        "zxdg_output_manager_v1" if l.xdg_manager == 0 => {
+            l.xdg_manager = l.bind(name, interface, std.num.min(version, 3))?
+            for i in 0..l.outputs.len() { l.ask_geometry(i)? }
+        }
+        "wl_output" => {
+            let obj = l.bind(name, interface, std.num.min(version, OUTPUT_VERSION))?
+            l.outputs.push(LinkedOutput { global: name, obj, mode: (0, 0), origin: (0, 0) })
+            if l.xdg_manager != 0 { l.ask_geometry(l.outputs.len() - 1)? }
+        }
+        _ => ()
+    }
+}
+
+priv fn WlLink.bind(mut l: WlLink, name: u32, interface: str, version: u32) -> u32 fails { WlClientError } {
+    let id = l.new_id()
+    let made = bwl.UntypedNewId { interface: interface.clone(), version, id }
+    l.put() { mut w => try bwl.proto.wayland.encode_wl_registry_bind(mut w, REGISTRY_ID, name, made) }?
+    id
+}
+
+/// Begins an exchange about the output named `name`, and returns its place in `outputs`.
+priv fn WlLink.begin(mut l: WlLink, name: str) -> u64
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { WlClientError }
+{
+    if !l.usable {
+        fail .Io { detail: "the connection to the compositor was given up after an earlier failure" }
+    }
+    l.usable = false
+    // Outputs come and go.
+    l.take_in()?
+    if l.outputs.any({ o => o.name.is_empty() }) {
+        l.round_trip()?
+    }
+    let .Some(at) = l.outputs.find_index({ o => o.name == name }) else {
+        l.usable = true
+        fail .NotFound { detail: "no output is named '$name'" }
+    }
+    at
+}
+
+/// When an answer that is asked for now must be there.
+priv fn reply_deadline() -> u64 needs { std.sys.Clock } {
+    monotonic_ms().saturating_add(WL_REPLY_LIMIT_MS)
+}
+
+/// Waits until there is something to read, or returns false at `deadline`.
+priv fn wait_readable(mut poller: std.sys.Poller, deadline: u64) -> bool
+    needs { std.sys.Clock, std.sys.Poll }
+    fails { WlClientError }
+{
+    let ready: Vec<std.sys.PollEvent> = []
+    while ready.is_empty() {
+        let now = monotonic_ms()
+        if now >= deadline {
+            return false
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some((deadline - now).saturating_mul(1_000_000))) catch {
+            e => fail socket_io("wait for an answer", e)
+        }
+    }
+    true
+}
+
+/// Sends `tx` from its byte `start` on, waiting while the socket is full.
+priv fn send_bytes(sock: std.os.Fd, tx: std.bytes.Bytes, start: u64) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let deadline = reply_deadline()
+    let sent = start
+    while sent < tx.len() {
+        match (try std.sys.Net.send_from(sock, tx, sent)) {
+            .Ok(n) => sent += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail e.clone()
+                }
+                if monotonic_ms() >= deadline {
+                    fail std.sys.io(.TimedOut, "")
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: SEND_RETRY_NS })
+            }
+        }
+    }
+}
+
+priv fn socket_io(what: str, e: std.sys.IoError) -> WlClientError {
+    WlClientError.Io { detail: "cannot $what: ${e.kind.message()}" }
+}
+
+// Captures.
+
+/// Captures an upright logical frame without the pointer. `with_damage` waits until something changed since the last such capture.
+pub fn WlLink.capture(mut l: WlLink, name: str, with_damage: bool) -> WlCapture
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { WlClientError }
+{
+    let at = l.begin(name)?
+    let output = describe_output(l.outputs[at], l.hints.lookup(name))
+    let taken = l.take_shot(l.outputs[at].obj, with_damage)?
+    l.usable = true
+    let .Some((shot, layout)) = taken else { fail .Io { detail: "the compositor did not capture '$name'" } }
+    upright_capture(l.raw.view_of(), layout, shot, output)?
+}
+
+/// Has the compositor write a picture of `output` into the file, and reads it into `raw`. Returns `.None` when there is
+/// no picture.
+priv fn WlLink.take_shot(mut l: WlLink, output: u32, with_damage: bool) -> Option<(Shot, ShotLayout)>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { WlClientError }
+{
+    let (screencopy, frame, pool) = (l.screencopy, l.new_id(), l.pool)
+    l.put() { mut w =>
+        try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, screencopy, frame, 0, output)
+    }?
+    l.shot = .Some(Shot { frame })
+    l.flush()?
+    let one_kind = l.screencopy_version < BUFFER_DONE_SINCE
+    l.await_shot() { s => s.described || (one_kind && s.layout is .Some(_)) }?
+    let layout: Option<ShotLayout> = if l.shot is .Some(s) { s.layout } else { .None }
+    if layout is .Some(b) {
+        let len = shot_len(b)?
+        l.make_room(len)?
+        let buffer = l.new_id()
+        l.put() { mut w =>
+            try {
+                let (width, height, stride) = (b.width.to_i32(), b.height.to_i32(), b.stride.to_i32())
+                bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, pool, buffer, 0, width, height, stride, b.format)?
+                if with_damage {
+                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, frame, buffer)?
+                } else {
+                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, frame, buffer)?
+                }
+            }
+        }?
+        l.flush()?
+        l.await_shot() { s => s.ready is .Some(_) }?
+        l.put() { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, buffer) }?
+    }
+    l.put() { mut w => try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_destroy(mut w, frame) }?
+    l.flush()?
+    let .Some(shot) = std.mem.replace(mut l.shot, .None) else { return .None }
+    let .Some(b) = layout else { return .None }
+    if shot.ready != .Some(true) {
+        return .None
+    }
+    let len = shot_len(b)?
+    l.raw.clear()
+    let read = std.sys.Fs.read_at(l.file, 0, len, mut l.raw) catch { e => fail socket_io("read a capture", e) }
+    if read != len {
+        fail .Io { detail: "the file for captures ends after $read of $len bytes" }
+    }
+    .Some((shot, b))
+}
+
+/// Waits until `holds` is true of the capture at hand, or that failed, or the time is over.
+priv fn WlLink.await_shot(mut l: WlLink, holds: (Shot) -> bool)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { WlClientError }
+{
+    let deadline = reply_deadline()
+    while l.shot is .Some(s) && s.ready != .Some(false) && !holds(s) {
+        if !l.await_events(deadline)? {
+            return
+        }
+    }
+}
+
+/// Makes the file for captures hold at least `len` bytes.
+priv fn WlLink.make_room(mut l: WlLink, len: u64) needs { std.sys.Fs } fails { WlClientError } {
+    if len <= l.file_len {
+        return
+    }
+    std.sys.Fs.truncate(l.file, len) catch { e => fail socket_io("make room for a capture", e) }
+    let pool = l.pool
+    l.put() { mut w => try bwl.proto.wayland.encode_wl_shm_pool_resize(mut w, pool, len.to_i32()) }?
+    l.file_len = len
+}
+
+/// `shot` once the compositor told `event` of it.
+priv fn Shot.with(shot: Shot, event: bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Event) -> Shot {
+    let next = shot.clone()
+    match event {
+        .Buffer { format, width, height, stride } => {
+            if next.layout is .None && format is ARGB8888 | XRGB8888 | ABGR8888 | XBGR8888 {
+                next.layout = .Some(ShotLayout { format, width, height, stride })
+            }
+        }
+        .BufferDone => next.described = true
+        .Flags(flags) => next.y_invert = (flags & bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0
+        .Damage { x, y, width, height } => next.damage.push(Rect { x: x.to_i32(), y: y.to_i32(), width, height })
+        .Ready { .. } => next.ready = .Some(true)
+        .Failed => next.ready = .Some(false)
+        .LinuxDmabuf { .. } => ()
+    }
+    next
+}
+
+/// How many bytes the picture takes, which a pool must be able to hold.
+priv fn shot_len(b: ShotLayout) -> u64 fails { WlClientError } {
+    let len = b.stride.to_u64() * b.height.to_u64()
+    if b.width == 0 || len == 0 || b.stride.to_u64() < b.width.to_u64() * 4 || len > std.i32.MAX.to_u64() {
+        fail .Protocol { detail: "a capture of ${b.width}x${b.height} pixels in lines of ${b.stride} bytes" }
+    }
+    len
+}
+
+/// How many pixels of the picture lie side by side in one of an output of `logical` size, or 1 when that is no whole
+/// number.
+priv fn shrink_by(b: ShotLayout, logical: (u32, u32)) -> u32 {
+    let (width, height) = logical
+    if width == 0 || height == 0 || b.width % width != 0 || b.height % height != 0 || b.width / width != b.height / height {
+        return 1
+    }
+    b.width / width
+}
+
+/// The picture in `raw` as RGBA with its top line first, where each pixel is the mean of `by` times `by`.
+priv fn rgba_of(raw: [u8], b: ShotLayout, y_invert: bool, by: u32) -> Vec<u8> {
+    let (width, height, side) = ((b.width / by).to_u64(), (b.height / by).to_u64(), by.to_u64())
+    let (red, blue): (u64, u64) = if b.format is ABGR8888 | XBGR8888 { (0, 2) } else { (2, 0) }
+    let opaque = b.format is XRGB8888 | XBGR8888
+    let parts = by * by
+    let out = Vec.filled<u8>(width * height * 4, 255)
+    for y in 0..height {
+        let row = out.slice_mut(y * width * 4, (y + 1) * width * 4)
+        for x in 0..width {
+            let (r, g, bl, a): (u32, u32, u32, u32) = (parts / 2, parts / 2, parts / 2, parts / 2)
+            for i in 0..side {
+                let line = y * side + i
+                let from_top = if y_invert { b.height.to_u64() - 1 - line } else { line }
+                let start = from_top * b.stride.to_u64() + x * side * 4
+                let cells = raw[start..start + side * 4]
+                for j in 0..side {
+                    r += cells[j * 4 + red].to_u32()
+                    g += cells[j * 4 + 1].to_u32()
+                    bl += cells[j * 4 + blue].to_u32()
+                    a += cells[j * 4 + 3].to_u32()
+                }
+            }
+            row[x * 4] = (r / parts).to_u8()
+            row[x * 4 + 1] = (g / parts).to_u8()
+            row[x * 4 + 2] = (bl / parts).to_u8()
+            if !opaque {
+                row[x * 4 + 3] = (a / parts).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// The damage `d` of the picture in pixels of the frame, with every pixel that it touches.
+priv fn frame_damage(d: Rect, b: ShotLayout, y_invert: bool, by: u32) -> Rect {
+    let (n, x, bottom_up) = (by.to_i64(), d.x.to_i64(), b.height.to_i64() - d.y.to_i64() - d.height.to_i64())
+    let y = if y_invert { bottom_up } else { d.y.to_i64() }
+    let (left, top) = (x / n, y / n)
+    let (right, bottom) = ((x + d.width.to_i64() + n - 1) / n, (y + d.height.to_i64() + n - 1) / n)
+    Rect { x: left.to_i32(), y: top.to_i32(), width: (right - left).to_u32(), height: (bottom - top).to_u32() }
+}
+
+// Input.
+
+/// One request to a virtual device. Buttons and keys are evdev codes.
+@derive(Copy, std.Eq, std.Show)
+priv enum DeviceMove {
+    /// In pixels of the frame.
+    Point { x: f64, y: f64 }
+    Button { code: u32, pressed: bool }
+    Wheel { dx: f64, dy: f64 }
+    Key { code: u32, pressed: bool }
+    /// Which modifiers are held from now on, as real modifiers of `bwl.MINIMAL_XKB_KEYMAP`.
+    Mods { mask: u32 }
+}
+
+/// Requests that go out together, some time after the part before them.
+@derive(std.Eq, std.Show)
+priv struct DevicePart {
+    pause_ns: i64 = 0
+    moves: Vec<DeviceMove>
+}
+
+/// A key and whether Shift is held with it.
+@derive(Copy, std.Eq, std.Show)
+priv struct KeyStroke {
+    code: u32
+    shift: bool = false
+}
+
+/// What the virtual devices do for `events`, in parts, for the client to see a drag or a path move, and to settle
+/// after a click or a chord before more keys. Fails when there is no key or button for something, or a path has no second point.
+priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<DevicePart> fails { WlClientError } {
+    let parts: Vec<DevicePart> = []
+    let part: Vec<DeviceMove> = []
+    let pause_ns: i64 = 0
+    let settle_ns: i64 = 0
+    for event in events {
+        if settle_ns > 0 && (event is .Key { .. } || event is .Type { .. }) {
+            parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+            pause_ns = settle_ns
+        }
+        settle_ns = match event {
+            .Click { .. } => CLICK_FOCUS_NS
+            .Key { mods, .. } if !mods.is_empty() => CHORD_SETTLE_NS
+            _ => 0
+        }
+        match event {
+            .Click { x, y, button, clicks } => {
+                let code = button_code(button)?
+                part.push(.Point { x, y })
+                for _ in 0..clicks {
+                    part.push(.Button { code, pressed: true })
+                    part.push(.Button { code, pressed: false })
+                }
+            }
+            .Drag { x1, y1, x2, y2, button, steps } => {
+                let code = button_code(button)?
+                part.push(.Point { x: x1, y: y1 })
+                part.push(.Button { code, pressed: true })
+                let moves = drag_moves(steps)
+                for i in 1..=moves {
+                    parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                    pause_ns = DRAG_MOVE_NS
+                    let done = i.to_f64() / moves.to_f64()
+                    part.push(.Point { x: x1 + (x2 - x1) * done, y: y1 + (y2 - y1) * done })
+                }
+                parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                part.push(.Button { code, pressed: false })
+            }
+            .Path { points, button, duration_ms } => {
+                if points.len() < 2 {
+                    fail .Protocol { detail: "a path needs at least 2 points" }
+                }
+                let code = button_code(button)?
+                part.push(.Point { x: points[0].x, y: points[0].y })
+                part.push(.Button { code, pressed: true })
+                for i in 1..points.len() {
+                    parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                    pause_ns = path_step_ms(points.len(), duration_ms).to_i64() * 1_000_000
+                    part.push(.Point { x: points[i].x, y: points[i].y })
+                }
+                parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                pause_ns = 0
+                part.push(.Button { code, pressed: false })
+            }
+            .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+                let pressed = event is .Hold { .. }
+                if x is .Some(px) && y is .Some(py) { part.push(.Point { x: px, y: py }) }
+                if key is .Some(k) {
+                    let code = hold_keycode(k)?
+                    part.push(.Key { code, pressed })
+                    if modifier_bit(code) != 0 { part.push(.Mods { mask: 0 }) }
+                } else if button is .Some(b) {
+                    part.push(.Button { code: button_code(b)?, pressed })
+                }
+            }
+            .Move { x, y } => part.push(.Point { x, y })
+            .Scroll { x, y, dx, dy } => {
+                part.push(.Point { x, y })
+                part.push(.Wheel { dx, dy })
+            }
+            .Type { text, .. } => {
+                for i in 0..text.len() {
+                    let .Some(stroke) = ascii_stroke(text.byte(i)) else {
+                        fail .Protocol { detail: "the text has a character that a US keyboard has no key for" }
+                    }
+                    part.push(.Mods { mask: if stroke.shift { 1 } else { 0 } })
+                    part.push(.Key { code: stroke.code, pressed: true })
+                    part.push(.Key { code: stroke.code, pressed: false })
+                }
+                part.push(.Mods { mask: 0 })
+            }
+            .Key { key, mods } => part.append_copy(chord_moves(key, mods)?)
+        }
+    }
+    parts.push(DevicePart { pause_ns, moves: part })
+    parts
+}
+
+priv fn button_code(name: str) -> u32 fails { WlClientError } {
+    match name {
+        "left" => 272
+        "right" => 273
+        "middle" => 274
+        _ => fail .Protocol { detail: "a button is left, right or middle, not '$name'" }
+    }
+}
+
+priv fn hold_keycode(key: str) -> u32 fails { WlClientError } {
+    if key.len() == 1 && ascii_stroke(key.byte(0)) is .Some(s) { return s.code }
+    let name = alias_of(key, KEY_ALIASES) ?? alias_of(key, MOD_ALIASES) ?? key.clone()
+    let .Some(code) = bwl.evdev_key_from_name(name) else { fail .Protocol { detail: "there is no key '$key'" } }
+    code
+}
+
+priv fn modifier_bit(code: u32) -> u32 {
+    match code {
+        42 | 54 => 1
+        29 | 97 => 4
+        56 | 100 => 8
+        125 | 126 => 64
+        _ => 0
+    }
+}
+
+/// Presses and releases `key` while `mods` are held.
+priv fn chord_moves(key: str, mods: Vec<str>) -> Vec<DeviceMove> fails { WlClientError } {
+    let found = if key.len() == 1 {
+        ascii_stroke(key.byte(0))
+    } else {
+        let name = alias_of(key, KEY_ALIASES) ?? alias_of(key, MOD_ALIASES) ?? key.clone()
+        bwl.evdev_key_from_name(name).map { move code => KeyStroke { code } }
+    }
+    let .Some(stroke) = found else { fail .Protocol { detail: "there is no key '$key'" } }
+    let held: Vec<(u32, u32)> = []
+    for name in mods {
+        let modifier: (u32, u32) = match alias_of(name, MOD_ALIASES) ?? "" {
+            "Shift" => (42, 1)
+            "Ctrl" => (29, 4)
+            "Alt" => (56, 8)
+            "Super" => (125, 64)
+            _ => fail .Protocol { detail: "a modifier is Ctrl, Shift, Alt or Super, not '$name'" }
+        }
+        if !held.contains(modifier) { held.push(modifier) }
+    }
+    if stroke.shift && !held.contains((42, 1)) { held.push((42, 1)) }
+    let moves: Vec<DeviceMove> = []
+    let mask: u32 = 0
+    for (code, bit) in held {
+        moves.push(.Key { code, pressed: true })
+        mask |= bit
+    }
+    moves.push(.Mods { mask })
+    moves.push(.Key { code: stroke.code, pressed: true })
+    moves.push(.Key { code: stroke.code, pressed: false })
+    held.reverse()
+    for (code, _) in held {
+        moves.push(.Key { code, pressed: false })
+    }
+    moves.push(.Mods { mask: 0 })
+    moves
+}
+
+/// The key of a US keyboard that gives `c`, or `.None` when there is none.
+priv fn ascii_stroke(c: u8) -> Option<KeyStroke> {
+    let name = match c {
+        '\n' => "Return"
+        '\t' => "Tab"
+        _ => {
+            if c < ' ' || c > '~' {
+                return .None
+            }
+            let (plain, shift) = (lower_byte(c), lower_byte(c) != c)
+            let pairs = std.bytes.of_str(SHIFTED)
+            for i in 0..pairs.len() / 2 {
+                if pairs[i * 2] == c {
+                    plain = pairs[i * 2 + 1]
+                    shift = true
+                }
+            }
+            return bwl.evdev_key_from_name(std.text.from_utf8_lossy([plain])).map { move code => KeyStroke { code, shift } }
+        }
+    }
+    bwl.evdev_key_from_name(name).map { move code => KeyStroke { code } }
+}
+
+/// Applies `events`, whose points are pixels of a frame of the output named `name`. Returns once the compositor took all.
+pub fn WlLink.send_input(mut l: WlLink, name: str, width: u32, height: u32, events: Vec<DesktopEvent>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { WlClientError }
+{
+    if width == 0 || height == 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
+        fail .Protocol { detail: "input for a frame of ${width}x$height" }
+    }
+    let parts = device_moves(events)?
+    let wants_pointer = parts.any(|p| p.moves.any(|m| m is .Point { .. } | .Wheel { .. } | .Button { pressed: true, .. }))
+    let pointer = if name.is_empty() && !events.any(|e| !(e is .Release { .. })) {
+        0u32
+    } else {
+        let at = l.begin(name)?
+        if wants_pointer { l.pointer_on(at)? } else { 0u32 }
+    }
+    let keyboard = l.keyboard
+    for part in parts {
+        std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns })
+        let time = monotonic_ms().to_u32()
+        for step in part.moves {
+            let device = pointer
+            if step is .Button { code, pressed } {
+                if pressed { l.held_buttons.insert(code, pointer) }
+                else { device = l.held_buttons.remove(code) ?? pointer }
+                if device == 0 { continue }
+            }
+            if step is .Key { code, pressed } { l.held_mods = held_mask(l.held_mods, code, pressed) }
+            let actual = if step is .Mods { mask } { DeviceMove.Mods { mask: mask | l.held_mods } } else { step }
+            l.put() { mut w => try actual.encode(mut w, device, keyboard, time, width, height) }?
+        }
+        l.flush()?
+    }
+    l.round_trip()?
+    l.usable = true
+}
+
+/// The virtual pointer on the output at `at`, which is made when it is first needed.
+priv fn WlLink.pointer_on(mut l: WlLink, at: u64) -> u32 fails { WlClientError } {
+    if l.outputs[at].pointer != 0 {
+        return l.outputs[at].pointer
+    }
+    let (pointers, seat, output, id) = (l.pointers, l.seat, l.outputs[at].obj, l.new_id())
+    if l.pointer_version < POINTER_ON_OUTPUT_SINCE {
+        l.usable = true
+        fail .MissingGlobal { interface: "zwlr_virtual_pointer_manager_v1 v2" }
+    }
+    l.put() { mut w =>
+        try bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+            mut w, pointers, .Some(seat), .Some(output), id,
+        )
+    }?
+    l.outputs[at].pointer = id
+    id
+}
+
+/// Writes the requests for `step` on a frame of `width` x `height` pixels.
+priv fn DeviceMove.encode(step: DeviceMove, mut w: bwl.WireWriter, pointer: u32, keyboard: u32, time: u32, width: u32, height: u32)
+    fails { bwl.WireError }
+{
+    match step {
+        .Point { x, y } => {
+            let (across, down) = (width * POINTER_PARTS, height * POINTER_PARTS)
+            let (left, top) = (pointer_part(x, across), pointer_part(y, down))
+            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_motion_absolute(mut w, pointer, time, left, top, across, down)?
+            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, pointer)?
+        }
+        .Button { code, pressed } => {
+            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_button(mut w, pointer, time, code, if pressed { 1 } else { 0 })?
+            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, pointer)?
+        }
+        .Wheel { dx, dy } => {
+            let source = bwl.proto.wayland.WL_POINTER_AXIS_SOURCE_WHEEL
+            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis_source(mut w, pointer, source)?
+            for (axis, by) in [
+                (bwl.proto.wayland.WL_POINTER_AXIS_VERTICAL_SCROLL, dy), (bwl.proto.wayland.WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx),
+            ] {
+                if by != 0.0 {
+                    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis(mut w, pointer, time, axis, bwl.Fixed.from_f64(by))?
+                }
+            }
+            bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, pointer)?
+        }
+        .Key { code, pressed } => {
+            bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, keyboard, time, code, if pressed { 1 } else { 0 })?
+        }
+        .Mods { mask } => bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_modifiers(mut w, keyboard, mask, 0, 0, 0)?
+    }
+}
+
+/// The position of a virtual pointer that stands for the coordinate `v`, one of `extent`.
+priv fn pointer_part(v: f64, extent: u32) -> u32 {
+    std.num.clamp(std.f64.round(v * POINTER_PARTS.to_f64()).to_i64(), 0, extent.to_i64() - 1).to_u32()
+}
+
+priv fn held_mask(mask: u32, code: u32, pressed: bool) -> u32 {
+    let bit = modifier_bit(code)
+    if pressed { mask | bit } else { mask & (std.u32.MAX - bit) }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum OutputTransform { Normal, Rot90, Rot180, Rot270, Flipped, Flipped90, Flipped180, Flipped270 }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct OutputLayout {
+    pub name: str
+    pub logical_x: i32
+    pub logical_y: i32
+    pub logical_w: u32
+    pub logical_h: u32
+    pub physical_w: u32
+    pub physical_h: u32
+    pub scale_120: u32 = 120
+    pub transform: OutputTransform = .Normal
+    pub focused: bool = false
+}
+
+pub fn output_transform(code: i32) -> OutputTransform fails { WlClientError } {
+    match code {
+        0 => .Normal
+        1 => .Rot90
+        2 => .Rot180
+        3 => .Rot270
+        4 => .Flipped
+        5 => .Flipped90
+        6 => .Flipped180
+        7 => .Flipped270
+        _ => fail .Protocol { detail: "unknown output transform $code" }
+    }
+}
+
+/// Global logical coordinates are half-open. Never round across an output boundary.
+pub fn resolve_output_point(outputs: [OutputLayout], global_x: f64, global_y: f64) -> Option<(str, f64, f64)> {
+    for o in outputs {
+        let (x, y) = (global_x - o.logical_x.to_f64(), global_y - o.logical_y.to_f64())
+        if x >= 0.0 && x < o.logical_w.to_f64() && y >= 0.0 && y < o.logical_h.to_f64() {
+            return .Some((o.name.clone(), x, y))
+        }
+    }
+    .None
+}
+
+priv fn scale_in_120(scale: f64) -> u32 { std.num.max(1, std.f64.round(scale * 120.0).to_u32()) }
+
+priv fn upright_size(t: OutputTransform, w: u32, h: u32) -> (u32, u32) {
+    if t is .Rot90 | .Rot270 | .Flipped90 | .Flipped270 { (h, w) } else { (w, h) }
+}
+
+/// Pixel indices (not rectangle edges). Wayland flips about the vertical axis before rotating counter-clockwise.
+priv fn turn_pixel(t: OutputTransform, w: u32, h: u32, x: u32, y: u32) -> (u32, u32) {
+    match t {
+        .Normal => (x, y)
+        .Rot90 => (y, w - 1 - x)
+        .Rot180 => (w - 1 - x, h - 1 - y)
+        .Rot270 => (h - 1 - y, x)
+        .Flipped => (w - 1 - x, y)
+        .Flipped90 => (y, x)
+        .Flipped180 => (x, h - 1 - y)
+        .Flipped270 => (h - 1 - y, w - 1 - x)
+    }
+}
+
+priv fn inverse_transform(t: OutputTransform) -> OutputTransform {
+    match t {
+        .Rot90 => .Rot270
+        .Rot270 => .Rot90
+        _ => t
+    }
+}
+
+priv fn WlLink.ask_geometry(mut l: WlLink, at: u64) fails { WlClientError } {
+    let (manager, output, id) = (l.xdg_manager, l.outputs[at].obj, l.new_id())
+    l.outputs[at].xdg = id
+    l.put() { mut w => try bwl.proto.xdg_output_v1.encode_zxdg_output_manager_v1_get_xdg_output(mut w, manager, id, output) }?
+}
+
+/// Latest Wayland geometry, supplemented by the compositor's IPC focus and fallback geometry.
+pub fn WlLink.layout(l: WlLink) -> Vec<OutputLayout> {
+    [describe_output(o, l.hints.lookup(o.name)) for o in l.outputs if !o.name.is_empty()]
+}
+
+priv fn describe_output(o: LinkedOutput, hint: Option<OutputLayout>) -> OutputLayout {
+    let (gx, gy) = o.origin
+    let base = hint.clone() ?? OutputLayout { name: o.name.clone(), logical_x: gx, logical_y: gy, logical_w: 0, logical_h: 0,
+        physical_w: 0, physical_h: 0, scale_120: o.scale * 120 }
+    let transform = o.transform ?? base.transform
+    let (physical_w, physical_h) = if o.mode == (0, 0) { (base.physical_w, base.physical_h) } else { o.mode }
+    let (w, h) = upright_size(transform, physical_w, physical_h)
+    let (logical_x, logical_y) = o.position ?? (base.logical_x, base.logical_y)
+    let (logical_w, logical_h) = o.logical ?? if base.logical_w != 0 { (base.logical_w, base.logical_h) } else { (w / o.scale, h / o.scale) }
+    let scale_120 = if w > 0 && logical_w > 0 && (o.logical.is_some() || base.logical_w != 0) {
+        if w >= h { scale_in_120(w.to_f64() / logical_w.to_f64()) } else { scale_in_120(h.to_f64() / logical_h.to_f64()) }
+    } else { base.scale_120 }
+    OutputLayout { name: o.name.clone(), logical_x, logical_y, logical_w, logical_h, physical_w, physical_h, transform, scale_120, focused: base.focused }
+}
+
+/// Resample the upright image, never the padded shm rows. The box for each logical pixel covers
+/// all source pixels it intersects, so damage projected outwards below includes every affected sample.
+priv fn upright_capture(raw: [u8], b: ShotLayout, shot: Shot, output: OutputLayout) -> WlCapture fails { WlClientError } {
+    let t = output.transform
+    let (w, h) = upright_size(t, b.width, b.height)
+    let (width, height) = if output.logical_w == 0 || output.logical_h == 0 { (w, h) } else { (output.logical_w, output.logical_h) }
+    if width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE || width.to_u64() * height.to_u64() * 4 > std.i32.MAX.to_u64() {
+        fail .Protocol { detail: "invalid output size $width x $height" }
+    }
+    let by = shrink_by(b, (width, height))
+    if t is .Normal && (width * by, height * by) == (b.width, b.height) {
+        return WlCapture { output: output.name.clone(), width, height, rgba: rgba_of(raw, b, shot.y_invert, by),
+            damage: [frame_damage(d, b, shot.y_invert, by) for d in shot.damage] }
+    }
+    let rgba = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 255)
+    let (red, blue): (u64, u64) = if b.format is ABGR8888 | XBGR8888 { (0, 2) } else { (2, 0) }
+    let inv = inverse_transform(t)
+    for y in 0..height {
+        let (top, bottom) = sample_span(y, h, height)
+        for x in 0..width {
+            let (left, right) = sample_span(x, w, width)
+            let count = (right - left).to_u64() * (bottom - top).to_u64()
+            let (r, g, bl, a) = (count / 2, count / 2, count / 2, count / 2)
+            for j in top..bottom {
+                for i in left..right {
+                    let (u, v) = turn_pixel(inv, w, h, i, j)
+                    let line = if shot.y_invert { b.height - 1 - v } else { v }
+                    let at = line.to_u64() * b.stride.to_u64() + u.to_u64() * 4
+                    r += raw[at + red].to_u64()
+                    g += raw[at + 1].to_u64()
+                    bl += raw[at + blue].to_u64()
+                    a += raw[at + 3].to_u64()
+                }
+            }
+            let dst = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+            rgba[dst] = (r / count).to_u8()
+            rgba[dst + 1] = (g / count).to_u8()
+            rgba[dst + 2] = (bl / count).to_u8()
+            if b.format is ARGB8888 | ABGR8888 { rgba[dst + 3] = (a / count).to_u8() }
+        }
+    }
+    let damage: Vec<Rect> = []
+    for d in shot.damage {
+        if d.x < 0 || d.y < 0 || d.width == 0 || d.height == 0 { continue }
+        let (x, y) = (d.x.to_u32(), d.y.to_u32())
+        if x >= b.width || y >= b.height { continue }
+        let x2 = std.num.min(b.width - 1, x.saturating_add(d.width - 1))
+        let y2 = std.num.min(b.height - 1, y.saturating_add(d.height - 1))
+        let (ax, ay) = turn_pixel(t, b.width, b.height, x, if shot.y_invert { b.height - 1 - y } else { y })
+        let (bx, by2) = turn_pixel(t, b.width, b.height, x2, if shot.y_invert { b.height - 1 - y2 } else { y2 })
+        let (l, _) = sample_span(std.num.min(ax, bx), width, w)
+        let (_, r) = sample_span(std.num.max(ax, bx), width, w)
+        let (top, _) = sample_span(std.num.min(ay, by2), height, h)
+        let (_, bottom) = sample_span(std.num.max(ay, by2), height, h)
+        damage.push(Rect { x: l.to_i32(), y: top.to_i32(), width: r - l, height: bottom - top })
+    }
+    WlCapture { output: output.name.clone(), width, height, rgba, damage }
+}
+
+priv fn sample_span(index: u32, to: u32, from: u32) -> (u32, u32) {
+    let (i, n, d) = (index.to_u64(), to.to_u64(), from.to_u64())
+    ((i * n / d).to_u32(), (((i + 1) * n + d - 1) / d).to_u32())
+}
+
+// Physical seat policy: output-sized pictures, frame tokens, polling and pixel guards.
+priv service OutputWire {
+    fn locate(target: TargetId) -> SeatPlace fails { DesktopError }
+    fn focus(place: SeatPlace) -> SeatPlace fails { WlClientError }
+    fn capture(name: str) -> WlCapture fails { WlClientError }
+    fn send_events(name: str, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WlClientError }
+}
+
+priv fn seat_caps() -> DesktopCaps {
+    DesktopCaps {
+        freshness: .Checked,
+        capture: .OutputCrop,
+        damage: .Polling,
+        seat: .SharedPhysical,
+        popups: .Margin { px: 0 },
+        max_concurrent_targets: 1,
+    }
+}
+priv fn seat_capture(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, target: TargetId) -> DesktopFrame needs { OutputWire, std.sys.Clock } fails { DesktopError } {
+    let place = OutputWire.locate(target)?
+    capture_place(shots, place) catch { e => fail wl_failed(e) }
+}
+priv fn seat_settle(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled
+    needs { OutputWire, std.sys.Clock } fails { DesktopError }
+{
+    let place = OutputWire.locate(target)?
+    let seq = shot_seq(place.key, since)?
+    settle_place(shots, place, seq, quiet_ms, timeout_ms, ignore) catch { e => fail wl_failed(e) }
+}
+priv fn seat_act(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
+    needs { OutputWire, std.sys.Clock } fails { DesktopError }
+{
+    // Unguarded releases belong to the virtual devices, not a window.
+    // Do not refocus, re-resolve a vanished target or move the pointer.
+    if guard is .None && !events.is_empty() && !events.any(|e| !(e is .Release { .. })) {
+        check_holds(events)?
+        let ups: Vec<DesktopEvent> = []
+        for e in events {
+            if e is .Release { key, button, .. } { ups.push(.Release { key: key.clone(), button: button.clone() }) }
+        }
+        OutputWire.send_events("", 1, 1, ups) catch { e => fail wl_failed(e) }
+        return .Applied { applied: ups.len(), now: basis.clone(), proof: .Unchecked }
+    }
+    let place = OutputWire.locate(target)?
+    let seq = shot_seq(place.key, basis)?
+    check_paths(events)?
+    let _ = device_moves(events) catch {
+        WlClientError.Protocol { detail } => fail .Unsupported { detail: detail.clone() }
+        e => fail wl_failed(e)
+    }
+    act_on_place(shots, place, seq, events, guard) catch { e => fail wl_failed(e) }
+}
+
+/// One of the last pictures. The `damage_seq` of `raw` is the number in its token.
+priv struct SeatShot {
+    key: str
+    raw: RawFrame
+}
+
+/// The last pictures of all targets, the latest last.
+priv struct SeatShots {
+    last_seq: u64
+    kept: Vec<SeatShot>
+}
+
+/// A target that is there, and the output that shows it.
+priv struct SeatPlace {
+    /// Its name in tokens.
+    key: str
+    output: str
+    /// `.None` for an output.
+    window: Option<u64>
+    focused: bool
+}
+
+priv fn no_shots() -> std.sync.Shared<std.sync.Mutex<SeatShots>> {
+    std.sync.Shared.new_mutex(SeatShots { last_seq: 0, kept: [] })
+}
+
+/// What the output of the target shows now. The picture has no number until it is kept.
+priv fn SeatPlace.look(place: SeatPlace) -> RawFrame needs { OutputWire } fails { WlClientError } {
+    let taken = OutputWire.capture(place.output)?
+    let WlCapture { width, height, rgba, .. } = move taken
+    RawFrame { win_id: place.window ?? 0, width, height, origin_x: 0, origin_y: 0, damage_seq: 0, rgba }
+}
+
+/// Keeps `raw` to compare with, and returns its number. Numbers follow the clock, which keeps apart the tokens of two
+/// processes that one caller uses after another.
+priv fn keep_shot(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, key: str, raw: RawFrame) -> u64 needs { std.sys.Clock } {
+    let now_us = std.sys.Clock.now() / 1000
+    shots.with_mutex(|mut s: SeatShots| -> u64 {
+        s.last_seq = std.num.max(s.last_seq + 1, now_us)
+        if s.kept.len() >= KEPT_FRAMES {
+            s.kept.try_remove(0)
+        }
+        s.kept.push(SeatShot { key: key.clone(), raw: RawFrame { damage_seq: s.last_seq, ..raw.clone() } })
+        s.last_seq
+    })
+}
+
+/// The picture of `key` with the number `seq`, while it is kept.
+priv fn kept_shot(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, key: str, seq: u64) -> Option<RawFrame> {
+    shots.with_mutex(|mut s: SeatShots| -> Option<RawFrame> {
+        let .Some(at) = s.kept.find_index({ k => k.raw.damage_seq == seq && k.key == key }) else { return .None }
+        .Some(s.kept[at].raw.clone())
+    })
+}
+
+/// [[Desktop.capture]] of `place`.
+priv fn capture_place(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, requested: SeatPlace) -> DesktopFrame
+    needs { OutputWire, std.sys.Clock }
+    fails { WlClientError }
+{
+    let place = OutputWire.focus(requested)?
+    let raw = place.look()?
+    let seq = keep_shot(shots, place.key, raw)
+    let RawFrame { width, height, rgba, .. } = move raw
+    DesktopFrame { token: shot_token(place.key, seq), width, height, rgba }
+}
+
+/// [[Desktop.settle]] of `place` since the picture `seq`. A target that still looks as it did then gets
+/// [[LATE_PAINT_GRACE_MS]] more to show the first change.
+priv fn settle_place(
+    shots: std.sync.Shared<std.sync.Mutex<SeatShots>>,
+    place: SeatPlace,
+    seq: u64,
+    quiet_ms: u64,
+    timeout_ms: u64,
+    ignore: Vec<Rect>,
+) -> Settled
+    needs { OutputWire, std.sys.Clock }
+    fails { WlClientError }
+{
+    let before = kept_shot(shots, place.key, seq)
+    let start = monotonic_ms()
+    let deadline = start.saturating_add(timeout_ms)
+    let grace_deadline = std.num.min(deadline, start.saturating_add(quiet_ms).saturating_add(LATE_PAINT_GRACE_MS))
+    let latest = place.look()?
+    let still_since = monotonic_ms()
+    let ignored_updates: u64 = 0
+    let quiet = false
+    loop {
+        let now = monotonic_ms()
+        quiet = now.saturating_sub(still_since) >= quiet_ms
+        let unchanged = quiet && now < grace_deadline && before is .Some(_) && changed_since(before, latest, ignore).is_empty()
+        if (quiet && !unchanged) || now >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(LOOK_EVERY_MS, deadline - now).to_i64() * 1_000_000 })
+        let next = place.look()?
+        if changed_area(latest, next, ignore) is .Some(_) {
+            still_since = monotonic_ms()
+        } else if latest.rgba != next.rgba {
+            ignored_updates += 1
+        }
+        latest = next
+    }
+    Settled {
+        quiet,
+        token: shot_token(place.key, keep_shot(shots, place.key, latest)),
+        changed_rects: changed_since(before, latest, ignore),
+        damage_overflow: before is .None,
+        ignored_updates,
+    }
+}
+
+/// [[Desktop.act]] on `place` as it was in the picture `seq`.
+priv fn act_on_place(
+    shots: std.sync.Shared<std.sync.Mutex<SeatShots>>,
+    requested: SeatPlace,
+    seq: u64,
+    events: Vec<DesktopEvent>,
+    guard: InputGuard,
+) -> InputOutcome
+    needs { OutputWire, std.sys.Clock }
+    fails { WlClientError }
+{
+    let place = OutputWire.focus(requested)?
+    let before = kept_shot(shots, place.key, seq)
+    let guarded: Option<GuardedRegion> = match guard {
+        .Region { rects, ignore } => .Some(GuardedRegion { rects: [padded(r) for r in rects], ignore: ignore.clone() })
+        .WholeTarget => .Some(GuardedRegion { rects: [], ignore: [] })
+        .None => .None
+    }
+    if guarded is .None && before is .Some(b) {
+        OutputWire.send_events(place.output, b.width, b.height, events)?
+        return .Applied { applied: events.len(), proof: .Unchecked, now: shot_token(place.key, seq) }
+    }
+    let started_ns = std.sys.Clock.now()
+    let fresh = place.look()?
+    let now = shot_token(place.key, keep_shot(shots, place.key, fresh))
+    if guarded is .Some(g) {
+        let holds = if before is .Some(b) { only_noise(b, fresh, g) } else { false }
+        if !holds {
+            return .Stale { applied: 0, changed: changed_since(before, fresh, g.ignore), now }
+        }
+    }
+    OutputWire.send_events(place.output, fresh.width, fresh.height, events)?
+    let gap_us = std.sys.Clock.now().saturating_sub(started_ns) / 1000
+    .Applied { applied: events.len(), proof: if guarded is .None { .Unchecked } else { .Checked { gap_us } }, now }
+}
+
+/// What changed from `before` to `after` outside of `ignore`: everything, when `before` is not known.
+priv fn changed_since(before: Option<RawFrame>, after: RawFrame, ignore: Vec<Rect>) -> Vec<Rect> {
+    let area: Option<Rect> = match before {
+        .Some(b) => changed_area(b, after, ignore)
+        .None => .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
+    }
+    if area is .Some(r) { [r] } else { [] }
+}
+
+/// The smallest rectangle around all pixels outside of `ignore` that differ, which is everything between frames of
+/// different sizes. A caret that blinks is no change.
+priv fn changed_area(before: RawFrame, after: RawFrame, ignore: Vec<Rect>) -> Option<Rect> {
+    if (before.width, before.height) != (after.width, after.height) {
+        return .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
+    }
+    let stride = after.width.to_u64() * 4
+    let (left, top, right, bottom): (u32, u32, u32, u32) = (after.width, after.height, 0, 0)
+    for y in 0..after.height {
+        let start = y.to_u64() * stride
+        let old = before.rgba[start..start + stride]
+        let new = after.rgba[start..start + stride]
+        if old == new {
+            continue
+        }
+        for x in 0..after.width {
+            let at = x.to_u64() * 4
+            if old[at] == new[at] && old[at + 1] == new[at + 1] && old[at + 2] == new[at + 2] && old[at + 3] == new[at + 3] {
+                continue
+            }
+            let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
+            if ignore.any(|i| rects_meet(i, pixel)) {
+                continue
+            }
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x + 1)
+            bottom = y + 1
+        }
+    }
+    if right == 0 {
+        return .None
+    }
+    let area = Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }
+    if is_caret_rect(area) { .None } else { .Some(area) }
+}
+
+priv fn shot_token(key: str, seq: u64) -> FrameToken {
+    FrameToken { opaque: "$key:$seq" }
+}
+
+/// The number in a token of the target `key`.
+priv fn shot_seq(key: str, token: FrameToken) -> u64 fails { DesktopError } {
+    let start = "$key:"
+    if !token.opaque.starts_with(start) {
+        fail .InvalidToken { detail: "'${token.opaque}' is no token of '$key'" }
+    }
+    std.num.parse_u64(token.opaque[start.len()..token.opaque.len()]) catch {
+        _ => fail .InvalidToken { detail: "'${token.opaque}' names no frame" }
+    }
+}
+
+/// `e` as [[Desktop]] tells it.
+priv fn wl_failed(e: WlClientError) -> DesktopError {
+    match e {
+        .MissingEnv { var } => .Io { detail: "$var is not set" }
+        .Io { detail } => .Io { detail: detail.clone() }
+        .Protocol { detail } => .Protocol { detail: detail.clone() }
+        .MissingGlobal { interface } => .Unsupported { detail: "the compositor does not offer $interface" }
+        .NotFound { detail } => .NotFound { detail: detail.clone() }
+    }
+}

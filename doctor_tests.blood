@@ -55,3 +55,22 @@ test "auto: HTTP 200 HTML is not a model listing even with an explicit model" {
         assert http.ClientStubCtrl.request_count() == 3
     }
 }
+
+test "doctor: Hyprland signature alone is not a reachable command socket" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("doctor-hypr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let vars = std.sys.EnvMap.from([("HYPRLAND_INSTANCE_SIGNATURE", "test-instance"), ("XDG_RUNTIME_DIR", root.clone())])?
+        provide { std.sys.Env.Fixed(move vars), bwl.ScmSys, http.Client.Stub(stub_replying(200, "{}")) } {
+            let (down, failure) = doctor(true)
+            assert failure == 1 && down.contains(r#""hyprland":false"#) && down.contains(r#""HYPRLAND_INSTANCE_SIGNATURE":true"#)
+            assert hypr_socket(.None)? == "/tmp/hypr/test-instance/.socket.sock"
+            std.sys.Fs.make_dir_all("$root/hypr/test-instance")?
+            let listener = std.sys.Unix.listen("$root/hypr/test-instance/.socket.sock", 1)?
+            defer std.sys.Net.close_quiet(move listener)
+            let (up, success) = doctor(false)
+            assert success == 0 && up.contains("yes  hyprland")
+        }
+    }
+}

@@ -23,6 +23,7 @@ priv struct BleedWindow {
     world_id: u64
     client_id: u64
     rect: BleedRect
+    scale_x120: u32 = 120
     app_id: str
     title: str
     focused: bool
@@ -238,7 +239,7 @@ priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
     if std.enc.hex_str(std.hash.blake3(rgba)) != shot.blake3_hex {
         fail .Protocol { detail: "shot BLAKE3 mismatch" }
     }
-    let token = bleed_token(win_id, shot.damage_seq)
+    let token = bleed_token(win_id, shot.damage_seq, shot.width, shot.height)
     let changed = [from_bleed_rect(r) for r in shot.damage_rects]
     (DesktopFrame { token, width: shot.width, height: shot.height, rgba }, changed)
 }

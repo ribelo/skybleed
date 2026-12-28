@@ -26,6 +26,7 @@ pub fn cli_usage() -> str {
       mcp [SESSION] [--journal PATH] [MODELS] [--escalate small|ultra|none]
 
     SESSION is the desktop to act on. Without any of it, that is the niri session you are in.
+      --backend hyprland [--hyprland-socket PATH] [--wayland-display NAME|PATH], instead of HYPRLAND_INSTANCE_SIGNATURE and WAYLAND_DISPLAY
       --backend niri [--niri-socket PATH] [--wayland-display NAME|PATH], instead of NIRI_SOCKET and WAYLAND_DISPLAY
       --backend bleed [--bleed-socket PATH], otherwise BLEED_SOCKET or XDG_RUNTIME_DIR/bleed-ctl.sock
       [--backend argos] --socket PATH, the agent.sock of an argos session
@@ -36,7 +37,7 @@ pub fn cli_usage() -> str {
     --redact scrubs journal secrets. Repeat --redact-rect X,Y,W,H to mask frame pixels.
     Without either, do asks the model ultra, and the others ask small.
 
-    ID is one that targets lists, such as output:DP-4, niri:12 or win:1. Without --target it is the first one with the
+    ID is one that targets lists, such as output:DP-4, niri:12, hyprland:0xabc or win:1. Without --target it is the first one with the
     focus, which in niri is the output, or else the first one. The key of the Liquid API is read from LIQUID_API_KEY. The
     model local is a server on this computer and needs no key.
 
@@ -82,6 +83,7 @@ pub enum BackendChoice {
     /// The `agent.sock` of an argos session.
     Argos { socket: str }
     Bleed { socket: Option<str> }
+    Hyprland { socket: Option<str>, wayland_display: Option<str> }
     /// A niri session. What is not given comes from `NIRI_SOCKET` and `WAYLAND_DISPLAY`.
     Niri { niri_socket: Option<str>, wayland_display: Option<str> }
 }
@@ -390,7 +392,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
             | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
             | "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
-            | "--bleed-socket" | "--wayland-display" => match given {
+            | "--bleed-socket" | "--hyprland-socket" | "--wayland-display" => match given {
                 .Some(value) => value.clone()
                 .None => {
                     if i == args.len() {
@@ -438,12 +440,13 @@ priv fn take_target(mut options: Map<str, str>) -> Option<TargetId> {
 
 /// Leave options of other backends unconsumed so the parser refuses them.
 priv fn take_backend(mut options: Map<str, str>) -> BackendChoice fails { ReflexError } {
-    let name = options.remove("--backend") ?? if options.contains("--socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else { "niri" }
+    let name = options.remove("--backend") ?? if options.contains("--socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else if options.contains("--hyprland-socket") { "hyprland" } else { "niri" }
     match name {
         "bleed" => .Bleed { socket: optional(mut options, "--bleed-socket")? }
         "argos" => .Argos { socket: required(mut options, "--socket")? }
+        "hyprland" => .Hyprland { socket: optional(mut options, "--hyprland-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
         "niri" => .Niri { niri_socket: optional(mut options, "--niri-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
-        _ => fail invalid("a backend is argos, bleed or niri, not '$name'")
+        _ => fail invalid("a backend is argos, bleed, hyprland or niri, not '$name'")
     }
 }
 

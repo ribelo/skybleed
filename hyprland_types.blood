@@ -1,0 +1,28 @@
+/// The wire boundary of Desktop.Hyprland. Window addresses remain opaque strings.
+namespace skybleed
+
+@derive(std.Eq, std.Show)
+pub struct HyprMonitor {
+    pub id: i32
+    pub output: OutputLayout
+}
+
+@derive(std.Eq, std.Show)
+pub struct HyprWindow {
+    pub address: str
+    pub app_id: str
+    pub title: str
+    pub rect: Rect
+    pub monitor: i32
+    pub focus_history_id: i32
+    pub focused: bool
+}
+
+pub service HyprlandTransport {
+    fn monitors() -> Vec<HyprMonitor> fails { WlClientError }
+    fn clients() -> Vec<HyprWindow> fails { WlClientError }
+    fn focus_window(address: str) fails { WlClientError }
+    fn focus_monitor(name: str) fails { WlClientError }
+    fn capture_output(name: str) -> WlCapture fails { WlClientError }
+    fn send_events(name: str, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WlClientError }
+}

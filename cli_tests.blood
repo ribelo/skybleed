@@ -16,6 +16,8 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     let cases: Vec<(Vec<str>, BackendChoice)> = [
         ([], this_niri()),
         (["--backend", "niri"], this_niri()),
+        (["--backend", "hyprland"], .Hyprland { socket: .None, wayland_display: .None }),
+        (["--hyprland-socket=/h", "--wayland-display=w"], .Hyprland { socket: .Some("/h"), wayland_display: .Some("w") }),
         (["--backend", "bleed"], .Bleed { socket: .None }),
         (["--bleed-socket=/b"], .Bleed { socket: .Some("/b") }),
         (["--niri-socket", "/n", "--wayland-display=wayland-7"], .Niri { niri_socket: .Some("/n"), wayland_display: .Some("wayland-7") }),

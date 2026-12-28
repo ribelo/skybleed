@@ -383,13 +383,13 @@ priv fn serve_lines(listener: std.os.Fd, lines: Vec<str>) -> Vec<str>
 }
 
 /// What a client of the scripted compositor does.
-priv fn use_fake_niri(niri: str, wayland: str) -> Vec<NiriCapture>
+priv fn use_fake_niri(niri: str, wayland: str) -> Vec<WlCapture>
     needs { std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, bwl.ScmSys }
-    fails { NiriClientError }
+    fails { WlClientError }
 {
     let link = NiriLink.open(.Some(niri.clone()), .Some(wayland.clone()))?
     provide { NiriTransport.Live(move link) } {
-        let taken: Vec<NiriCapture> = [NiriTransport.capture_output("DP-4", false)?, NiriTransport.capture_output("DP-4", true)?]
+        let taken: Vec<WlCapture> = [NiriTransport.capture_output("DP-4", false)?, NiriTransport.capture_output("DP-4", true)?]
         // Another output is none, a capture may fail, and neither ends the connection.
         assert (try NiriTransport.capture_output("DP-9", false)) is .Err(.NotFound { .. })
         assert (try NiriTransport.capture_output("HDMI-A-2", false)) is .Err(.Io { .. })
@@ -424,8 +424,8 @@ test "niri client: captures and input over live sockets" {
             let taken = try use_fake_niri(niri, wayland)
             (taken, serving.join_ok(), answering.join()?)
         }
-        let frame = NiriCapture { output: "DP-4", width: 2, height: 1, rgba: [30, 20, 10, 255, 70, 60, 50, 255] }
-        assert taken == .Ok([frame.clone(), NiriCapture { damage: [Rect { x: 1, y: 0, width: 1, height: 1 }], ..frame.clone() }])
+        let frame = WlCapture { output: "DP-4", width: 2, height: 1, rgba: [30, 20, 10, 255, 70, 60, 50, 255] }
+        assert taken == .Ok([frame.clone(), WlCapture { damage: [Rect { x: 1, y: 0, width: 1, height: 1 }], ..frame.clone() }])
         assert asked == ["\"Outputs\"", "\"Workspaces\"", "\"Outputs\"", "\"Workspaces\""]
         let shot = ["capture 0", "buffer 0 4x2 16 1", "buffer gone", "frame gone"]
         let expected: Vec<str> = [

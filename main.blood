@@ -73,9 +73,13 @@ pub fn main() -> u8
                 .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
                 .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
             }
+            .Hyprland { socket, wayland_display } => match move (try HyprlandLink.open(socket, wayland_display)) {
+                .Ok(link) => provide { HyprlandTransport.Live(move link), Desktop.Hyprland, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Err(e) => report_failure(.Desktop { err: wl_failed(e) })
+            }
             .Niri { niri_socket, wayland_display } => match move (try NiriLink.open(niri_socket, wayland_display)) {
                 .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
-                .Err(e) => report_failure(.Desktop { err: niri_failed(e) })
+                .Err(e) => report_failure(.Desktop { err: wl_failed(e) })
             }
         }
     }

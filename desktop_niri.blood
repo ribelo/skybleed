@@ -13,76 +13,20 @@ priv const FOCUS_POLL_MS: u64 = 15
 priv const FOCUS_WAIT_MS: u64 = 500
 priv const MAX_FOCUS_POLLS: u64 = 40
 
-/// One of the last pictures. The `damage_seq` of `raw` is the number in its token.
-priv struct NiriShot {
-    key: str
-    raw: RawFrame
-}
-
-/// The last pictures of all targets, the latest last.
-priv struct NiriShots {
-    last_seq: u64
-    kept: Vec<NiriShot>
-}
-
-/// A target that is there, and the output that shows it.
-priv struct NiriPlace {
-    /// Its name in tokens.
-    key: str
-    output: str
-    /// `.None` for an output.
-    window: Option<u64>
-    focused: bool
-}
-
 /// The outputs and windows of the session behind [[NiriTransport]].
 pub layer DesktopNiri(): Desktop needs { NiriTransport, std.sys.Clock } {
-    let shots: std.sync.Shared<std.sync.Mutex<NiriShots>> = no_shots()
+    let shots: std.sync.Shared<std.sync.Mutex<SeatShots>> = no_shots()
 
-    fn caps() -> DesktopCaps {
-        DesktopCaps {
-            freshness: .Checked,
-            capture: .OutputCrop,
-            damage: .Polling,
-            seat: .SharedPhysical,
-            popups: .Margin { px: 0 },
-            max_concurrent_targets: 1,
-        }
-    }
-    fn targets() -> Vec<TargetInfo> fails { DesktopError } { niri_targets() catch { e => fail niri_failed(e) } }
+    fn caps() -> DesktopCaps { seat_caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { niri_targets() catch { e => fail wl_failed(e) } }
     fn capture(target: TargetId, _include_popups: bool) -> DesktopFrame fails { DesktopError } {
-        let place = place_of_target(target)?
-        capture_place(shots, place) catch { e => fail niri_failed(e) }
+        provide { NiriWire } { seat_capture(shots, target)? }
     }
-    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled
-        fails { DesktopError }
-    {
-        let place = place_of_target(target)?
-        let seq = shot_seq(place.key, since)?
-        settle_place(shots, place, seq, quiet_ms, timeout_ms, ignore) catch { e => fail niri_failed(e) }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        provide { NiriWire } { seat_settle(shots, target, since, quiet_ms, timeout_ms, ignore)? }
     }
-    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
-        fails { DesktopError }
-    {
-        // Unguarded releases belong to the virtual devices, not a window.
-        // Do not refocus, re-resolve a vanished target or move the pointer.
-        if guard is .None && !events.is_empty() && !events.any(|e| !(e is .Release { .. })) {
-            check_holds(events)?
-            let ups: Vec<DesktopEvent> = []
-            for e in events {
-                if e is .Release { key, button, .. } { ups.push(.Release { key: key.clone(), button: button.clone() }) }
-            }
-            NiriTransport.send_events("", 1, 1, ups) catch { e => fail niri_failed(e) }
-            return .Applied { applied: ups.len(), now: basis.clone(), proof: .Unchecked }
-        }
-        let place = place_of_target(target)?
-        let seq = shot_seq(place.key, basis)?
-        check_paths(events)?
-        let _ = device_moves(events) catch {
-            NiriClientError.Protocol { detail } => fail .Unsupported { detail: detail.clone() }
-            e => fail niri_failed(e)
-        }
-        act_on_place(shots, place, seq, events, guard) catch { e => fail niri_failed(e) }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        provide { NiriWire } { seat_act(shots, target, basis, events, guard)? }
     }
     fn handoff(target: TargetId, _reason: str) -> bool fails { DesktopError } {
         let _ = place_of_target(target)?
@@ -90,12 +34,20 @@ pub layer DesktopNiri(): Desktop needs { NiriTransport, std.sys.Clock } {
     }
 }
 
-priv fn no_shots() -> std.sync.Shared<std.sync.Mutex<NiriShots>> {
-    std.sync.Shared.new_mutex(NiriShots { last_seq: 0, kept: [] })
+priv layer NiriWire(): OutputWire needs { NiriTransport, std.sys.Clock } {
+    fn locate(target: TargetId) -> SeatPlace fails { DesktopError } { place_of_target(target)? }
+    fn focus(place: SeatPlace) -> SeatPlace fails { WlClientError } {
+        niri_bring_up(place)?
+        place.clone()
+    }
+    fn capture(name: str) -> WlCapture fails { WlClientError } { NiriTransport.capture_output(name, false)? }
+    fn send_events(name: str, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WlClientError } {
+        NiriTransport.send_events(name, width, height, events)?
+    }
 }
 
 /// The outputs, and then the windows.
-priv fn niri_targets() -> Vec<TargetInfo> needs { NiriTransport } fails { NiriClientError } {
+priv fn niri_targets() -> Vec<TargetInfo> needs { NiriTransport } fails { WlClientError } {
     let listed: Vec<TargetInfo> = []
     for o in NiriTransport.list_outputs()? {
         listed.push(TargetInfo {
@@ -113,21 +65,21 @@ priv fn niri_targets() -> Vec<TargetInfo> needs { NiriTransport } fails { NiriCl
 }
 
 /// Finds the target that is named `output:NAME` or `niri:ID`.
-priv fn place_of_target(target: TargetId) -> NiriPlace needs { NiriTransport } fails { DesktopError } {
+priv fn place_of_target(target: TargetId) -> SeatPlace needs { NiriTransport } fails { DesktopError } {
     let name = target.value.clone()
     if name.starts_with("output:") {
-        let outputs = NiriTransport.list_outputs() catch { e => fail niri_failed(e) }
+        let outputs = NiriTransport.list_outputs() catch { e => fail wl_failed(e) }
         for o in outputs {
             if name == "output:${o.name}" {
-                return NiriPlace { key: name, output: o.name.clone(), window: .None, focused: o.focused }
+                return SeatPlace { key: "niri:$name", output: o.name.clone(), window: .None, focused: o.focused }
             }
         }
     } else if name.starts_with("niri:") {
-        let windows = NiriTransport.list_windows() catch { e => fail niri_failed(e) }
+        let windows = NiriTransport.list_windows() catch { e => fail wl_failed(e) }
         for w in windows {
             if name == "niri:${w.id}" {
                 let .Some(output) = w.output else { fail .NotFound { detail: "the window '$name' is on no output" } }
-                return NiriPlace { key: "${w.id}", output: output.clone(), window: .Some(w.id), focused: w.focused }
+                return SeatPlace { key: "niri:${w.id}", output: output.clone(), window: .Some(w.id), focused: w.focused }
             }
         }
     }
@@ -136,7 +88,7 @@ priv fn place_of_target(target: TargetId) -> NiriPlace needs { NiriTransport } f
 
 /// Gives the focus to the target unless it has it, which also brings a window into view. Returns once the target has it, as
 /// keys go to whatever has the focus.
-priv fn NiriPlace.bring_up(place: NiriPlace) needs { NiriTransport, std.sys.Clock } fails { NiriClientError } {
+priv fn niri_bring_up(place: SeatPlace) needs { NiriTransport, std.sys.Clock } fails { WlClientError } {
     if place.focused {
         return
     }
@@ -146,7 +98,7 @@ priv fn NiriPlace.bring_up(place: NiriPlace) needs { NiriTransport, std.sys.Cloc
     }
     let deadline = monotonic_ms().saturating_add(FOCUS_WAIT_MS)
     for _ in 0..MAX_FOCUS_POLLS {
-        if place.has_focus()? {
+        if niri_has_focus(place)? {
             return
         }
         if monotonic_ms() >= deadline {
@@ -158,7 +110,7 @@ priv fn NiriPlace.bring_up(place: NiriPlace) needs { NiriTransport, std.sys.Cloc
 }
 
 /// Whether the target has the focus now. Fails `NotFound` once it is gone.
-priv fn NiriPlace.has_focus(place: NiriPlace) -> bool needs { NiriTransport } fails { NiriClientError } {
+priv fn niri_has_focus(place: SeatPlace) -> bool needs { NiriTransport } fails { WlClientError } {
     match place.window {
         .Some(id) => {
             for w in NiriTransport.list_windows()? {
@@ -176,200 +128,5 @@ priv fn NiriPlace.has_focus(place: NiriPlace) -> bool needs { NiriTransport } fa
             }
             fail .NotFound { detail: "output ${place.output} disappeared while waiting for focus" }
         }
-    }
-}
-
-/// What the output of the target shows now. The picture has no number until it is kept.
-priv fn NiriPlace.look(place: NiriPlace) -> RawFrame needs { NiriTransport } fails { NiriClientError } {
-    let taken = NiriTransport.capture_output(place.output, false)?
-    let NiriCapture { width, height, rgba, .. } = move taken
-    RawFrame { win_id: place.window ?? 0, width, height, origin_x: 0, origin_y: 0, damage_seq: 0, rgba }
-}
-
-/// Keeps `raw` to compare with, and returns its number. Numbers follow the clock, which keeps apart the tokens of two
-/// processes that one caller uses after another.
-priv fn keep_shot(shots: std.sync.Shared<std.sync.Mutex<NiriShots>>, key: str, raw: RawFrame) -> u64 needs { std.sys.Clock } {
-    let now_us = std.sys.Clock.now() / 1000
-    shots.with_mutex(|mut s: NiriShots| -> u64 {
-        s.last_seq = std.num.max(s.last_seq + 1, now_us)
-        if s.kept.len() >= KEPT_FRAMES {
-            s.kept.try_remove(0)
-        }
-        s.kept.push(NiriShot { key: key.clone(), raw: RawFrame { damage_seq: s.last_seq, ..raw.clone() } })
-        s.last_seq
-    })
-}
-
-/// The picture of `key` with the number `seq`, while it is kept.
-priv fn kept_shot(shots: std.sync.Shared<std.sync.Mutex<NiriShots>>, key: str, seq: u64) -> Option<RawFrame> {
-    shots.with_mutex(|mut s: NiriShots| -> Option<RawFrame> {
-        let .Some(at) = s.kept.find_index({ k => k.raw.damage_seq == seq && k.key == key }) else { return .None }
-        .Some(s.kept[at].raw.clone())
-    })
-}
-
-/// [[Desktop.capture]] of `place`.
-priv fn capture_place(shots: std.sync.Shared<std.sync.Mutex<NiriShots>>, place: NiriPlace) -> DesktopFrame
-    needs { NiriTransport, std.sys.Clock }
-    fails { NiriClientError }
-{
-    place.bring_up()?
-    let raw = place.look()?
-    let seq = keep_shot(shots, place.key, raw)
-    let RawFrame { width, height, rgba, .. } = move raw
-    DesktopFrame { token: shot_token(place.key, seq), width, height, rgba }
-}
-
-/// [[Desktop.settle]] of `place` since the picture `seq`. A target that still looks as it did then gets
-/// [[LATE_PAINT_GRACE_MS]] more to show the first change.
-priv fn settle_place(
-    shots: std.sync.Shared<std.sync.Mutex<NiriShots>>,
-    place: NiriPlace,
-    seq: u64,
-    quiet_ms: u64,
-    timeout_ms: u64,
-    ignore: Vec<Rect>,
-) -> Settled
-    needs { NiriTransport, std.sys.Clock }
-    fails { NiriClientError }
-{
-    let before = kept_shot(shots, place.key, seq)
-    let start = monotonic_ms()
-    let deadline = start.saturating_add(timeout_ms)
-    let grace_deadline = std.num.min(deadline, start.saturating_add(quiet_ms).saturating_add(LATE_PAINT_GRACE_MS))
-    let latest = place.look()?
-    let still_since = monotonic_ms()
-    let ignored_updates: u64 = 0
-    let quiet = false
-    loop {
-        let now = monotonic_ms()
-        quiet = now.saturating_sub(still_since) >= quiet_ms
-        let unchanged = quiet && now < grace_deadline && before is .Some(_) && changed_since(before, latest, ignore).is_empty()
-        if (quiet && !unchanged) || now >= deadline {
-            break
-        }
-        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(LOOK_EVERY_MS, deadline - now).to_i64() * 1_000_000 })
-        let next = place.look()?
-        if changed_area(latest, next, ignore) is .Some(_) {
-            still_since = monotonic_ms()
-        } else if latest.rgba != next.rgba {
-            ignored_updates += 1
-        }
-        latest = next
-    }
-    Settled {
-        quiet,
-        token: shot_token(place.key, keep_shot(shots, place.key, latest)),
-        changed_rects: changed_since(before, latest, ignore),
-        damage_overflow: before is .None,
-        ignored_updates,
-    }
-}
-
-/// [[Desktop.act]] on `place` as it was in the picture `seq`.
-priv fn act_on_place(
-    shots: std.sync.Shared<std.sync.Mutex<NiriShots>>,
-    place: NiriPlace,
-    seq: u64,
-    events: Vec<DesktopEvent>,
-    guard: InputGuard,
-) -> InputOutcome
-    needs { NiriTransport, std.sys.Clock }
-    fails { NiriClientError }
-{
-    place.bring_up()?
-    let before = kept_shot(shots, place.key, seq)
-    let guarded: Option<GuardedRegion> = match guard {
-        .Region { rects, ignore } => .Some(GuardedRegion { rects: [padded(r) for r in rects], ignore: ignore.clone() })
-        .WholeTarget => .Some(GuardedRegion { rects: [], ignore: [] })
-        .None => .None
-    }
-    if guarded is .None && before is .Some(b) {
-        NiriTransport.send_events(place.output, b.width, b.height, events)?
-        return .Applied { applied: events.len(), proof: .Unchecked, now: shot_token(place.key, seq) }
-    }
-    let started_ns = std.sys.Clock.now()
-    let fresh = place.look()?
-    let now = shot_token(place.key, keep_shot(shots, place.key, fresh))
-    if guarded is .Some(g) {
-        let holds = if before is .Some(b) { only_noise(b, fresh, g) } else { false }
-        if !holds {
-            return .Stale { applied: 0, changed: changed_since(before, fresh, g.ignore), now }
-        }
-    }
-    NiriTransport.send_events(place.output, fresh.width, fresh.height, events)?
-    let gap_us = std.sys.Clock.now().saturating_sub(started_ns) / 1000
-    .Applied { applied: events.len(), proof: if guarded is .None { .Unchecked } else { .Checked { gap_us } }, now }
-}
-
-/// What changed from `before` to `after` outside of `ignore`: everything, when `before` is not known.
-priv fn changed_since(before: Option<RawFrame>, after: RawFrame, ignore: Vec<Rect>) -> Vec<Rect> {
-    let area: Option<Rect> = match before {
-        .Some(b) => changed_area(b, after, ignore)
-        .None => .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
-    }
-    if area is .Some(r) { [r] } else { [] }
-}
-
-/// The smallest rectangle around all pixels outside of `ignore` that differ, which is everything between frames of
-/// different sizes. A caret that blinks is no change.
-priv fn changed_area(before: RawFrame, after: RawFrame, ignore: Vec<Rect>) -> Option<Rect> {
-    if (before.width, before.height) != (after.width, after.height) {
-        return .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
-    }
-    let stride = after.width.to_u64() * 4
-    let (left, top, right, bottom): (u32, u32, u32, u32) = (after.width, after.height, 0, 0)
-    for y in 0..after.height {
-        let start = y.to_u64() * stride
-        let old = before.rgba[start..start + stride]
-        let new = after.rgba[start..start + stride]
-        if old == new {
-            continue
-        }
-        for x in 0..after.width {
-            let at = x.to_u64() * 4
-            if old[at] == new[at] && old[at + 1] == new[at + 1] && old[at + 2] == new[at + 2] && old[at + 3] == new[at + 3] {
-                continue
-            }
-            let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
-            if ignore.any(|i| rects_meet(i, pixel)) {
-                continue
-            }
-            left = std.num.min(left, x)
-            top = std.num.min(top, y)
-            right = std.num.max(right, x + 1)
-            bottom = y + 1
-        }
-    }
-    if right == 0 {
-        return .None
-    }
-    let area = Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }
-    if is_caret_rect(area) { .None } else { .Some(area) }
-}
-
-priv fn shot_token(key: str, seq: u64) -> FrameToken {
-    FrameToken { opaque: "niri:$key:$seq" }
-}
-
-/// The number in a token of the target `key`.
-priv fn shot_seq(key: str, token: FrameToken) -> u64 fails { DesktopError } {
-    let start = "niri:$key:"
-    if !token.opaque.starts_with(start) {
-        fail .InvalidToken { detail: "'${token.opaque}' is no token of '$key'" }
-    }
-    std.num.parse_u64(token.opaque[start.len()..token.opaque.len()]) catch {
-        _ => fail .InvalidToken { detail: "'${token.opaque}' names no frame" }
-    }
-}
-
-/// `e` as [[Desktop]] tells it.
-priv fn niri_failed(e: NiriClientError) -> DesktopError {
-    match e {
-        .MissingEnv { var } => .Io { detail: "$var is not set" }
-        .Io { detail } => .Io { detail: "niri: $detail" }
-        .Protocol { detail } => .Protocol { detail: "niri: $detail" }
-        .MissingGlobal { interface } => .Unsupported { detail: "the compositor does not offer $interface" }
-        .NotFound { detail } => .NotFound { detail: detail.clone() }
     }
 }

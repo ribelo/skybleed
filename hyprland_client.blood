@@ -1,0 +1,205 @@
+/// Hyprland closes the command socket after its answer. Notifications on socket2 are hints,
+/// never proof of focus: the authoritative answer comes from activewindow or monitors.
+namespace skybleed
+
+@derive(std.Json)
+priv struct MonitorReply {
+    id: i32
+    name: str
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    scale: f64
+    transform: i32
+    focused: bool
+}
+
+@derive(std.Json)
+priv struct ClientReply {
+    address: str
+    class: str
+    title: str
+    at: Vec<i32>
+    size: Vec<i32>
+    monitor: i32
+    mapped: bool
+    hidden: bool
+    focusHistoryID: i32 = -1
+}
+
+@derive(std.Json)
+priv struct ActiveReply { address: str = "" }
+
+priv fn hypr_socket(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { WlClientError } {
+    if explicit is .Some(path) { return path.clone() }
+    let signature = given_or_env(.None, "HYPRLAND_INSTANCE_SIGNATURE")?
+    let suffix = "hypr/$signature/.socket.sock"
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) {
+        let path = std.path.join(dir, suffix)
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    "/tmp/$suffix"
+}
+
+priv fn ask_hypr(path: str, command: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WlClientError }
+{
+    let (sock, poller) = connect_polled(path)?
+    defer std.sys.Net.close_quiet(move sock)
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let data = std.bytes.Bytes.new()
+    data.push_str(command)
+    send_bytes(sock, data, 0) catch { e => fail socket_io("ask Hyprland", e) }
+    data.clear()
+    let deadline = reply_deadline()
+    loop {
+        match (try std.sys.Net.recv_upto(sock, mut data, READ_CHUNK)) {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail socket_io("read Hyprland reply", e) }
+                if !wait_readable(mut poller, deadline)? { fail .Io { detail: "Hyprland did not answer in time" } }
+            }
+        }
+    }
+    data.to_str() catch { _ => fail .Protocol { detail: "non-UTF8 Hyprland reply" } }
+}
+
+priv fn hypr_decode<T: std.Json>(text: str) -> T fails { WlClientError } {
+    std.json.decode<T>(text) catch { _ => fail .Protocol { detail: "bad Hyprland reply: ${shortened(text)}" } }
+}
+
+priv fn hypr_monitors(text: str) -> Vec<HyprMonitor> fails { WlClientError } {
+    let result: Vec<HyprMonitor> = []
+    for m in hypr_decode<Vec<MonitorReply>>(text)? {
+        if !(m.scale > 0.0) || m.width == 0 || m.height == 0 { fail .Protocol { detail: "invalid monitor geometry" } }
+        let transform = output_transform(m.transform)?
+        let (w, h) = upright_size(transform, m.width, m.height)
+        result.push(HyprMonitor { id: m.id, output: OutputLayout {
+            name: m.name.clone(), logical_x: m.x, logical_y: m.y, physical_w: m.width, physical_h: m.height,
+            logical_w: std.f64.round(w.to_f64() / m.scale).to_u32(), logical_h: std.f64.round(h.to_f64() / m.scale).to_u32(),
+            scale_120: scale_in_120(m.scale), transform, focused: m.focused,
+        } })
+    }
+    result
+}
+
+priv fn hypr_clients(text: str, active: str) -> Vec<HyprWindow> fails { WlClientError } {
+    let focus = hypr_decode<ActiveReply>(active)?.address
+    let result: Vec<HyprWindow> = []
+    for w in hypr_decode<Vec<ClientReply>>(text)? {
+        if !w.mapped || w.hidden { continue }
+        if w.at.len() != 2 || w.size.len() != 2 || w.size[0] <= 0 || w.size[1] <= 0 {
+            fail .Protocol { detail: "invalid geometry of ${w.address}" }
+        }
+        result.push(HyprWindow { address: w.address.clone(), app_id: w.class.clone(), title: w.title.clone(), monitor: w.monitor,
+            rect: Rect { x: w.at[0], y: w.at[1], width: w.size[0].to_u32(), height: w.size[1].to_u32() },
+            focus_history_id: w.focusHistoryID, focused: w.address == focus })
+    }
+    result
+}
+
+pub linear struct HyprlandLink {
+    priv path: str
+    priv events: std.os.Fd
+    priv partial: Vec<u8> = []
+    priv wl: WlLink
+}
+
+pub fn HyprlandLink.open(socket: Option<str>, display: Option<str>) -> HyprlandLink
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys } fails { WlClientError }
+{
+    let path = hypr_socket(socket)?
+    let stream = std.path.join(std.path.parent(path) ?? ".", ".socket2.sock")
+    let events = std.sys.Unix.connect(stream) catch { e => fail socket_io("connect to '$stream'", e) }
+    errdefer std.sys.Net.close_quiet(move events)
+    std.sys.Net.set_nonblocking(events, true) catch { e => fail socket_io("watch '$stream'", e) }
+    let wl = WlLink.open(display)?
+    HyprlandLink { path, events: move events, wl: move wl }
+}
+
+priv fn close_hypr(move link: HyprlandLink) needs { std.sys.Net, std.sys.Poll } {
+    let HyprlandLink { events, wl, .. } = move link
+    std.sys.Net.close_quiet(move events)
+    close_wl_link(move wl)
+}
+
+/// Keep a partial line across reads, including split UTF-8. Never block waiting for a notification.
+priv fn HyprlandLink.refresh_needed(mut l: HyprlandLink) -> bool needs { std.sys.Net } fails { WlClientError } {
+    let chunk = std.bytes.Bytes.new()
+    let changed = false
+    loop {
+        chunk.clear()
+        match (try std.sys.Net.recv_upto(l.events, mut chunk, READ_CHUNK)) {
+            .Ok(0) => return changed
+            .Err(e) => {
+                if e.kind is .WouldBlock { return changed }
+                fail socket_io("read Hyprland events", e)
+            }
+            .Ok(_) => {
+                for byte in chunk.view_of() {
+                    if byte != '\n' { l.partial.push(byte); continue }
+                    let line = std.text.from_utf8(l.partial) ?? ""
+                    l.partial.clear()
+                    if line.starts_with("activewindowv2>>") || line.starts_with("openwindow>>") || line.starts_with("closewindow>>") ||
+                        line.starts_with("focusedmon>>") || line.starts_with("monitor") || line.starts_with("movewindow") { changed = true }
+                }
+            }
+        }
+    }
+}
+
+priv fn HyprlandLink.outputs(mut l: HyprlandLink) -> Vec<HyprMonitor>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WlClientError }
+{
+    let monitors = hypr_monitors(ask_hypr(l.path, "j/monitors")?)?
+    l.wl.hints.clear()
+    for m in monitors { l.wl.hints.insert(m.output.name.clone(), m.output.clone()) }
+    let layouts = l.wl.layout()
+    for m in mut monitors {
+        for layout in layouts {
+            if layout.name == m.output.name { m.output = layout.clone(); break }
+        }
+    }
+    monitors
+}
+
+priv fn hypr_dispatch(path: str, action: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WlClientError } {
+    let answer = ask_hypr(path, "dispatch $action")?.trim()
+    if answer != "ok" { fail .Protocol { detail: "Hyprland refused $action: $answer" } }
+}
+
+priv fn release_hypr(move held: std.sync.Shared<std.sync.Mutex<HyprlandLink>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move held) { move link => close_hypr(move link) }
+}
+
+pub layer HyprlandTransport.Live(move link: HyprlandLink): HyprlandTransport
+    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs }
+{
+    let held: std.sync.Shared<std.sync.Mutex<HyprlandLink>> = std.sync.Shared.new_mutex(move link)
+    defer release_hypr(move held)
+    fn monitors() -> Vec<HyprMonitor> fails { WlClientError } {
+        held.with_mutex(|mut l: HyprlandLink| -> Vec<HyprMonitor> { l.outputs()? })
+    }
+    fn clients() -> Vec<HyprWindow> fails { WlClientError } {
+        held.with_mutex(|mut l: HyprlandLink| -> Vec<HyprWindow> {
+            hypr_clients(ask_hypr(l.path, "j/clients")?, ask_hypr(l.path, "j/activewindow")?)?
+        })
+    }
+    fn focus_window(address: str) fails { WlClientError } {
+        held.with_mutex(|mut l: HyprlandLink| -> () { hypr_dispatch(l.path, "focuswindow address:$address")? })
+    }
+    fn focus_monitor(name: str) fails { WlClientError } {
+        held.with_mutex(|mut l: HyprlandLink| -> () { hypr_dispatch(l.path, "focusmonitor $name")? })
+    }
+    fn capture_output(name: str) -> WlCapture fails { WlClientError } {
+        held.with_mutex(|mut l: HyprlandLink| -> WlCapture {
+            if l.refresh_needed()? || !l.wl.hints.contains(name) { l.outputs()? }
+            l.wl.capture(name, false)?
+        })
+    }
+    fn send_events(name: str, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WlClientError } {
+        held.with_mutex(|mut l: HyprlandLink| -> () { l.wl.send_input(name, width, height, events)? })
+    }
+}

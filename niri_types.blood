@@ -30,38 +30,12 @@ pub struct NiriWindowInfo {
     pub focused: bool = false
 }
 
-/// One captured output frame in logical pixel coordinates (`width * height * 4` straight RGBA8).
-///
-/// `send_events` maps `[0..width, 0..height]` directly onto the same output via
-/// `zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output`, so frame pixels and
-/// virtual pointer coordinates match 1:1 regardless of HiDPI scale or multi-monitor offsets.
-@derive(std.Eq, std.Show)
-pub struct NiriCapture {
-    pub output: str
-    pub width: u32
-    pub height: u32
-    /// Tightly packed straight RGBA8 (`width * height * 4` bytes).
-    pub rgba: Vec<u8>
-    /// Optional damaged rectangles reported by `copy_with_damage` in logical frame coordinates.
-    pub damage: Vec<Rect> = []
-}
-
-/// Transport errors talking to `$NIRI_SOCKET` or the host Wayland display.
-@derive(std.Json, std.Eq, std.Show)
-pub enum NiriClientError {
-    MissingEnv { var: str }
-    Io { detail: str }
-    Protocol { detail: str }
-    MissingGlobal { interface: str }
-    NotFound { detail: str }
-}
-
 /// Direct `$NIRI_SOCKET` + Wayland client wire boundary backing `DesktopNiri`.
 pub service NiriTransport {
-    fn list_outputs() -> Vec<NiriOutputInfo> fails { NiriClientError }
-    fn list_windows() -> Vec<NiriWindowInfo> fails { NiriClientError }
-    fn focus_window(window_id: u64) fails { NiriClientError }
-    fn focus_output(output_name: str) fails { NiriClientError }
-    fn capture_output(output_name: str, with_damage: bool) -> NiriCapture fails { NiriClientError }
-    fn send_events(output_name: str, frame_width: u32, frame_height: u32, events: Vec<DesktopEvent>) fails { NiriClientError }
+    fn list_outputs() -> Vec<NiriOutputInfo> fails { WlClientError }
+    fn list_windows() -> Vec<NiriWindowInfo> fails { WlClientError }
+    fn focus_window(window_id: u64) fails { WlClientError }
+    fn focus_output(output_name: str) fails { WlClientError }
+    fn capture_output(output_name: str, with_damage: bool) -> WlCapture fails { WlClientError }
+    fn send_events(output_name: str, frame_width: u32, frame_height: u32, events: Vec<DesktopEvent>) fails { WlClientError }
 }

@@ -39,11 +39,11 @@ priv struct RegistryCheck {
 }
 
 priv fn check_registry() -> RegistryCheck
-    needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { NiriClientError }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { WlClientError }
 {
     let display = given_or_env(.None, "WAYLAND_DISPLAY")?
     let path = if display.starts_with("/") { display } else { std.path.join(given_or_env(.None, "XDG_RUNTIME_DIR")?, display) }
-    let (sock, poller) = connect_niri(path)?
+    let (sock, poller) = connect_polled(path)?
     defer std.sys.Net.close_quiet(move sock)
     defer { std.sys.Poll.close(mut poller) ?? () }
     let tx = bwl.WireWriter.new()
@@ -66,10 +66,10 @@ priv fn check_registry() -> RegistryCheck
                 if header.object_id == REGISTRY_ID {
                     let data = rx.rx_bytes_view()
                     let r = bwl.WireReader.begin(data, 0, 0)?
-                    if bwl.proto.wayland.decode_wl_registry_event(header.opcode, mut r, data, [])? is .Some(.Global { interface, .. }) {
+                    if bwl.proto.wayland.decode_wl_registry_event(header.opcode, mut r, data, [])? is .Some(.Global { interface, version, .. }) {
                         match interface {
                             "zwlr_screencopy_manager_v1" => result.zwlr_screencopy_manager_v1 = true
-                            "zwlr_virtual_pointer_manager_v1" => result.zwlr_virtual_pointer_manager_v1 = true
+                            "zwlr_virtual_pointer_manager_v1" => result.zwlr_virtual_pointer_manager_v1 = version >= 2
                             "zwp_virtual_keyboard_manager_v1" => result.zwp_virtual_keyboard_manager_v1 = true
                             _ => ()
                         }
@@ -108,14 +108,16 @@ priv fn doctor(json: bool) -> (str, u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, http.Client }
 {
     let checks: Map<str, bool> = Map.new()
-    for key in ["NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
+    for key in ["HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
         checks.insert(key.clone(), std.sys.Env.var_non_empty(key).is_some())
     }
     let niri = socket_ready(std.sys.Env.var_non_empty("NIRI_SOCKET") ?? "")
+    let hyprland = socket_ready(hypr_socket(.None) ?? "")
     let argos = argos_ready()
     let bleed = socket_ready(bleed_socket(.None) ?? "")
-    let exit_code: u8 = if niri || argos || bleed { 0 } else { EXIT_FAILURE }
+    let exit_code: u8 = if hyprland || niri || argos || bleed { 0 } else { EXIT_FAILURE }
     checks.insert("niri", niri)
+    checks.insert("hyprland", hyprland)
     checks.insert("argos", argos)
     checks.insert("bleed", bleed)
     let registry = check_registry() ?? RegistryCheck {}
