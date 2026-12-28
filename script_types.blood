@@ -52,6 +52,8 @@ pub struct DesktopEvalResult {
     pub logs: Vec<str> = []
     pub error: Option<str> = .None
     pub host_calls: u32 = 0
+    pub stop_reason: Option<StopReason> = .None
+    pub released_holds: Vec<str> = []
     pub events_applied: u64 = 0
     pub decider_calls: u32 = 0
     pub total_tokens: u64 = 0

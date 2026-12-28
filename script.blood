@@ -42,6 +42,8 @@ const desktop = Object.freeze({
   type(text, opts) {
     return __go({ Type: { text, redact: opts?.redact } }, opts);
   },
+  hold(spec) { return __go({ Hold: spec }); },
+  release(spec) { return __go({ Release: spec }); },
   key(key, mods) {
     return __go({ Key: { key, mods } });
   },
@@ -130,6 +132,7 @@ type DesktopEvent =
   | { Scroll: { x: number; y: number; dx: number; dy: number } }
   | { Type: { text: string; redact?: boolean } }
   /** key may be a chord, such as "ctrl+shift+t". */
+  | { Hold: HoldSpec } | { Release: HoldSpec }
   | { Key: { key: string; mods?: string[] } };
 
 /** What must not have changed since the last frame that the script looked at or settled on. "None" is the default. */
@@ -146,6 +149,7 @@ interface Settled { quiet: boolean; token: FrameToken; changed_rects: Rect[]; da
 interface Guarded { guard?: InputGuard }
 
 /** Everything but act throws unless all of the input was applied. Input does not wait for its effect: settle does. */
+type HoldSpec = ({ key: string } | { button: string }) & { x?: number; y?: number };
 declare const desktop: {
   click(x: number, y: number, opts?: Guarded & { button?: Button; clicks?: number }): InputOutcome;
   doubleClick(x: number, y: number, opts?: Guarded & { button?: Button }): InputOutcome;
@@ -159,6 +163,9 @@ declare const desktop: {
   /** A key or a chord, such as key("Return"), key("ctrl+shift+t") or key("s", ["Ctrl"]). The names of keys and of the
    * modifiers Ctrl, Shift, Alt and Super may be in any case. A letter is the key it stands on: key("shift+a") gives A. */
   key(key: string, mods?: string[]): InputOutcome;
+  /** Any inputs still held on script exit are released in reverse order. */
+  hold(spec: HoldSpec): InputOutcome;
+  release(spec: HoldSpec): InputOutcome;
   /** Applies all events in one go, and returns also what kept them from it. */
   act(events: DesktopEvent[], guard?: InputGuard): InputOutcome;
   /** Waits until the target stands still. */
@@ -220,6 +227,8 @@ priv struct Look {
 
 /// What a script used and saw so far.
 priv struct ScriptRun {
+    holds: Holds = Holds {}
+    cancelled: bool = false
     req: DesktopEvalRequest
     target: Option<TargetId>
     /// The latest frame of the target.
@@ -369,8 +378,14 @@ priv fn ScriptRun.outcome(mut s: ScriptRun, run_id: str, ended: ps.Outcome) -> S
             error = .Some(e.message.clone())
         }
     }
+    if (try release_holds(mut s.holds)) is .Err(e) {
+        error = .Some("$e")
+        status = .TargetLost
+    }
+    if s.cancelled { error = .Some("Cancelled") }
     let ok = error is .None
-    let png = s.last_frame(ok)
+    let cancelled = s.cancelled
+    let png: Option<str> = if cancelled { .None } else { s.last_frame(ok) }
     ScriptOutcome {
         result: DesktopEvalResult {
             run_id: run_id.clone(),
@@ -379,6 +394,8 @@ priv fn ScriptRun.outcome(mut s: ScriptRun, run_id: str, ended: ps.Outcome) -> S
             logs: ended.logs.clone(),
             error,
             host_calls: s.host_calls,
+            stop_reason: if cancelled { .Some(.Cancelled) } else { .None },
+            released_holds: s.holds.released.clone(),
             events_applied: s.events_applied,
             decider_calls: s.decider_calls,
             total_tokens: s.tokens,
@@ -439,7 +456,10 @@ priv layer ScriptHost(held: std.sync.Shared<std.sync.Mutex<ScriptRun>>): ps.Host
         held.with_mutex(|mut s: ScriptRun| -> ps.Return {
             match (try s.serve(name, args)) {
                 .Ok(json) => .Value { value: ps.str(json) }
-                .Err(failure) => .Fail { failure: failure.clone() }
+                .Err(failure) => {
+                    if failure.kind == "Cancelled" { s.cancelled = true }
+                    .Fail { failure: failure.clone() }
+                }
             }
         })
     }
@@ -492,6 +512,9 @@ priv fn json_arg<T: std.Json>(args: Vec<ps.Value>, i: u64, what: str) -> T fails
 
 /// `e` as the script can catch it.
 priv fn script_failure(e: ReflexError) -> ps.Failure {
+    if e is .Desktop { err: .Cancelled { .. } } | .Decider { err: .InvalidRequest { detail: "Cancelled" } } {
+        return ps.failure("Cancelled", "Cancelled")
+    }
     let kind = match e {
         .Desktop { err: .NotFound { .. } } => "TargetLost"
         .Desktop { .. } => "DesktopError"
@@ -564,8 +587,16 @@ priv fn ScriptRun.act(mut s: ScriptRun, asked: Vec<DesktopEvent>, guard: InputGu
     }
     let target = s.active()?
     let .Some(basis) = s.basis.clone() else { fail ps.failure("DesktopError", "there is no frame to act on") }
-    let outcome = Desktop.act(target, basis, events, guard) catch { e => fail script_failure(.Desktop { err: e }) }
+    let outcome = Desktop.act(target, basis, events, guard) catch {
+        DesktopError.Cancelled { released } => {
+            for name in released { s.holds.released.push(name.clone()) }
+            if !released.is_empty() { s.events_applied += 1 }
+            fail ps.failure("Cancelled", "Cancelled")
+        }
+        e => fail script_failure(.Desktop { err: e })
+    }
     let applied = applied_of(outcome)
+    record_holds(mut s.holds, target, basis, events, applied)
     s.events_applied += applied
     s.current = false
     if applied > 0 && s.look is .Some(_) {

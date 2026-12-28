@@ -25,6 +25,9 @@ pub fn verify_desktop_conformance(target: TargetId) needs { Desktop } fails { De
     let empty = FrameToken { opaque: "" }
     conform((try Desktop.act(target, empty, events, .None)) is .Err(.InvalidToken { .. }), "act on an empty token is not InvalidToken")?
 
+    // Check an invalid edge without pressing real keys on a human desktop.
+    conform((try Desktop.act(target, frame.token, [.Hold {}], .None)) is .Err(.Protocol { .. }), "ambiguous hold accepted")?
+    conform((try Desktop.act(target, frame.token, [.Release {}], .None)) is .Err(.Protocol { .. }), "ambiguous release accepted")?
     let before = settled_token(target, frame.token)?
     let (unguarded, moved) = applied_proof(Desktop.act(target, before, events, .None)?, events.len())?
     conform(unguarded is .Unchecked, "act without a guard claims a check")?

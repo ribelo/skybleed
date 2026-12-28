@@ -130,6 +130,7 @@ priv enum LinkEvent {
 
 /// A Wayland connection with a virtual keyboard, and the file into which outputs are captured.
 pub linear struct NiriLink {
+    priv held_mods: u32 = 0
     priv niri_socket: str
     priv sock: std.os.Fd
     priv poller: std.sys.Poller
@@ -930,6 +931,17 @@ priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<DevicePart> fails { NiriC
                 pause_ns = 0
                 part.push(.Button { code, pressed: false })
             }
+            .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+                let pressed = event is .Hold { .. }
+                if x is .Some(px) && y is .Some(py) { part.push(.Point { x: px, y: py }) }
+                if key is .Some(k) {
+                    let code = hold_keycode(k)?
+                    part.push(.Key { code, pressed })
+                    if modifier_bit(code) != 0 { part.push(.Mods { mask: 0 }) }
+                } else if button is .Some(b) {
+                    part.push(.Button { code: button_code(b)?, pressed })
+                }
+            }
             .Move { x, y } => part.push(.Point { x, y })
             .Scroll { x, y, dx, dy } => {
                 part.push(.Point { x, y })
@@ -959,6 +971,23 @@ priv fn button_code(name: str) -> u32 fails { NiriClientError } {
         "right" => 273
         "middle" => 274
         _ => fail .Protocol { detail: "a button is left, right or middle, not '$name'" }
+    }
+}
+
+priv fn hold_keycode(key: str) -> u32 fails { NiriClientError } {
+    if key.len() == 1 && ascii_stroke(key.byte(0)) is .Some(s) { return s.code }
+    let name = alias_of(key, KEY_ALIASES) ?? alias_of(key, MOD_ALIASES) ?? key.clone()
+    let .Some(code) = bwl.evdev_key_from_name(name) else { fail .Protocol { detail: "there is no key '$key'" } }
+    code
+}
+
+priv fn modifier_bit(code: u32) -> u32 {
+    match code {
+        42 | 54 => 1
+        29 | 97 => 4
+        56 | 100 => 8
+        125 | 126 => 64
+        _ => 0
     }
 }
 
@@ -1038,7 +1067,12 @@ priv fn NiriLink.send_input(mut l: NiriLink, name: str, width: u32, height: u32,
         std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns })
         let time = monotonic_ms().to_u32()
         for step in part.moves {
-            l.put() { mut w => try step.encode(mut w, pointer, keyboard, time, width, height) }?
+            if step is .Key { code, pressed } {
+                let bit = modifier_bit(code)
+                if pressed { l.held_mods |= bit } else { l.held_mods = l.held_mods & (std.u32.MAX - bit) }
+            }
+            let actual = if step is .Mods { mask } { DeviceMove.Mods { mask: mask | l.held_mods } } else { step }
+            l.put() { mut w => try actual.encode(mut w, pointer, keyboard, time, width, height) }?
         }
         l.flush()?
     }

@@ -98,3 +98,14 @@ test "conformance: a secret never reaches the log, whatever becomes of the input
         for call in calls { assert !call.contains("s3cr3t") && call.contains("<redacted>") && call.contains("plain") }
     }
 }
+
+test "M2 Replay reports ordered hold and release pairs under both seat profiles" {
+    for caps in [isolated_caps(), physical_caps()] {
+        provide { DesktopReplay(replay_scene(caps)) } {
+            let events: Vec<DesktopEvent> = [.Hold { key: .Some("Alt") }, .Hold { button: .Some("middle") },
+                .Release { key: .Some("Alt") }, .Release { button: .Some("middle") }]
+            assert Desktop.act(editor(), tok("f0"), events, .None)? is .Applied { applied: 4, .. }
+            assert ReplaySpy.snapshot().calls[0].contains(std.json.encode(events))
+        }
+    }
+}

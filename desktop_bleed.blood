@@ -4,7 +4,7 @@ namespace skybleed
 pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
     fn caps() -> DesktopCaps {
         DesktopCaps { freshness: .Atomic, capture: .WindowBuffer, damage: .CompositorSeq, seat: .PerTarget,
-            popups: .Composited, max_concurrent_targets: 64 }
+            popups: .Composited, max_concurrent_targets: 64, batch_scoped_input: true }
     }
 
     fn targets() -> Vec<TargetInfo> fails { DesktopError } {
@@ -192,6 +192,7 @@ priv fn whole_events(p: BleedPlan, count: u64) -> u64 { [end for end in p.ends i
 
 /// Reuses the evdev expansion shared by the virtual devices. The compositor owns its modifier state and accepts UTF-8 directly.
 priv fn bleed_plan(world_id: u64, events: Vec<DesktopEvent>) -> BleedPlan fails { DesktopError } {
+    check_holds(events)?
     let plan = BleedPlan {}
     let settle_ns: i64 = 0
     for event in events {

@@ -340,6 +340,17 @@ priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u
                 let last = points[points.len() - 1]
                 batch.push(.Up { x: last.x + left, y: last.y + top, button: button.clone() })
             }
+            .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+                let pressed = event is .Hold { .. }
+                let px = (x ?? 0.0) + left
+                let py = (y ?? 0.0) + top
+                if key is .Some(k) {
+                    batch.push(key_edge(k, pressed, expect_seq))
+                } else if button is .Some(b) {
+                    if pressed { batch.push(.Down { x: px, y: py, button: b.clone(), expect_seq }) }
+                    else { batch.push(.Up { x: px, y: py, button: b.clone(), expect_seq }) }
+                }
+            }
             .Move { x, y } => batch.push(.Move { x: x + left, y: y + top, expect_seq })
             .Scroll { x, y, dx, dy } => batch.push(.Scroll { x: x + left, y: y + top, dx, dy, expect_seq })
             .Type { text, redact } => batch.push(.Type { text: text.clone(), redact, expect_seq })
@@ -352,6 +363,7 @@ priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u
 
 /// Refuses a path that goes nowhere.
 priv fn check_paths(events: Vec<DesktopEvent>) fails { DesktopError } {
+    check_holds(events)?
     if events.any(|e| e is .Path { points, .. } && points.len() < 2) {
         fail .Protocol { detail: "a path needs at least 2 points" }
     }

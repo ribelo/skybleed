@@ -39,6 +39,7 @@ pub layer DesktopReplay(move scenario: ReplayScenario): Desktop, ReplaySpy {
         held.with_mutex(|mut s: ReplayState| -> InputOutcome {
             s.check_target(target)?
             check_token(basis)?
+            check_holds(events)?
             let shown = [scrubbed(e) for e in events]
             s.calls.push("act ${target.value} @${basis.opaque} ${std.json.encode(shown)} ${std.json.encode(guard)}")
             s.next_outcome(events.len(), guard)

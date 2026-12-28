@@ -1710,3 +1710,49 @@ test "masked_tile_hash: pixels in ignored rectangles count for nothing, all othe
     let odd = DesktopFrame { token: tok("a"), width: 3, height: 3, rgba: Vec.filled<u8>(36, 5) }
     assert masked_tile_hash(odd, []) != masked_tile_hash(DesktopFrame { width: 1, height: 9, ..odd.clone() }, [])
 }
+
+test "M2 WaitReady waits out full frame churn and batches two checks only once" {
+    let action = Action.WaitReady { quiet_ms: 20, timeout_ms: 80, check: .Some("ready?") }
+    let req = run_of([ReflexStep { action, expect: .Some("loaded?") }])
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 1, 0, 2, 2, 2])), ScriptedModel([[noul("ready", 0.9), noul("postcond", 0.8)]]) } {
+        let result = desktop_run(req)?
+        assert result.status == .Done && calls_of("settle").len() == 5
+        assert result.decider_calls == 1 && asked_names(ModelSpy.asked()[0]) == "ready postcond"
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 1, 0, 1, 0, 1, 0, 1, 0])), ScriptedModel([]) } {
+        let result = desktop_run(req)?
+        assert result.status == .BudgetExhausted && ModelSpy.asked().is_empty()
+    }
+}
+
+test "M2 WaitReady recognizes repeating adjacent 8x8 tiles without d1" {
+    for dx in [8u64, 16u64] {
+        let replay = scene([0, 0, 0, 0, 0])
+        for i in [1u64, 3u64] {
+            let pixels = Vec.filled<u8>(32 * 16 * 4, 0)
+            pixels[0] = 128
+            pixels[dx * 4] = 255
+            replay.frames[i].rgba = move pixels
+        }
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(move replay), ScriptedModel([]) } {
+            let result = desktop_run(run_of([ReflexStep { action: .WaitReady { quiet_ms: 40, timeout_ms: 40 } }]))?
+            assert (result.status == .Done) == (dx == 8)
+            assert ModelSpy.asked().is_empty()
+        }
+    }
+}
+
+test "M2 reflex auto releases LIFO on normal and error exits" {
+    let steps: Vec<ReflexStep> = [ReflexStep { action: .Hold { key: .Some("Ctrl") } }, ReflexStep { action: .Hold { button: .Some("left") } }]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let result = desktop_run(run_of(steps))?
+        assert result.status == .Done && result.released_holds == ["left", "Ctrl"]
+        assert calls_of("act").len() == 3
+    }
+    steps.push(ReflexStep { action: .WaitReady { quiet_ms: 10, check: .Some("ready?") } })
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        assert (try desktop_run(run_of(steps))) is .Err(_)
+        let calls = calls_of("act")
+        assert calls.len() == 3 && calls[1].contains("left") && calls[2].contains("Ctrl")
+    }
+}

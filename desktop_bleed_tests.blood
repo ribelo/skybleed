@@ -147,13 +147,15 @@ test "bleed: Desktop conformance via SCM_RIGHTS, batch guards, partial stale and
         defer std.sys.Net.close_quiet(move listener)
         let requests = std.sync.Channel.new<BleedRequest>(1)
         defer requests.close_drain({ move item => discard_bleed_request(move item) })
+        let control = std.sync.Shared.new_atomic<u64>(0)
+        defer control.release_atomic()
         let log = scope {
             let server = fork { serve_test_bleed(listener) catch {
                 std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
                 std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
                 e => fail DesktopError.Protocol { detail: e.format() }
             } }
-            let worker = fork { serve_bleed_requests(requests) }
+            let worker = fork { serve_bleed_requests(requests, control) }
             let result = provide { BleedTransportLive(requests), Desktop.Bleed(path) } { try exercise_bleed(path) }
             requests.close()
             worker.join_ok()
@@ -210,7 +212,7 @@ priv fn answer_shot(listener: std.os.Fd, reply: BleedShot, files: Vec<i32>)
 
 /// Has one shot answered with `reply` and `files`, and gives what [[bleed_shot]] makes of it.
 priv fn answered_shot(reply: BleedShot, files: Vec<i32>) -> Result<(DesktopFrame, Vec<Rect>), DesktopError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks, bwl.ScmSys } fails { std.sys.IoError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.tasks.Tasks, bwl.ScmSys } fails { std.sys.IoError }
 {
     let dir = std.r#test.TempDir.with_prefix("bleed-shot")?
     defer std.r#test.TempDir.close_quiet(move dir)
@@ -319,4 +321,13 @@ test "bleed_sealed: only a memfd that cannot be written or resized passes, and i
         bwl.scm_pread_exact(open.borrow().raw_fd(), mut kept, 0)?
         assert kept == pixels && bwl.scm_fd_size(open.borrow().raw_fd())? == pixels.len()
     }
+}
+
+test "M2 Bleed holds and releases within an input batch" {
+    let plan = bleed_plan(2, [.Hold { key: .Some("Shift") }, .Hold { button: .Some("right"), x: .Some(8.0), y: .Some(6.0) },
+        .Release { button: .Some("right") }, .Release { key: .Some("Shift") }])?
+    assert plan.steps == [.Key { world_id: 2, keycode: 42, pressed: true }, .PointerMotion { world_id: 2, x: 8.0, y: 6.0 },
+        .PointerButton { world_id: 2, button: 273, pressed: true }, .PointerButton { world_id: 2, button: 273, pressed: false },
+        .Key { world_id: 2, keycode: 42, pressed: false }]
+    assert plan.ends == [1, 3, 4, 5]
 }

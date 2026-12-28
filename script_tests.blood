@@ -329,3 +329,16 @@ test "skybleed_dts: declares all that a script can call" {
     assert told.contains("key(\"ctrl+shift+t\")")
     assert told.contains("type InputOutcome =") && told.contains("declare const args: any;")
 }
+
+test "M2 desktop.hold and release clean up remaining inputs on script error" {
+    for finish in ["return 1", "throw new Error('failed')"] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let code = "desktop.hold({key:'Shift'}); desktop.hold({button:'right',x:3,y:4}); desktop.hold({key:'Alt'}); desktop.release({key:'Alt'}); $finish"
+            let r = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code })?
+            assert r.ok == (finish == "return 1") && r.events_applied == 4 && r.decider_calls == 0
+            assert r.released_holds == ["right", "Shift"]
+            let acts = calls_of("act")
+            assert acts.len() == 6 && acts[4].contains("right") && acts[5].contains("Shift")
+        }
+    }
+}

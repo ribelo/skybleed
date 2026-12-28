@@ -181,6 +181,7 @@ priv struct LoopKey {
 
 /// What a run used and saw so far.
 priv struct Run {
+    holds: Holds = Holds {}
     run_id: str
     journal_path: Option<str>
     secrets: Option<Vec<str>>
@@ -367,7 +368,7 @@ pub fn desktop_run(req: DesktopRunRequest, secrets: Option<Vec<str>> = .None) ->
     fails { ReflexError }
 {
     check_steps(req.steps)?
-    run_to_halt(req, .None, secrets)?
+    run_to_halt(req, .None, secrets, { _, _, _ => () })?
 }
 
 /// Goes for `req.goal` one step at a time. It first takes the goal apart into its requirements, unless the budget is too small
@@ -396,16 +397,17 @@ pub fn desktop_do(req: DesktopDoRequest, secrets: Option<Vec<str>> = .None) -> D
         escalate_model: req.escalate_model, quiet_ms: req.quiet_ms, idle_timeout_ms: req.idle_timeout_ms,
         include_popups: req.include_popups, return_frame: req.return_frame, journal_path: req.journal_path.clone(),
     }
-    run_to_halt(terms, .Some(req.clone()), secrets)?
+    run_to_halt(terms, .Some(req.clone()), secrets, { _, _, _ => () })?
 }
 
 /// Takes the steps of `req`, or those that lead to the goal of `sprint`, until something ends the run.
-priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>) -> DesktopRunResult
+priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>, progress: (u64, u64, str) -> ()) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
     let run = Run { secrets: secrets.clone(), run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
+    errdefer { let _ = try release_holds(mut run.holds) }
     run.note(.RunStarted {
         run_id: run.run_id.clone(), target_id: req.target.value.clone(), caps: Desktop.caps(), timestamp_ms: wall_ms(),
     })?
@@ -413,14 +415,21 @@ priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, se
         if sprint is .Some(s) {
             run.pursue(req, s.goal, s.ignore_rects)?
         } else {
-            run.take_steps(req)?
+            run.take_steps(req, progress)?
             Halt { status: .Done, reason: "all ${req.steps.len()} steps are done" }
         }
     } catch {
         Halt { status, reason } => Halt { status, reason: reason.clone() }
+        ReflexError.Desktop { err: .Cancelled { released } } => {
+            for name in released { run.holds.released.push(name.clone()) }
+            if !released.is_empty() { run.committed = .Partial; run.events_applied += 1 }
+            cancelled_halt()
+        }
+        ReflexError.Decider { err: .InvalidRequest { detail: "Cancelled" } } => cancelled_halt()
         ReflexError.Desktop { err: .NotFound { detail } } => Halt { status: .TargetLost, reason: detail.clone() }
         e => fail run.explain(e)
     }
+    release_holds(mut run.holds) catch { e => fail .Desktop { err: e } }
     let total = if sprint is .Some(_) { run.summaries.len() } else { req.steps.len() }
     run.finish(req, total, halt) catch { e => fail run.explain(e) }
 }
@@ -443,7 +452,10 @@ priv fn check_steps(steps: Vec<ReflexStep>) fails { ReflexError } {
             .Script { code, path: .None, .. } if code.trim().is_empty() => "a script needs either a 'code' or a 'path'"
             .Script { code, path: .Some(path), .. } if !code.is_empty() || path.is_empty() => "a script needs either a 'code' or a 'path'"
             .Script { .. } if aimed => "a script finds its targets itself, so it takes no 'referent' and no 'at'"
-            .Wait { .. } if aimed => "a wait acts on nothing, so it takes no 'referent' and no 'at'"
+            .Hold { key, button } | .Release { key, button } if key.is_some() == button.is_some() || key is .Some("") || button is .Some("") => "hold and release take exactly one key or button"
+            .WaitReady { check: .Some(c), .. } if c.trim().is_empty() => "a readiness check cannot be empty"
+            .WaitReady { timeout_ms: 0, .. } => "wait-ready needs a timeout"
+            .WaitReady { .. } | .Wait { .. } if aimed => "a wait acts on nothing, so it takes no 'referent' and no 'at'"
             .Wait { timeout_ms: 0 } => "a wait needs a 'timeout_ms' of at least 1"
             .Scroll { dx, dy } if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) => {
                 "a scroll needs a finite dx or dy other than 0"
@@ -480,7 +492,7 @@ priv fn is_point(x: f64, y: f64) -> bool {
 // The run.
 
 /// Takes all steps, or fails with what stopped it.
-priv fn Run.take_steps(mut run: Run, req: DesktopRunRequest)
+priv fn Run.take_steps(mut run: Run, req: DesktopRunRequest, progress: (u64, u64, str) -> ())
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
@@ -491,6 +503,7 @@ priv fn Run.take_steps(mut run: Run, req: DesktopRunRequest)
         if run.at >= room {
             fail Halt { status: .BudgetExhausted, reason: "all $room steps are used" }
         }
+        let start = run.at
         match req.steps[run.at].repeat {
             .Some(repeat) => run.take_repeated(req, repeat)?
             .None => {
@@ -498,6 +511,7 @@ priv fn Run.take_steps(mut run: Run, req: DesktopRunRequest)
                 run.take_burst(req, end, 0)?
             }
         }
+        for i in start..run.at { progress(i + 1, req.steps.len(), describe_step(req.steps[i])) }
     }
 }
 
@@ -524,7 +538,7 @@ priv fn burst_end(steps: Vec<ReflexStep>, start: u64, limit: u64) -> u64 {
     while end < limit && end - start < MAX_BURST {
         let step = steps[end]
         let alone = step.repeat is .Some(_) || step.at is .Some(_)
-            || step.action is .Drag { .. } | .Path { .. } | .Script { .. } | .Wait { .. }
+            || step.action is .Drag { .. } | .Path { .. } | .Script { .. } | .Wait { .. } | .WaitReady { .. }
         if !step.referent.is_empty() { aimed += 1 }
         if end > start && (alone || aimed > MAX_AIMED) {
             return end
@@ -547,6 +561,10 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
         run.take_script(req)?
         return
     }
+    if req.steps[run.at].action is .WaitReady { timeout_ms, quiet_ms, check } {
+        run.wait_ready(req, timeout_ms, quiet_ms, check)?
+        return
+    }
     if req.steps[run.at].action is .Wait { timeout_ms } {
         run.take_wait(req, timeout_ms)?
         return
@@ -560,6 +578,11 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
     let step = req.steps[burst.end - 1].clone()
     let what = describe_steps(req.steps, burst.start, burst.end)
 
+    // A held modifier need not paint anything. Do not treat it as a dead click.
+    if (step.action is .Hold { .. } | .Release { .. }) && step.expect.is_none() && step.repeat.is_none() {
+        run.at = burst.end
+        return
+    }
     let ids: Vec<str> = []
     for i in burst.start..burst.end {
         let id = req.steps[i].step_id.clone()
@@ -628,11 +651,13 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     run.decider_calls += result.decider_calls
     run.tokens += result.total_tokens
     run.cost_usd += result.total_cost_usd
+    for name in result.released_holds { run.holds.released.push(name.clone()) }
     run.events_applied += result.events_applied
     run.committed = if result.events_applied == 0 { .None } else if result.ok { .All } else { .Partial }
     run.credit_step(run.at, step.step_id, result.events_applied, describe_step(step))
     run.clock_steps(run.at)
     if result.events_applied > 0 { run.current = false }
+    if result.stop_reason.is_some() { fail cancelled_halt() }
     if !result.ok {
         fail Halt { status: ended.status, reason: "the script failed: ${result.error ?? ""}" }
     }
@@ -822,6 +847,7 @@ priv fn Run.apply(mut run: Run, req: DesktopRunRequest, basis: FrameToken, event
     let outcome = Desktop.act(req.target, basis, events, guard) catch { e => fail .Desktop { err: e } }
     run.current = false
     let applied = applied_of(outcome)
+    record_holds(mut run.holds, req.target, basis, events, applied)
     run.committed = input_committed(applied, events.len())
     run.events_applied += applied
     run.note(.InputAttempted {
@@ -906,6 +932,7 @@ priv fn Run.verify(
     run.at = burst.end - 1
     let questions: Vec<NamedQuestion> = []
     if step.repeat is .Some(repeat) { questions.push(condition_question("until", repeat.until)) }
+    if step.action is .WaitReady { check: .Some(c), .. } { questions.push(condition_question("ready", c)) }
     if step.expect is .Some(expect) { questions.push(condition_question("postcond", expect)) }
     // The model reads the state before it looks at the pixels, so typed text is only in the question.
     if typed is .Some(text) && step.expect is .Some(_) {
@@ -924,12 +951,14 @@ priv fn Run.verify(
     let until: Option<f64> = if step.repeat is .Some(_) { .Some(noul_answer(reply, "until")?) } else { .None }
     let postcond: Option<f64> = if step.expect is .Some(_) { .Some(noul_answer(reply, "postcond")?) } else { .None }
     let matches: Option<f64> = if typed is .Some(_) && step.expect is .Some(_) { .Some(noul_answer(reply, "field_matches")?) } else { .None }
-    let shown = if postcond is .Some(_) { postcond } else { until }
+    let ready: Option<f64> = if step.action is .WaitReady { check: .Some(_), .. } { .Some(noul_answer(reply, "ready")?) } else { .None }
+    let shown = if postcond is .Some(_) { postcond } else if ready.is_some() { ready } else { until }
     run.note_decision(reply, [], shown, .None)?
     run.summaries[run.summaries.len() - 1].postcond_prob = shown
     run.clock_steps(burst.start)
 
     let least = req.thresholds.postcond_min
+    if ready is .Some(p) && p < least { fail Halt { status: .NoEffect, reason: "readiness check failed: $p" } }
     if until is .Some(p) && p < least {
         return
     }
@@ -1523,7 +1552,7 @@ priv fn Run.finish(mut run: Run, req: DesktopRunRequest, total: u64, halt: Halt)
     fails { ReflexError }
 {
     let done = halt.status is .Done
-    let wants_frame = req.return_frame is .Always || (req.return_frame is .OnStop && !done)
+    let wants_frame = halt.reason != "Cancelled" && (req.return_frame is .Always || (req.return_frame is .OnStop && !done))
     if wants_frame && !run.current && halt.status != .TargetLost {
         // The caller decides on what there is to see now. Without that it still gets the frame before.
         if (try capture_frame(req.target, req.include_popups)) is .Ok(frame) {
@@ -1544,6 +1573,8 @@ priv fn Run.finish(mut run: Run, req: DesktopRunRequest, total: u64, halt: Halt)
         total_steps: total.to_u32(),
         stopped_at,
         input_committed: run.committed,
+        stop_reason: if halt.reason == "Cancelled" { .Some(.Cancelled) } else { .None },
+        released_holds: run.holds.released.clone(),
         events_applied: run.events_applied,
         reason: halt.reason.clone(),
         steps: run.summaries.clone(),
@@ -1571,6 +1602,7 @@ priv fn Run.explain(run: Run, e: ReflexError) -> ReflexError {
         .InvalidInput { detail } => .InvalidInput { detail: "$detail$so_far" }
         .Encode { detail } => .Encode { detail: "$detail$so_far" }
         .Desktop { err } => .Desktop { err: match err {
+            .Cancelled { released } => .Cancelled { released: released.clone() }
             .NotFound { detail } => .NotFound { detail: "$detail$so_far" }
             .Unsupported { detail } => .Unsupported { detail: "$detail$so_far" }
             .InvalidToken { detail } => .InvalidToken { detail: "$detail$so_far" }
@@ -1883,7 +1915,12 @@ priv fn push_events(mut events: Vec<DesktopEvent>, action: Action, aim: Option<A
             events.push(.Path { points: points.clone(), button: button.clone(), duration_ms })
         }
         (.Script { .. }, _) => fail .InvalidInput { detail: "a script is no input" }
-        (.Wait { .. }, _) => fail .InvalidInput { detail: "a wait is no input" }
+        (.Hold { key, button }, _) | (.Release { key, button }, _) => {
+            let (x, y): (Option<f64>, Option<f64>) = if aim is .Some(a) { (.Some(a.x), .Some(a.y)) } else { (.None, .None) }
+            if action is .Hold { .. } { events.push(.Hold { key: key.clone(), button: button.clone(), x, y }) }
+            else { events.push(.Release { key: key.clone(), button: button.clone(), x, y }) }
+        }
+        (.WaitReady { .. }, _) | (.Wait { .. }, _) => fail .InvalidInput { detail: "a wait is no input" }
         (.Click { button, clicks }, .Some(a)) => events.push(.Click { x: a.x, y: a.y, button: button.clone(), clicks })
         (.DoubleClick { button }, .Some(a)) => events.push(.Click { x: a.x, y: a.y, button: button.clone(), clicks: 2 })
         (.Move, .Some(a)) => events.push(.Move { x: a.x, y: a.y })
@@ -1915,6 +1952,9 @@ priv fn describe_step(step: ReflexStep) -> str {
         .Drag { button, .. } => "$button drag"
         .Path { points, button, .. } => "$button stroke through ${points.len()} points"
         .Script { name, path, .. } => "run the script ${if name == "<step>" { path ?? name } else { name }}"
+        .Hold { key, button } => "hold ${key ?? button ?? ""}"
+        .Release { key, button } => "release ${key ?? button ?? ""}"
+        .WaitReady { .. } => "wait until ready"
         .Wait { timeout_ms } => "wait up to $timeout_ms ms"
         .Move => "move the pointer"
         .Scroll { dx, dy } => "scroll by $dx, $dy"
@@ -2274,7 +2314,7 @@ priv fn neighbour(at: u64, near: u64, length: u64) -> u64 {
 
 /// Hashes `frame` in tiles of 8x8 pixels, as 32 hex digits. Pixels within `ignore_rects` count for nothing, so a caret or
 /// a clock there never changes the hash.
-pub fn masked_tile_hash(frame: DesktopFrame, ignore_rects: Vec<Rect>) -> str {
+priv fn tile_digests(frame: DesktopFrame, ignore_rects: Vec<Rect>) -> std.bytes.Bytes {
     let digests = std.bytes.Bytes.new()
     digests.push_u32_le(frame.width)
     digests.push_u32_le(frame.height)
@@ -2308,6 +2348,95 @@ pub fn masked_tile_hash(frame: DesktopFrame, ignore_rects: Vec<Rect>) -> str {
         }
         top += height
     }
-    let digest = std.hash.blake3(digests)
+    digests
+}
+
+pub fn masked_tile_hash(frame: DesktopFrame, ignore_rects: Vec<Rect>) -> str {
+    let digest = std.hash.blake3(tile_digests(frame, ignore_rects))
     std.enc.hex_str(digest[0..16])
+}
+
+/// The first eight bytes encode frame dimensions; subsequent BLAKE3 digests
+/// cover 8x8 tiles in raster order. Never let a moving region walk the page.
+priv struct Spinner {
+    tiles: Vec<u64> = []
+    seen: Vec<str> = []
+    repeating: bool = false
+    age: u64 = 0
+    still: u64 = 0
+}
+
+priv fn Spinner.local(mut s: Spinner, before: [u8], after: [u8], columns: u64) -> bool {
+    if columns == 0 || before.len() != after.len() || before[0..8] != after[0..8] { return false }
+    let changed = false
+    for i in 0..((after.len() - 8) / 32) {
+        let at = 8 + i * 32
+        if before[at..at + 32] == after[at..at + 32] { continue }
+        changed = true
+        if s.tiles.contains(i) { continue }
+        if s.tiles.len() == 2 { return false }
+        if !s.tiles.is_empty() {
+            let j = s.tiles[0]
+            let d = std.num.max(i, j) - std.num.min(i, j)
+            if d != columns && !(d == 1 && i / columns == j / columns) { return false }
+        }
+        s.tiles.push(i)
+    }
+    if !changed { return false }
+    if s.seen.is_empty() { s.seen.push(std.enc.hex_str(std.hash.blake3(before))) }
+    let key = std.enc.hex_str(std.hash.blake3(after))
+    s.repeating = s.seen.contains(key)
+    if s.seen.len() >= 64 { let _ = s.seen.try_remove(0) }
+    s.seen.push(key)
+    true
+}
+
+priv fn Run.wait_ready(mut run: Run, req: DesktopRunRequest, timeout_ms: u64, quiet_ms: u64, check: Option<str>)
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { Halt, ReflexError }
+{
+    let step = req.steps[run.at].clone()
+    run.check_time(req)?
+    let verify = check.is_some() || step.expect.is_some() || step.repeat.is_some()
+    if verify { run.check_calls(req)? }
+    if !run.current { run.capture(req, step.ignore_rects)? }
+    let .Some(first) = std.mem.replace(mut run.frame, .None) else { fail .Encode { detail: "missing readiness frame" } }
+    let basis = first.token.clone()
+    let token = basis.clone()
+    let previous = tile_digests(first, step.ignore_rects)
+    let spinner = Spinner {}
+    let limit = std.num.min(timeout_ms, run.left_ms(req))
+    let start = monotonic_ms()
+    let elapsed: u64 = 0
+    loop {
+        run.check_time(req)?
+        if elapsed >= limit { fail Halt { status: .BudgetExhausted, reason: "target not ready within $limit ms" } }
+        let slice = std.num.min(10, limit - elapsed)
+        let settled = run.settle(req, token, slice, slice, step.ignore_rects)?
+        let frame = capture_frame(req.target, req.include_popups)?
+        let current = tile_digests(frame, step.ignore_rects)
+        let same = previous.view_of() == current.view_of()
+        let changed = !same || !settled.quiet || settled.damage_overflow || !settled.changed_rects.is_empty()
+        if changed {
+            spinner.still = 0
+            let columns = (frame.width.to_u64() + 7) / 8
+            if !spinner.local(previous, current, columns) { spinner = Spinner {} }
+            else { spinner.age += slice }
+        } else {
+            spinner.still += slice
+            spinner.age += slice
+        }
+        run.changed_rects = settled.changed_rects.clone()
+        run.overflowed = settled.damage_overflow
+        token = frame.token.clone()
+        run.show(move frame)
+        elapsed = std.num.max(elapsed + slice, monotonic_ms().saturating_sub(start))
+        if spinner.still >= quiet_ms || (spinner.repeating && spinner.age >= quiet_ms) { break }
+        previous = move current
+    }
+    let what = describe_step(step)
+    run.credit_step(run.at, step.step_id, 0, what)
+    run.clock_steps(run.at)
+    if !verify { run.at += 1; return }
+    let burst = Burst { start: run.at, end: run.at + 1, aims: [.None], basis }
+    run.verify(req, burst, step, .None, png_of(first)?, what)?
 }

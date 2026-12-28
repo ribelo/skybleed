@@ -63,6 +63,8 @@ pub struct DesktopCaps {
     pub seat: SeatMode
     pub popups: PopupMode
     pub max_concurrent_targets: u32
+    /// A gesture must stay on one peer. Closing that peer cancels and releases it.
+    pub batch_scoped_input: bool = false
 }
 
 /// Backend-owned opaque identifier for an addressable desktop target (window).
@@ -137,6 +139,8 @@ pub enum DesktopEvent {
     Move { x: f64, y: f64 }
     Scroll { x: f64, y: f64, dx: f64, dy: f64 }
     Type { text: str, redact: bool = false }
+    Hold { key: Option<str> = .None, button: Option<str> = .None, x: Option<f64> = .None, y: Option<f64> = .None }
+    Release { key: Option<str> = .None, button: Option<str> = .None, x: Option<f64> = .None, y: Option<f64> = .None }
     Key { key: str, mods: Vec<str> = [] }
 }
 
@@ -177,6 +181,7 @@ pub enum InputOutcome {
 /// Errors returned by a `Desktop` layer.
 @derive(std.Json, std.Eq, std.Show)
 pub enum DesktopError {
+    Cancelled { released: Vec<str> = [] }
     NotFound { detail: str }
     Unsupported { detail: str }
     InvalidToken { detail: str }

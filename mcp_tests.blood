@@ -31,16 +31,16 @@ priv fn call_tool(setup: McpSetup, name: str, args: str) -> str
     mcp_exchange(setup, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
 }
 
-test "mcp: offers five tools and no more" {
+test "mcp: offers six tools and no more" {
     provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
         let session = mcp_session()?
         mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZE)
         mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZED)
         let listed = mcp_exchange(McpSetup {}, mut session, MCP_LIST)
-        for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_handoff"] {
+        for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_stop", "desktop_handoff"] {
             assert listed.contains("\"name\":\"$name\"")
         }
-        assert listed.split("\"inputSchema\"").len() == 6 && !listed.contains("declare const desktop")
+        assert listed.split("\"inputSchema\"").len() == 7 && !listed.contains("declare const desktop")
         assert listed.contains(TYPES_URI)
         let index = mcp_exchange(McpSetup {}, mut session, r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
         assert index.contains(TYPES_URI) && index.contains(TYPES_MIME)
@@ -168,7 +168,7 @@ test "mcp: run takes a wait, whose page did not change, without a model" {
 
 test "mcp: the schema of run offers wait and its timeout" {
     let schema = std.json.Value.parse(RUN_SCHEMA)?.encode()
-    assert schema.contains(r#""script","wait"]"#) && schema.contains(r#""timeout_ms":{"#)
+    assert schema.contains(r#""script","wait","wait-ready"]"#) && schema.contains(r#""timeout_ms":{"#)
 }
 
 test "mcp: bad arguments and failures are results the client can read" {
@@ -208,5 +208,148 @@ test "mcp: desktop_look redact_rects masks exactly the same pixels for the model
         assert image.decode(png, image.Caps.default())?.pixels == [10,20,30,255,0,0,0,255,70,80,90,255]
         let encoded = std.enc.base64_str(png, .Standard)
         assert answer.contains(r#""type":"image""#) && answer.contains("\"data\":\"$encoded\"")
+    }
+}
+
+priv const CONTROL_RUN: str = r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"desktop_run","_meta":{"progressToken":"steps"},"arguments":{"target":"editor","steps":[{"action":"hold","key":"Ctrl"},{"action":"hold","button":"left"},{"action":"wait-ready","timeout_ms":5000,"quiet_ms":20}]}}}"#
+priv const STOP_RUN: str = r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"desktop_stop","arguments":{}}}"#
+priv const CANCEL_RUN: str = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":17}}"#
+
+test "M2 MCP reader publishes strictly increasing progress before final result" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        std.sys.Stdio.Capture.feed_text("$MCP_INITIALIZE\n$MCP_INITIALIZED\n$CONTROL_RUN\n")
+        let session = mcp_session()?
+        let limit = session.max_message_bytes()
+        let shared = std.sync.Shared.new_mutex(McpConnection { session, writer: mcp.stdio.Runner.new() })
+        defer shared.release_mutex()
+        let control = RunControl.new()
+        defer control.close()
+        let calls = std.sync.Channel.unbounded<mcp.Tool.Call>()
+        defer calls.release()
+        let reader = McpReader { shared: shared.share(), control: control.share(), calls: calls.sink(), limit }
+        defer close_reader(move reader)
+        read_calls(reader)?
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        serve_call(McpSetup {}, shared, control, call)
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 5
+        for i in 1..=3 {
+            assert lines[i].contains("notifications/progress") && lines[i].contains("steps")
+            assert lines[i].contains("\"progress\":$i") && lines[i].contains("\"total\":3")
+        }
+        assert lines[4].contains("released_holds") && lines[4].contains("Done")
+    }
+}
+
+/// Deliver a real JSON-RPC stop on a dedicated thread at the first settle,
+/// not at a wall-clock delay that would race the input being tested.
+priv linear struct Interrupt {
+    control: RunControl
+    shared: std.sync.Shared<std.sync.Mutex<McpConnection>>
+    frame: str
+}
+
+priv fn interrupt_at_settle(move packet: Interrupt) {
+    let Interrupt { control, shared, frame } = move packet
+    defer control.close()
+    defer shared.release_mutex()
+    shared.with_mutex { mut c => let _ = accept_line(mut c, control, frame) }
+}
+
+priv layer StopAtSettle(control: RunControl, shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, line: str): Desktop
+    needs { Desktop, std.sys.Threads }
+{
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } { Desktop.capture(target, include_popups)? }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let outcome = Desktop.act(target, basis, events, guard)?
+        if events.len() == 1 && events[0] is .Hold { x: .Some(_), .. } {
+            let _ = shared.with_mutex { mut c => accept_line(mut c, control, line) }
+        }
+        outcome
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        assert timeout_ms <= 10
+        let packet = Interrupt { control: control.share(), shared: shared.share(), frame: line.clone() }
+        match move std.sys.Thread.spawn(move packet, interrupt_at_settle) {
+            .Ok(t) => t.join()
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                interrupt_at_settle(move arg)
+                fail .Io { detail: "thread spawn failed" }
+            }
+        }
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+}
+
+test "M2 notifications/cancelled and desktop_stop interrupt the first settle slice and release LIFO" {
+    for line in [CANCEL_RUN, STOP_RUN] {
+        let control = RunControl.new()
+        defer control.close()
+        let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+        let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+        let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+        assert accept_line(mut conn, control, CONTROL_RUN).is_some()
+        let gen = control.generation()
+        let shared = std.sync.Shared.new_mutex(move conn)
+        defer shared.release_mutex()
+        provide { std.sys.Threads.Live, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey,
+            StopAtSettle(control, shared, line), ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
+            let steps: Vec<ReflexStep> = [ReflexStep { action: .Hold { key: .Some("Ctrl") } }, ReflexStep { action: .Hold { button: .Some("left") } }]
+            if line == CANCEL_RUN { steps.push(ReflexStep { action: .WaitReady { check: .Some("visible?") } }) }
+            else { steps.push(wait_for(5000)) }
+            let stopped = desktop_run(run_of(steps))?
+            assert stopped.stop_reason == .Some(.Cancelled) && stopped.stopped_at == .Some(2)
+            assert stopped.input_committed == .None && stopped.events_applied == 2 && stopped.decider_calls == 0
+            assert stopped.released_holds == ["left", "Ctrl"] && calls_of("settle").len() == 1
+            let calls = calls_of("act")
+            assert calls.len() == 3 && calls[1].contains("left") && calls[2].contains("Ctrl")
+        }
+        if line == STOP_RUN {
+            let frames = shared.with_mutex { mut c => c.session.take_outbound() }
+            assert std.text.from_utf8_lossy(frames[frames.len() - 1].bytes.view_of()).contains("\"stopped\":true")
+        }
+    }
+}
+
+test "M2 script cancellation survives VM error formatting and releases keys" {
+    let control = RunControl.new()
+    defer control.close()
+    let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+    let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+    let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+    assert accept_line(mut conn, control, CONTROL_RUN).is_some()
+    let gen = control.generation()
+    let shared = std.sync.Shared.new_mutex(move conn)
+    defer shared.release_mutex()
+    provide { std.sys.Threads.Live, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey,
+        StopAtSettle(control, shared, CANCEL_RUN), ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
+        let code = "desktop.hold({key:'Alt'}); desktop.hold({button:'left'}); desktop.settle(); desktop.key('x')"
+        let r = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code })?
+        assert !r.ok && r.stop_reason == .Some(.Cancelled) && r.released_holds == ["left", "Alt"]
+        assert r.events_applied == 2 && r.decider_calls == 0
+    }
+}
+
+test "M2 stopping between path press and first move releases the button before returning" {
+    let control = RunControl.new()
+    defer control.close()
+    let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+    let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+    let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+    assert accept_line(mut conn, control, CONTROL_RUN).is_some()
+    let gen = control.generation()
+    let shared = std.sync.Shared.new_mutex(move conn)
+    defer shared.release_mutex()
+    provide { std.sys.Threads.Live, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey,
+        StopAtSettle(control, shared, CANCEL_RUN), ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
+        let stroke = ReflexStep { action: .Path { points: [Pt { x: 1.0, y: 1.0 }, Pt { x: 5.0, y: 5.0 }], duration_ms: 5000 } }
+        let r = desktop_run(run_of([stroke]))?
+        assert r.stop_reason == .Some(.Cancelled) && r.input_committed == .Partial && r.released_holds == ["left"]
+        let calls = calls_of("act")
+        assert calls.len() == 2 && calls[0].contains("Hold") && calls[1].contains("Release")
     }
 }

@@ -1,0 +1,17 @@
+namespace skybleed
+
+test "RunControl fences stale cancellation and idle stops" {
+    let c = RunControl.new()
+    defer c.close()
+    let reader = c.share()
+    defer reader.close()
+    assert !reader.cancel()
+    let one = c.begin_run()
+    assert reader.cancel(.Some(one)) && c.is_cancelled(one)
+    let two = c.begin_run()
+    assert two > one && !reader.cancel(.Some(one)) && !c.is_cancelled(two)
+    c.end_run(one)
+    assert reader.cancel() && c.is_cancelled(two)
+    c.end_run(two)
+    assert !reader.cancel()
+}

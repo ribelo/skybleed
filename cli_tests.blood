@@ -391,3 +391,21 @@ test "cli: doctor exits 1 without a reachable backend and 0 with one" {
         }
     }
 }
+
+test "M2 CLI parses controls and streams NDJSON steps including final unterminated line" {
+    assert parse_cli_args(["run", "--stream"])? is .Run { steps: .Stream, .. }
+    assert (try parse_cli_args(["run", "--stream", "wait"])) is .Err(_)
+    assert parse_plain_step("hold Shift")?.action == .Hold { key: .Some("Shift") }
+    assert parse_plain_step("release button left")?.action == .Release { button: .Some("left") }
+    assert parse_plain_step("wait-ready 500 20 check loaded?")?.action == .WaitReady { timeout_ms: 500, quiet_ms: 20, check: .Some("loaded?") }
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, DesktopReplay(scene([0])), NoKey } {
+        let one = std.json.encode(ReflexStep { action: .Hold { key: .Some("Shift") } })
+        let two = std.json.encode(wait_for(10))
+        std.sys.Stdio.Capture.feed_text("$one\n$two")
+        assert stream_steps(run_of([]), .None) == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 2
+        assert std.json.decode<DesktopRunResult>(lines[0])?.released_holds == ["Shift"]
+        assert std.json.decode<DesktopRunResult>(lines[1])?.events_applied == 0
+    }
+}

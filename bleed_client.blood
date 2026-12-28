@@ -97,14 +97,19 @@ priv fn close_bleed_files(files: Vec<i32>) needs { std.sys.Net } {
 }
 
 /// Keep ownership of any attachments with the caller, even on a truncated or malformed reply.
-priv fn bleed_exchange(path: str, method: str, params: str, mut files: Vec<i32>) -> jsonrpc.Response
-    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+priv fn bleed_exchange(path: str, method: str, params: str, mut files: Vec<i32>, cancelled: () -> bool) -> jsonrpc.Response
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
 {
     let fd = std.sys.Unix.connect(path) catch { e => fail .Io { detail: "bleed '$path': ${e.kind.message()}" } }
     defer std.sys.Net.close_quiet(move fd)
     let req = jsonrpc.Request { id: .Int { value: 1 }, method: method.clone(), params: .Some(params.clone()) }
     let line = jsonrpc.encode_request(req) catch { e => fail .Protocol { detail: e.message.clone() } }
     std.sys.Net.send(fd, "$line\n") catch { e => fail .Io { detail: "send '$method': ${e.kind.message()}" } }
+    // A server-paced gesture stays inside one batch. The peer owns the
+    // button until completion or EOF, including during a long Pause.
+    if method == "input_batch" && params.contains("\"Pause\"") {
+        poll_gesture(fd, cancelled)?
+    }
     let buf = Vec.filled<u8>(65_536, 0)
     let arrived = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
     let reply = std.bytes.Bytes.new()
@@ -144,12 +149,12 @@ priv fn bleed_error(e: jsonrpc.RpcError) -> DesktopError {
 
 priv fn bleed_permission(e: jsonrpc.RpcError) -> str { "waiting for the human to allow it: ${e.message}" }
 
-priv fn bleed_call(path: str, method: str, params: str = "{}") -> jsonrpc.Response
-    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+priv fn bleed_call(path: str, method: str, params: str, cancelled: () -> bool) -> jsonrpc.Response
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
 {
     let files: Vec<i32> = []
     defer close_bleed_files(files)
-    let response = bleed_exchange(path, method, params, mut files)?
+    let response = bleed_exchange(path, method, params, mut files, cancelled)?
     if method != "input_batch" && response.error() is .Some(e) { fail bleed_error(e) }
     response
 }
@@ -191,12 +196,12 @@ priv fn bleed_sealed(raw: i32, size: u64) -> bool needs { std.sys.Fs, bwl.ScmSys
 priv fn is_denied(done: Result<(), std.sys.IoError>) -> bool { done is .Err(e) && e.kind is .NotPermitted | .Denied }
 
 priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
-    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
 {
     let files: Vec<i32> = []
     defer close_bleed_files(files)
     let params = "{\"target\":{\"Window\":{\"win_id\":$win_id}},\"format\":\"memfd_rgba8\"}"
-    let response = bleed_exchange(path, "shot", params, mut files)?
+    let response = bleed_exchange(path, "shot", params, mut files, { => false })?
     if response.error() is .Some(e) { fail bleed_error(e) }
     let shot: BleedShot = bleed_result(response)?
     let size = shot.height.to_u64() * shot.stride.to_u64()
@@ -233,12 +238,12 @@ priv linear enum BleedRequest {
     Shot { path: str, win_id: u64, reply: std.sync.Sink<Result<(DesktopFrame, Vec<Rect>), DesktopError>> }
 }
 
-priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, bwl.ScmSys } {
+priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>, state: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } {
     loop {
         let request = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
         match move request {
             .Call { path, method, params, reply } => {
-                let _ = reply.send(try bleed_call(path, method, params))
+                let _ = reply.send(try bleed_call(path, method, params, { => state.with(|a| a.load(.Acquire)) % 4 == 2 }))
                 reply.release()
             }
             .Shot { path, win_id, reply } => {
@@ -280,5 +285,16 @@ priv fn submit_bleed(requests: std.sync.Channel<BleedRequest>, move req: BleedRe
             discard_bleed_request(move item)
             fail .Io { detail: "bleed transport unavailable" }
         }
+    }
+}
+
+priv fn poll_gesture(fd: std.os.Fd, cancelled: () -> bool) needs { std.sys.Poll } fails { DesktopError } {
+    let poller = std.sys.Poll.open() catch { e => fail .Io { detail: e.kind.message() } }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail .Io { detail: e.kind.message() } }
+    let ready: Vec<std.sys.PollEvent> = []
+    while ready.is_empty() {
+        if cancelled() { fail .Cancelled {} }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(10_000_000)) catch { e => fail .Io { detail: e.kind.message() } }
     }
 }

@@ -15,9 +15,12 @@ pub enum Action {
     Move
     Scroll { dx: f64 = 0.0, dy: f64 = 0.0 }
     Type { text: str, redact: bool = false }
+    Hold { key: Option<str> = .None, button: Option<str> = .None }
+    Release { key: Option<str> = .None, button: Option<str> = .None }
     Key { key: str, mods: Vec<str> = [] }
     /// Waits for the target to change and settle (up to `timeout_ms`) without sending input.
     /// Pair with `expect` or `repeat` to wait deterministically for async page navigations or XHR results.
+    WaitReady { timeout_ms: u64 = 5000, quiet_ms: u64 = 300, check: Option<str> = .None }
     Wait { timeout_ms: u64 = 2500 }
     /// Mode A2: pinned PsychoScript step inside a `desktop_run` burst.
     Script { name: str = "<step>", code: str = "", path: Option<str> = .None, args_json: str = "{}" }
@@ -162,6 +165,10 @@ pub struct DesktopDoRequest {
     pub ignore_rects: Vec<Rect> = []
 }
 
+/// External interruption, separate from the journal's completion status.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum StopReason { Cancelled }
+
 /// Structured handback returned by `desktop_run` to the calling MCP agent or CLI.
 @derive(std.Json, std.Eq, std.Show)
 pub struct DesktopRunResult {
@@ -170,6 +177,8 @@ pub struct DesktopRunResult {
     pub completed_steps: u32
     pub total_steps: u32
     pub stopped_at: Option<u32> = .None
+    pub stop_reason: Option<StopReason> = .None
+    pub released_holds: Vec<str> = []
     pub input_committed: InputCommitted
     pub events_applied: u64
     pub reason: str

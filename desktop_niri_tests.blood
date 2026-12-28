@@ -422,3 +422,10 @@ test "desktop niri: failures are told apart" {
     assert niri_failed(.Io { detail: "m" }) is .Io { .. } && niri_failed(.Protocol { detail: "m" }) is .Protocol { .. }
     assert niri_failed(.MissingGlobal { interface: "wl_shm" }) is .Unsupported { .. } && niri_failed(.NotFound { detail: "m" }) is .NotFound { .. }
 }
+
+test "M2 Niri expands explicit holds as individual virtual device edges" {
+    let parts = device_moves([.Hold { key: .Some("Ctrl") }, .Hold { button: .Some("left"), x: .Some(6.0), y: .Some(9.0) },
+        .Release { button: .Some("left") }, .Release { key: .Some("Ctrl") }])?
+    assert parts[0].moves == [.Key { code: 29, pressed: true }, .Mods { mask: 0 }, .Point { x: 6.0, y: 9.0 },
+        .Button { code: 272, pressed: true }, .Button { code: 272, pressed: false }, .Key { code: 29, pressed: false }, .Mods { mask: 0 }]
+}

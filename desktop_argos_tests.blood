@@ -566,3 +566,17 @@ test "desktop argos: refusals are told apart" {
     assert desktop_failed(.Rpc { code: -32005, message: "m" }) is .Protocol { .. }
     assert desktop_failed(.Io { detail: "m" }) is .Io { .. } && desktop_failed(.Protocol { detail: "m" }) is .Protocol { .. }
 }
+
+test "M2 Argos dispatches ordered key and button edges in local coordinates" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        let events: Vec<DesktopEvent> = [
+            .Hold { key: .Some("Ctrl") }, .Hold { button: .Some("right"), x: .Some(10.0), y: .Some(20.0) },
+            .Release { button: .Some("right"), x: .Some(11.0), y: .Some(21.0) }, .Release { key: .Some("Ctrl") },
+        ]
+        assert Desktop.act(win7(), basis, events, .None)? is .Applied { applied: 4, .. }
+        let sent: Vec<BatchInput> = [key_edge("Ctrl", true, .None), .Down { x: 6.0, y: 18.0, button: "right" },
+            .Up { x: 7.0, y: 19.0, button: "right" }, key_edge("Ctrl", false, .None)]
+        assert ArgosSpy.take_calls() == ["frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
+    }
+}

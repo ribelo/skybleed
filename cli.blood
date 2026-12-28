@@ -11,7 +11,7 @@ pub fn cli_usage() -> str {
       targets [SESSION]
       look [SESSION] [--target ID] [--image] [--ask-json FILE] [MODELS]
       run [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
-          [--return-frame on-stop|always|never] STEP... | --steps-json FILE
+          [--return-frame on-stop|always|never] STEP... | --steps-json FILE | --stream
       do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] GOAL
       eval [SESSION] [--target ID] [--args JSON] [--journal PATH] [MODELS] [--escalate small|ultra|none]
@@ -44,6 +44,8 @@ pub fn cli_usage() -> str {
       scroll down|up|left|right [N] [on WHAT]
       drag WHAT to WHAT, where each may also be a point X,Y in pixels of the window
       script FILE [ARGS], where ARGS is JSON
+      hold KEY | hold button NAME | release KEY | release button NAME
+      wait-ready [TIMEOUT_MS [QUIET_MS]] [check QUESTION]
       wait [MS], which gives the window up to MS milliseconds, or else 2500, to change and stand still
     and may end in " | expect QUESTION", which is asked once the step is taken. WHAT tells how the thing looks. Quotes
     around TEXT or WHAT keep words such as into and to from being taken for the step's own.
@@ -107,6 +109,7 @@ pub struct McpSetup {
 /// Where the steps of a run come from.
 @derive(std.Eq, std.Show)
 pub enum StepSource {
+    Stream
     /// A JSON file with a list of [[ReflexStep]].
     File { path: str }
     /// The command line.
@@ -213,7 +216,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             backend: take_backend(mut options)?,
             access,
             target: take_target(mut options),
-            steps: step_source(options.remove("--steps-json"), words)?,
+            steps: step_source(options.remove("--steps-json"), words, options.remove("--stream").is_some())?,
             budget: take_budget(mut options)?,
             journal: options.remove("--journal"),
             model,
@@ -268,7 +271,11 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
     command
 }
 
-priv fn step_source(file: Option<str>, words: Vec<str>) -> StepSource fails { ReflexError } {
+priv fn step_source(file: Option<str>, words: Vec<str>, stream: bool) -> StepSource fails { ReflexError } {
+    if stream {
+        if file.is_some() || !words.is_empty() { fail invalid("--stream takes steps only from stdin") }
+        return .Stream
+    }
     match file {
         .Some(path) if words.is_empty() => .File { path: path.clone() }
         .Some(_) => fail invalid("steps come from --steps-json or from the command line, not both")
@@ -343,7 +350,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 i += 1
                 "auto"
             }
-            "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
+            "--stream" | "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
                 if given is .Some(_) {
                     fail invalid("option '$name' takes no value")
                 }
@@ -521,6 +528,14 @@ pub fn parse_plain_step(raw: str) -> ReflexStep fails { ReflexError } {
         "scroll" => parse_scroll(rest, whole)?
         "drag" => parse_drag(rest, whole)?
         "script" => ReflexStep { action: parse_script(rest, whole)? }
+        "hold" | "release" => {
+            let (kind, name) = first_word(rest)
+            let button: Option<str> = if kind == "button" { .Some(step_part(name, "button", whole)?) } else { .None }
+            let key: Option<str> = if button.is_some() { .None } else { .Some(step_part(if kind == "key" { name } else { rest }, "key", whole)?) }
+            let action: Action = if ascii_lower(verb) == "hold" { .Hold { key, button } } else { .Release { key, button } }
+            ReflexStep { action }
+        }
+        "wait-ready" => ReflexStep { action: parse_ready(rest, whole)? }
         "wait" => ReflexStep { action: parse_wait(rest, whole)? }
         _ => fail invalid(
             "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll, drag, script or wait",
@@ -641,6 +656,21 @@ priv fn parse_script(rest: str, whole: str) -> Action fails { ReflexError } {
     let given = bare[end..bare.len()].trim()
     let args_json = json_args(if given.is_empty() { "{}" } else { given }) catch { e => fail invalid("step '$whole': ${error_text(e)}") }
     .Script { path: .Some(step_part(bare[0..end], "file of the script", whole)?), args_json }
+}
+
+priv fn parse_ready(rest: str, whole: str) -> Action fails { ReflexError } {
+    let (timeout, after) = first_word(rest)
+    let (quiet, tail) = first_word(after)
+    let question = if timeout == "check" { rest.clone() } else if quiet == "check" { after } else { tail }
+    let (keyword, text) = first_word(question)
+    if !keyword.is_empty() && keyword != "check" { fail invalid("wait-ready expects timeout, quiet and check QUESTION") }
+    let check: Option<str> = if keyword == "check" { .Some(step_part(text, "readiness check", whole)?) } else { .None }
+    let timeout_ms = if timeout is "" | "check" { 5000 } else { std.num.parse_u64(timeout) ?? 0 }
+    if timeout_ms == 0 { fail invalid("wait-ready needs a positive timeout") }
+    let quiet_ms = if timeout == "check" || quiet is "" | "check" { 300 } else {
+        std.num.parse_u64(quiet) catch { _ => fail invalid("invalid quiet interval") }
+    }
+    .WaitReady { timeout_ms, quiet_ms, check }
 }
 
 /// Reads the milliseconds to wait at most, which may be left out.
@@ -764,6 +794,7 @@ priv fn journal_summary(path: str) -> str needs { std.sys.Fs } fails { ReflexErr
 pub fn error_text(e: ReflexError) -> str {
     match e {
         .InvalidInput { detail } => detail.clone()
+        .Desktop { err: .Cancelled { .. } } => "Cancelled"
         .Desktop { err: .NotFound { detail } } => detail.clone()
         .Desktop { err: .Unsupported { detail } } => "not supported: $detail"
         .Desktop { err: .InvalidToken { detail } } => "invalid token: $detail"
