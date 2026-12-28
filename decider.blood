@@ -67,7 +67,7 @@ priv enum WireAnswer {
     Choice {
         choice: Option<str> = .None
         confidence: Option<f64> = .None
-        probabilities: Map<str, f64>
+        probabilities: Map<str, f64> = Map.new()
         choices: Option<Vec<str>> = .None
         order: Option<Vec<str>> = .None
     }
@@ -167,12 +167,57 @@ priv fn is_transient(status: u16) -> bool { status == 0 || (status >= 500 && sta
 
 /// Whether `endpoint` is plain HTTP to this computer.
 priv fn is_loopback(endpoint: str) -> bool {
-    if !endpoint.starts_with("http://") {
-        return false
+    endpoint.starts_with("http://") && loopback_host(endpoint)
+}
+
+priv fn loopback_host(endpoint: str) -> bool {
+    let .Ok(url) = try http.parse_url(endpoint) else { return false }
+    url.host is "127.0.0.1" | "localhost" | "[::1]"
+}
+
+priv fn model_access(given: ModelAccess) -> ModelAccess needs { std.sys.Env } fails { DeciderError } {
+    let access = given.clone()
+    if access.openai_model.is_none() { access.openai_model = std.sys.Env.var_non_empty("OPENAI_MODEL") }
+    if !access.auto && (given.openai_model.is_some() || access.local_endpoint.is_none() || access.offline) {
+        if access.openai_url.is_none() { access.openai_url = std.sys.Env.var_non_empty("OPENAI_BASE_URL") }
+        if access.openai_url.is_none() && access.openai_model.is_some() && (access.local_endpoint.is_none() || given.openai_model.is_some()) {
+            access.openai_url = .Some("https://api.openai.com/v1")
+        }
     }
-    let authority = endpoint.split("/")[2].clone()
-    let host = authority.split(":")[0].clone()
-    !authority.contains("@") && host is "127.0.0.1" | "localhost"
+    if access.offline {
+        for endpoint in [Option.Some(access.endpoint.clone()), access.local_endpoint.clone(), access.openai_url.clone()] {
+            if endpoint is .Some(url) && !loopback_host(url) {
+                fail .InvalidRequest { detail: "--offline requires a loopback URL (127.0.0.1, localhost or [::1])" }
+            }
+        }
+    }
+    access
+}
+
+/// Resolve discovery only for a real question, and reuse its answer for this session.
+priv layer ConfiguredDecider(access: ModelAccess, liquid_key: str, chat_key: str): Decider needs { http.Client, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<Option<ModelAccess>>> = std.sync.Shared.new_mutex(Option<ModelAccess>.None)
+
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
+        if access.auto && (access.offline || req.model == .Local) {
+            let choice = cache.with_mutex(|mut selection: Option<ModelAccess>| -> ModelAccess {
+                if selection is .Some(found) { return found.clone() }
+                let found = auto_model(access.openai_model)?
+                selection = .Some(found.clone())
+                found
+            })
+            if choice.openai_url is .Some(base) { return ask_chat(base, choice.openai_model ?? "", "", req)? }
+            return ask_endpoint(LOCAL_ENDPOINT, "", DecideRequest { model: .Local, ..req.clone() })?
+        }
+        if access.openai_url is .Some(base) {
+            return ask_chat(base, access.openai_model ?? "", chat_key, req)?
+        }
+        if access.offline || req.model == .Local {
+            let .Some(local) = access.local_endpoint else { fail .InvalidRequest { detail: "the local model has no endpoint" } }
+            return ask_endpoint(local, "", DecideRequest { model: .Local, ..req.clone() })?
+        }
+        ask_endpoint(access.endpoint, liquid_key, req)?
+    }
 }
 
 priv fn excerpt(text: str) -> str {
@@ -349,4 +394,158 @@ priv fn check_norm_box(name: str, b: NormBox) fails { DeciderError } {
     if !inside {
         fail .Decode { detail: "'$name' has a box outside the image" }
     }
+}
+
+// OpenAI-compatible vision: the response schema names exactly the requested
+// answers. Confidence fields are estimates, never token probabilities.
+priv const SCORE_SCHEMA: str = r#"{"type":"number","minimum":0,"maximum":1}"#
+priv const COORD_SCHEMA: str = r#"{"type":"number"}"#
+
+priv fn object_schema(fields: Vec<(str, str)>) -> str {
+    let properties = std.text.join(["${std.json.encode(k)}:$v" for (k, v) in fields], ",")
+    let required = std.json.encode([k.clone() for (k, _) in fields])
+    "{\"type\":\"object\",\"properties\":{$properties},\"required\":$required,\"additionalProperties\":false}"
+}
+
+priv fn enum_schema(names: Vec<str>) -> str {
+    "{\"type\":\"string\",\"enum\":${std.json.encode(names)}}"
+}
+
+priv fn answer_schema(question: Question) -> str {
+    let rect = object_schema([("left", COORD_SCHEMA), ("top", COORD_SCHEMA), ("right", COORD_SCHEMA), ("bottom", COORD_SCHEMA)])
+    match question {
+        .Noul { .. } => object_schema([("type", enum_schema(["noul"])), ("noul", SCORE_SCHEMA)])
+        .Choice { options, multiple, order, .. } => {
+            let option = enum_schema([o.name.clone() for o in options])
+            let list = "{\"type\":\"array\",\"items\":$option}"
+            let fields: Vec<(str, str)> = [("type", enum_schema(["choice"]))]
+            if multiple { fields.push(("choices", list)) } else {
+                fields.push(("choice", option))
+                fields.push(("confidence", SCORE_SCHEMA))
+                if order { fields.push(("order", list)) }
+            }
+            object_schema(fields)
+        }
+        .Box { .. } => object_schema([
+            ("type", enum_schema(["box"])), ("box", "{\"anyOf\":[$rect,{\"type\":\"null\"}]}"),
+            ("found", SCORE_SCHEMA), ("confidence", SCORE_SCHEMA),
+        ])
+        .Text { .. } => object_schema([
+            ("type", enum_schema(["text"])), ("text", r#"{"type":["string","null"]}"#), ("found", SCORE_SCHEMA),
+        ])
+        .Boxes { max, .. } | .Spans { max, .. } => {
+            let boxes = question is .Boxes { .. }
+            let kind = if boxes { "boxes" } else { "spans" }
+            let item = if boxes {
+                object_schema([("box", rect), ("found", SCORE_SCHEMA), ("confidence", SCORE_SCHEMA)])
+            } else { object_schema([("text", r#"{"type":"string"}"#), ("found", SCORE_SCHEMA)]) }
+            object_schema([
+                ("type", enum_schema([kind.clone()])), (kind, "{\"type\":\"array\",\"items\":$item,\"maxItems\":$max}"),
+                ("count", r#"{"type":"integer","minimum":0}"#), ("at_least", r#"{"type":"boolean"}"#),
+            ])
+        }
+    }
+}
+
+priv fn chat_body(req: DecideRequest, model: str) -> str fails { DeciderError } {
+    check_decide_request(req)?
+    let questions: Map<str, WireQuestion> = Map.new()
+    let fields: Vec<(str, str)> = []
+    for asked in req.questions {
+        questions.insert(asked.name.clone(), wire_question(asked.question))
+        fields.push((asked.name.clone(), answer_schema(asked.question)))
+    }
+    let schema = object_schema([("answers", object_schema(fields))])
+    let prompt = "Answer only the typed questions. noul is the probability of yes. Estimate found and confidence from 0 to 1. Use null for missing box or text. Give box edges in 0..1000 image coordinates. State: ${req.state}\nQuestions: ${std.json.encode(questions)}"
+    let content = "{\"type\":\"text\",\"text\":${std.json.encode(prompt)}}"
+    for img in req.images {
+        let url = "data:${img.media_type};base64,${std.enc.base64_str(img.bytes, .Standard)}"
+        content.push(",{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode(url)}}}")
+    }
+    """
+    {"model":${std.json.encode(model)},"messages":[{"role":"user","content":[$content]}],
+    "response_format":{"type":"json_schema","json_schema":{"name":"skybleed","strict":true,"schema":$schema}}}
+    """
+}
+
+@derive(std.Json)
+priv struct ChatReply {
+    model: str = ""
+    choices: Vec<ChatChoice>
+    usage: Option<ChatUsage> = .None
+}
+@derive(std.Json)
+priv struct ChatChoice { message: ChatMessage }
+@derive(std.Json)
+priv struct ChatMessage { content: str }
+@derive(Copy, std.Json)
+priv struct ChatUsage { prompt_tokens: u64 = 0 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatAnswers { answers: Map<str, WireAnswer> }
+
+/// The image may be a zoom crop, so use its PNG IHDR rather than the desktop size.
+priv fn image_extent(images: Vec<ImageBlob>) -> (f64, f64) {
+    if images.is_empty() || images[0].media_type != "image/png" || images[0].bytes.len() < 24 { return (1000.0, 1000.0) }
+    let width: u64 = 0
+    let height: u64 = 0
+    for i in 16..20 {
+        width = 256 * width + images[0].bytes[i].to_u64()
+        height = 256 * height + images[0].bytes[i + 4].to_u64()
+    }
+    (std.num.max(1, width).to_f64(), std.num.max(1, height).to_f64())
+}
+
+priv fn normalize_rect(rect: NormBox, extent: (f64, f64)) -> NormBox {
+    let largest = std.num.max(std.num.max(rect.right, rect.bottom), std.num.max(rect.left, rect.top))
+    let (w, h): (f64, f64) = if largest <= 1.0 { (1.0, 1.0) } else if largest <= 1000.0 { (1000.0, 1000.0) } else { extent }
+    NormBox {
+        left: std.num.clamp(rect.left / w, 0.0, 1.0), top: std.num.clamp(rect.top / h, 0.0, 1.0),
+        right: std.num.clamp(rect.right / w, 0.0, 1.0), bottom: std.num.clamp(rect.bottom / h, 0.0, 1.0),
+    }
+}
+
+priv fn chat_answer(asked: NamedQuestion, answer: WireAnswer, extent: (f64, f64)) -> Answer fails { DeciderError } {
+    match answer {
+        .Box { rect: .Some(r), found, confidence } => read_answer(asked, .Box { rect: .Some(normalize_rect(r, extent)), found, confidence })?
+        .Boxes { boxes, count, at_least } => {
+            let normalized = [WireDetectedBox { rect: normalize_rect(b.rect, extent), ..b } for b in boxes]
+            read_answer(asked, .Boxes { boxes: normalized, count, at_least })?
+        }
+        _ => read_answer(asked, answer)?
+    }
+}
+
+priv fn ask_chat(base: str, model: str, key: str, req: DecideRequest) -> DecideResponse
+    needs { http.Client, std.sys.Clock } fails { DeciderError }
+{
+    if model.is_empty() { fail .InvalidRequest { detail: "set --openai-model or OPENAI_MODEL" } }
+    let url = if base.ends_with("/chat/completions") { base.clone() } else if base.ends_with("/") {
+        "${base}chat/completions"
+    } else { "$base/chat/completions" }
+    let body = chat_body(req, model)?
+    let start = monotonic_ms()
+    let bytes = post_once(url, body, http.RequestOptions {
+        bearer: if key.is_empty() { .None } else { .Some(key.clone()) },
+        timeout: .Some(http.ClientTimeout { headers_ms: 60_000, total_ms: 60_000, idle_ms: 60_000 }),
+    })?
+    let reply = std.json.decode_bytes<ChatReply>(bytes) catch { bad => fail .Decode { detail: bad.format() } }
+    let .Some(choice) = reply.choices.get_view(0) else { fail .Decode { detail: "no chat completion" } }
+    let result = std.json.decode<ChatAnswers>(choice.message.content) catch { bad => fail .Decode { detail: bad.format() } }
+    if result.answers.len() != req.questions.len() { fail .Decode { detail: "wrong number of answers" } }
+    let answers: Vec<NamedAnswer> = []
+    let extent = image_extent(req.images)
+    for asked in req.questions {
+        let .Some(value) = result.answers.get_view(asked.name) else { fail .Decode { detail: "missing answer to ${asked.name}" } }
+        answers.push(NamedAnswer { name: asked.name.clone(), answer: chat_answer(asked, value, extent)? })
+    }
+    DecideResponse {
+        model: if reply.model.is_empty() { model.clone() } else { reply.model.clone() }, answers, calibrated: false,
+        input_tokens: if reply.usage is .Some(u) { u.prompt_tokens } else { 0 }, cost_usd: 0.0,
+        latency_ms: monotonic_ms().saturating_sub(start),
+    }
+}
+
+pub layer Decider.OpenAICompat(base: str, model: str, api_key: str): Decider needs { http.Client, std.sys.Clock } {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } { ask_chat(base, model, api_key, req)? }
 }

@@ -131,6 +131,8 @@ pub struct DecideRequest {
 /// Response from `Decider.decide`.
 @derive(std.Eq, std.Show)
 pub struct DecideResponse {
+    /// False for model-reported estimates rather than calibrated decision scores.
+    pub calibrated: bool = true
     pub model: str
     pub answers: Vec<NamedAnswer>
     pub input_tokens: u64

@@ -21,6 +21,7 @@ priv struct McpAsk {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct McpLookArgs {
+    redact_rects: Vec<Rect> = []
     target: str
     ask: Vec<McpAsk> = []
     include_image: bool = false
@@ -70,6 +71,7 @@ priv struct McpStep {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct McpRunArgs {
+    redact_rects: Vec<Rect> = []
     target: str
     steps: Vec<McpStep>
     budget: ReflexBudget = ReflexBudget {}
@@ -85,6 +87,7 @@ priv struct McpRunArgs {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct McpEvalArgs {
+    redact_rects: Vec<Rect> = []
     target: Option<str> = .None
     name: str = "<eval>"
     code: str
@@ -105,10 +108,11 @@ priv struct McpHandoffArgs {
 priv const TARGETS_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
 priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
+"redact_rects":{"type":"array","description":"Black out these pixel rectangles before encoding.","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}},
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "ask":{"type":"array","description":"Questions about what is visible, all answered in one fast decision.","items":{"type":"object","properties":{
 "name":{"type":"string","description":"Your name for the answer."},
-"kind":{"type":"string","enum":["noul","choice","box","boxes","text"],"description":"noul: probability that the answer is yes. choice: one of options. box: where one thing is. boxes: where all such things are. text: read a text."},
+"kind":{"type":"string","enum":["noul","choice","box","boxes","text","spans"],"description":"noul: probability that the answer is yes. choice: one of options. box: where one thing is. boxes: where all such things are. text: read a text."},
 "instructions":{"type":"string","description":"The question, or what to find or read, as it looks."},
 "true_criteria":{"type":"string","description":"Of noul: what yes means."},
 "false_criteria":{"type":"string","description":"Of noul: what no means."},
@@ -121,6 +125,7 @@ priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
 },"required":["target"],"additionalProperties":false}"#
 
 priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
+"redact_rects":{"type":"array","description":"Black out these pixel rectangles before encoding.","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}},
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "steps":{"type":"array","minItems":1,"items":{"type":"object","properties":{
 "action":{"type":"string","enum":["click","double-click","drag","path","move","scroll","type","key","script","wait"],"description":"wait sends no input: it gives the window time to change and stand still, such as while a page loads. That nothing changed is no failure. With repeat it waits until something is visible."},
@@ -159,6 +164,7 @@ priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 },"required":["target","steps"],"additionalProperties":false}"#
 
 priv const EVAL_SCHEMA: str = r#"{"type":"object","properties":{
+"redact_rects":{"type":"array","description":"Black out these pixel rectangles before encoding.","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}},
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1. Without it the script begins on the one with the focus."},
 "name":{"type":"string","default":"<eval>","description":"The script's name in errors and records."},
 "code":{"type":"string","description":"TypeScript without imports. Its top-level return is the result, in value_json."},
@@ -173,6 +179,9 @@ priv const HANDOFF_SCHEMA: str = r#"{"type":"object","properties":{
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "reason":{"type":"string","description":"What the human is to do."}
 },"required":["target","reason"],"additionalProperties":false}"#
+
+priv const TYPES_URI: str = "skybleed://types/skybleed.d.ts"
+priv const TYPES_MIME: str = "text/typescript"
 
 priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let targets_tool = mcp.Tool.new(
@@ -190,7 +199,7 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     )
     let eval_tool = mcp.Tool.new(
         "desktop_eval",
-        "Run a script in a window: for shapes, loops, arithmetic, and whatever depends on what is seen on the way. Only d1 calls ask the decision model; a script without them needs none. A script that fails is ok: false with its error, and events_applied tells what it had done, so do not repeat that.\n\n${skybleed_dts()}",
+        "Run TypeScript with desktop, d1 and args. Only d1 uses a model. Check ok and events_applied before retrying. Types: skybleed://types/skybleed.d.ts or skybleed types.",
         mcp.Schema.parse(EVAL_SCHEMA)?,
     )
     let handoff_tool = mcp.Tool.new(
@@ -202,7 +211,7 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         run_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         eval_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         handoff_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
-    ])?
+    ], resources: .Static { items: [mcp.Resource { uri: TYPES_URI, name: "skybleed.d.ts", mime_type: .Some(TYPES_MIME) }] })?
 }
 
 priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
@@ -217,10 +226,16 @@ priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
 priv fn answer_mcp_event(setup: McpSetup, mut session: mcp.Session, move event: mcp.Event)
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
-    if move event is .CallTool(call) {
-        let result = run_mcp_tool(setup, call.name, call.arguments_raw)
-        // A cancelled call is owed no reply.
-        let _ = session.reply_tool(call.id, move result)
+    match move event {
+        .ReadResource(read) => {
+            // pkg/mcp rejects unknown URIs against the static catalog before dispatch.
+            let _ = session.reply_resource_contents(read.id, [.Text { uri: read.uri, mime_type: .Some(TYPES_MIME), text: skybleed_dts() }])
+        }
+        .CallTool(call) => {
+            let result = run_mcp_tool(setup, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, move result)
+        }
+        _ => ()
     }
 }
 
@@ -257,13 +272,15 @@ priv fn mcp_look(setup: McpSetup, a: McpLookArgs) -> mcp.Tool.Result
     for q in a.ask {
         ask.push(NamedQuestion { name: q.name.clone(), question: build_question(q)? })
     }
-    let result = desktop_look(DesktopLookRequest {
-        target: TargetId { value: a.target.clone() },
-        ask,
-        include_image: a.include_image,
-        include_popups: a.include_popups,
-        model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
-    })?
+    let result = provide { MaskedDesktop(a.redact_rects) } {
+        desktop_look(DesktopLookRequest {
+            target: TargetId { value: a.target.clone() },
+            ask,
+            include_image: a.include_image,
+            include_popups: a.include_popups,
+            model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
+        })?
+    }
     let png = std.mem.replace(mut result.image_png_base64, .None)
     with_image(mcp.Tool.Result.structured(result)?, png)
 }
@@ -279,19 +296,21 @@ priv fn mcp_run(setup: McpSetup, a: McpRunArgs) -> mcp.Tool.Result
             _ => ?
         })
     }
-    let result = desktop_run(DesktopRunRequest {
-        target: TargetId { value: a.target.clone() },
-        steps,
-        budget: a.budget,
-        thresholds: a.thresholds,
-        default_model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
-        escalate_model: if a.escalate is .Some(m) { parse_escalate(m)? } else { setup.escalate },
-        quiet_ms: a.quiet_ms,
-        idle_timeout_ms: a.idle_timeout_ms,
-        include_popups: a.include_popups,
-        return_frame: parse_return_frame(a.return_frame)?,
-        journal_path: setup.journal.clone(),
-    })?
+    let result = provide { MaskedDesktop(a.redact_rects) } {
+        desktop_run(DesktopRunRequest {
+            target: TargetId { value: a.target.clone() },
+            steps,
+            budget: a.budget,
+            thresholds: a.thresholds,
+            default_model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
+            escalate_model: if setup.offline { .None } else if a.escalate is .Some(m) { parse_escalate(m)? } else { setup.escalate },
+            quiet_ms: a.quiet_ms,
+            idle_timeout_ms: a.idle_timeout_ms,
+            include_popups: a.include_popups,
+            return_frame: parse_return_frame(a.return_frame)?,
+            journal_path: setup.journal.clone(),
+        }, setup.secrets)?
+    }
     let png = std.mem.replace(mut result.last_frame_png_base64, .None)
     with_image(mcp.Tool.Result.structured(result)?, png)
 }
@@ -300,17 +319,19 @@ priv fn mcp_eval(setup: McpSetup, a: McpEvalArgs) -> mcp.Tool.Result
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError, mcp.Error }
 {
-    let result = desktop_eval(DesktopEvalRequest {
-        target: if a.target is .Some(id) { .Some(TargetId { value: id.clone() }) } else { .None },
-        name: a.name.clone(),
-        code: a.code.clone(),
-        args_json: if a.args is .Some(v) { v.encode() } else { "{}" },
-        limits: a.limits,
-        default_model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
-        escalate_model: if a.escalate is .Some(m) { parse_escalate(m)? } else { setup.escalate },
-        return_frame: parse_return_frame(a.return_frame)?,
-        journal_path: setup.journal.clone(),
-    })?
+    let result = provide { MaskedDesktop(a.redact_rects) } {
+        journaled_eval(setup.secrets, DesktopEvalRequest {
+            target: if a.target is .Some(id) { .Some(TargetId { value: id.clone() }) } else { .None },
+            name: a.name.clone(),
+            code: a.code.clone(),
+            args_json: if a.args is .Some(v) { v.encode() } else { "{}" },
+            limits: a.limits,
+            default_model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
+            escalate_model: if setup.offline { .None } else if a.escalate is .Some(m) { parse_escalate(m)? } else { setup.escalate },
+            return_frame: parse_return_frame(a.return_frame)?,
+            journal_path: setup.journal.clone(),
+        })?
+    }
     let png = std.mem.replace(mut result.last_frame_png_base64, .None)
     with_image(mcp.Tool.Result.structured(result)?, png)
 }
@@ -330,8 +351,9 @@ priv fn build_question(q: McpAsk) -> Question fails { ReflexError } {
         "choice" => .Choice { instructions, options: q.options.clone() }
         "box" => .Box { instructions }
         "boxes" => .Boxes { instructions, max: q.max }
+        "spans" => .Spans { instructions, max: q.max }
         "text" => .Text { instructions }
-        _ => fail invalid("question '${q.name}': unknown kind '${q.kind}', expected noul, choice, box, boxes or text")
+        _ => fail invalid("question '${q.name}': unknown kind '${q.kind}', expected noul, choice, box, boxes, spans or text")
     }
 }
 

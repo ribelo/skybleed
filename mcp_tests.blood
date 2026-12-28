@@ -40,7 +40,12 @@ test "mcp: offers five tools and no more" {
         for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_handoff"] {
             assert listed.contains("\"name\":\"$name\"")
         }
-        assert listed.split("\"inputSchema\"").len() == 6 && listed.contains("declare const desktop")
+        assert listed.split("\"inputSchema\"").len() == 6 && !listed.contains("declare const desktop")
+        assert listed.contains(TYPES_URI)
+        let index = mcp_exchange(McpSetup {}, mut session, r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
+        assert index.contains(TYPES_URI) && index.contains(TYPES_MIME)
+        let text = mcp_exchange(McpSetup {}, mut session, r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skybleed://types/skybleed.d.ts"}}"#)
+        assert text.contains(std.json.encode(skybleed_dts()))
     }
 }
 

@@ -105,6 +105,7 @@ pub struct DesktopLookRequest {
 /// Result of `desktop_look`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct DesktopLookResult {
+    pub calibrated: bool = true
     pub target: TargetId
     pub token: FrameToken
     pub width: u32

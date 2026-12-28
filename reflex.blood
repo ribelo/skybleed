@@ -183,6 +183,7 @@ priv struct LoopKey {
 priv struct Run {
     run_id: str
     journal_path: Option<str>
+    secrets: Option<Vec<str>>
     started_ms: u64
     decider_calls: u32 = 0
     tokens: u64 = 0
@@ -334,6 +335,7 @@ pub fn desktop_look(req: DesktopLookRequest) -> DesktopLookResult
                 images: [move png],
                 questions: req.ask.clone(),
             }) catch { e => fail .Decider { err: e } }
+            result.calibrated = reply.calibrated
             result.answers = reply.answers.clone()
             result.decider_calls = 1
             result.cost_usd = reply.cost_usd
@@ -360,12 +362,12 @@ pub fn desktop_handoff(target: TargetId, reason: str) -> DesktopHandoffResult ne
 /// A point whose token is empty is one of the target as it is when its step comes.
 ///
 /// A failure tells in its detail what was applied before it.
-pub fn desktop_run(req: DesktopRunRequest) -> DesktopRunResult
+pub fn desktop_run(req: DesktopRunRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     check_steps(req.steps)?
-    run_to_halt(req, .None)?
+    run_to_halt(req, .None, secrets)?
 }
 
 /// Goes for `req.goal` one step at a time. It first takes the goal apart into its requirements, unless the budget is too small
@@ -382,7 +384,7 @@ pub fn desktop_run(req: DesktopRunRequest) -> DesktopRunResult
 /// whether the goal is achieved.
 ///
 /// In the result, `total_steps` counts the steps that were begun, since nobody planned any.
-pub fn desktop_do(req: DesktopDoRequest) -> DesktopRunResult
+pub fn desktop_do(req: DesktopDoRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
@@ -394,16 +396,16 @@ pub fn desktop_do(req: DesktopDoRequest) -> DesktopRunResult
         escalate_model: req.escalate_model, quiet_ms: req.quiet_ms, idle_timeout_ms: req.idle_timeout_ms,
         include_popups: req.include_popups, return_frame: req.return_frame, journal_path: req.journal_path.clone(),
     }
-    run_to_halt(terms, .Some(req.clone()))?
+    run_to_halt(terms, .Some(req.clone()), secrets)?
 }
 
 /// Takes the steps of `req`, or those that lead to the goal of `sprint`, until something ends the run.
-priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>) -> DesktopRunResult
+priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
-    let run = Run { run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
+    let run = Run { secrets: secrets.clone(), run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
     run.note(.RunStarted {
         run_id: run.run_id.clone(), target_id: req.target.value.clone(), caps: Desktop.caps(), timestamp_ms: wall_ms(),
     })?
@@ -601,7 +603,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     }
     let usual = ScriptLimits {}
     let kept_calls: u32 = if checked { 1 } else { 0 }
-    let ended = run_script(run.run_id, DesktopEvalRequest {
+    let ended = journaled_script(run.secrets, run.run_id, DesktopEvalRequest {
         target: .Some(req.target.clone()),
         name: if path is .Some(p) && name == "<step>" { p.clone() } else { name },
         code: if path is .Some(p) && code.is_empty() { read_script(p)? } else { code },
@@ -1633,7 +1635,7 @@ priv fn Run.decide(mut run: Run, req: DesktopRunRequest, move asked: DecideReque
 
 priv fn Run.note(run: Run, event: JournalEvent) needs { std.sys.Fs } fails { ReflexError } {
     if run.journal_path is .Some(path) {
-        let _ = append_journal(path, event) catch { e => fail .Journal { err: e } }
+        let _ = append_journal(path, event, run.secrets) catch { e => fail .Journal { err: e } }
     }
 }
 

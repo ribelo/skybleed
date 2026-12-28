@@ -35,36 +35,49 @@ pub fn main() -> u8
             (backend.clone(), access.clone())
         }
         .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
+        .Doctor { json } => {
+            let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+            return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), bwl.ScmSys } {
+                print_out(doctor(json), 0)
+            }
+        }
+        .Connect { client, backend, path, dry_run } => {
+            let text = connect_client(client, backend, path, dry_run) catch { e => return report_failure(e) }
+            return print_out(text, 0)
+        }
         .Journal { path } => return print_journal(path)
         .Types => return print_out(skybleed_dts(), 0)
     }
     // Only a question to a hosted model needs the key, so a missing one fails there.
+    access = model_access(access) catch { e => return report_failure(.Decider { err: e }) }
     let api_key = liquid_api_key_from_env() ?? ""
+    let chat_key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
     // The client refuses plain HTTP and local addresses unless told otherwise.
-    let nearby = is_loopback(access.endpoint) || (access.local_endpoint is .Some(local) && is_loopback(local))
+    let nearby = access.auto || (access.openai_url is .Some(url) && loopback_host(url)) || is_loopback(access.endpoint) || (access.local_endpoint is .Some(local) && is_loopback(local))
+    let secrets: Option<Vec<str>> = if access.redact { .Some(sensitive_values()) } else { .None }
     let reach = http.ClientReactorConfig.default().with_allow_http(nearby).with_allow_private_ips(nearby)
     provide {
         std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reach), bwl.ScmSys,
-        Decider.Tiered(access.local_endpoint, api_key, access.endpoint)
+        ConfiguredDecider(access, api_key, chat_key)
     } {
         match backend {
             .Bleed { socket } => {
                 let path = bleed_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
-                run_bleed_command(path, command)
+                run_bleed_command(path, command, access.rects, secrets)
             }
             .Argos { socket } => match move (try ArgosLink.open(socket)) {
-                .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos } { run_command(command) }
+                .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos, MaskedDesktop(access.rects) } { run_command(command, secrets) }
                 .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
             }
             .Niri { niri_socket, wayland_display } => match move (try NiriLink.open(niri_socket, wayland_display)) {
-                .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri } { run_command(command) }
+                .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri, MaskedDesktop(access.rects) } { run_command(command, secrets) }
                 .Err(e) => report_failure(.Desktop { err: niri_failed(e) })
             }
         }
     }
 }
 
-priv fn run_command(command: CliCommand) -> u8
+priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
 {
     try {
@@ -87,7 +100,7 @@ priv fn run_command(command: CliCommand) -> u8
                     escalate_model: escalate,
                     return_frame,
                     journal_path: journal.clone(),
-                })?)
+                }, secrets)?)
             }
             .Do { target, goal, budget, journal, model, escalate, return_frame, .. } => print_run(desktop_do(DesktopDoRequest {
                 target: pick_target(target)?,
@@ -97,10 +110,10 @@ priv fn run_command(command: CliCommand) -> u8
                 escalate_model: escalate,
                 return_frame,
                 journal_path: journal.clone(),
-            })?)
+            }, secrets)?)
             .Eval { target, script, args_json, journal, model, escalate, return_frame, .. } => {
                 let (name, code) = load_script(script)?
-                let result = desktop_eval(DesktopEvalRequest {
+                let result = journaled_eval(secrets, DesktopEvalRequest {
                     target: target.clone(),
                     name,
                     code,
@@ -123,9 +136,10 @@ priv fn run_command(command: CliCommand) -> u8
                 print_out("'${picked.value}' conforms\n", 0)
             }
             .Mcp { setup, .. } => {
-                run_mcp_stdio(setup)?
+                run_mcp_stdio(McpSetup { secrets: secrets.clone(), ..setup.clone() })?
                 0
             }
+            .Doctor { .. } | .Connect { .. } => EXIT_USAGE
             .Journal { path } => print_journal(path)
             .Types => print_out(skybleed_dts(), 0)
         }
@@ -171,14 +185,14 @@ priv fn print_out(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_bleed_command(path: str, command: CliCommand) -> u8
+priv fn run_bleed_command(path: str, command: CliCommand, rects: Vec<Rect>, secrets: Option<Vec<str>>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, bwl.ScmSys, Decider, std.tasks.Tasks }
 {
     let requests = std.sync.Channel.new<BleedRequest>(1)
     defer requests.close_drain({ move item => discard_bleed_request(move item) })
     scope {
         let worker = fork { serve_bleed_requests(requests) }
-        let status = provide { BleedTransportLive(requests), Desktop.Bleed(path) } { run_command(command) }
+        let status = provide { BleedTransportLive(requests), Desktop.Bleed(path), MaskedDesktop(rects) } { run_command(command, secrets) }
         requests.close()
         worker.join_ok()
         status

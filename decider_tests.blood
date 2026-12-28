@@ -357,3 +357,71 @@ test "liquid_api_key_from_env: an empty key is none" {
         assert liquid_api_key_from_env() == .Some("k")
     }
 }
+
+priv fn chat_reply(content: str) -> str {
+    "{\"choices\":[{\"message\":{\"content\":${std.json.encode(content)}}}],\"usage\":{\"prompt_tokens\":23}}"
+}
+
+test "OpenAICompat: strict schema for six kinds, data URI, uncalibrated answers and normalization" {
+    let content = r#"{"answers":{
+        "plain":{"type":"noul","noul":0.8},"defined":{"type":"noul","noul":0.2},
+        "gate":{"type":"choice","choice":"login","confidence":0.83},
+        "target":{"type":"box","box":{"left":100,"top":200,"right":350,"bottom":900},"found":1,"confidence":0.9},
+        "missing":{"type":"box","box":null,"found":0,"confidence":0},
+        "all":{"type":"boxes","boxes":[{"box":{"left":0.1,"top":0.2,"right":0.35,"bottom":0.9},"found":1,"confidence":1}],"count":1,"at_least":false},
+        "read":{"type":"text","text":"ok","found":1},
+        "parts":{"type":"spans","spans":[{"text":"window","found":1}],"count":1,"at_least":false}}}"#
+    let req = full_request()
+    req.questions.push(named("parts", .Spans { instructions: "which words?" }))
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, chat_reply(content))), Decider.OpenAICompat("http://localhost:1234/v1", "vision", "mock") } {
+        let reply = Decider.decide(req)?
+        assert !reply.calibrated && reply.model == "vision" && reply.input_tokens == 23 && reply.answers.len() == 8
+        assert reply.answers[2].answer is .Choice { probs, .. } && probs.is_empty()
+        let expected = NormBox { left: 0.1, top: 0.2, right: 0.35, bottom: 0.9 }
+        assert reply.answers[3].answer is .Box { rect: .Some(r), .. } && r == expected
+        assert reply.answers[5].answer is .Boxes { boxes, .. } && boxes[0].rect == expected
+        assert reply.answers[7].answer is .Spans { spans, .. } && spans[0].text == "window"
+        let request = http.ClientStubCtrl.requests()[0].clone()
+        assert request.url == "http://localhost:1234/v1/chat/completions" && request.headers.get("Authorization") == .Some("Bearer mock")
+        let .Json { data } = request.body else { assert false; return }
+        let _ = std.json.Value.parse(data)?
+        assert data.contains("data:image/png;base64,AQIDBA==") && data.contains(r#""strict":true"#) && data.contains("additionalProperties")
+    }
+}
+
+test "OpenAICompat: pixel edges clamp to image dimensions" {
+    let r = normalize_rect(NormBox { left: -20.0, top: 400.0, right: 1500.0, bottom: 800.0 }, (1280.0, 800.0))
+    assert r == NormBox { left: 0.0, top: 0.5, right: 1.0, bottom: 1.0 }
+}
+
+test "OpenAICompat: rejects prose and wrong kinds" {
+    for content in ["yes", r#"{"answers":{"q":{"type":"text","text":"yes","found":1}}}"#] {
+        provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, chat_reply(content))), Decider.OpenAICompat("http://localhost/v1", "vision", "") } {
+            let req = DecideRequest { model: .Local, state: "", images: [], questions: [named("q", .Noul { instructions: "OK?" })] }
+            assert (try Decider.decide(req)) is .Err(.Decode { .. })
+        }
+    }
+}
+
+test "offline: validate the parsed host, not a prefix or query" {
+    for url in ["http://127.0.0.1:8000/v1", "http://localhost", "http://[::1]:8712/health", "https://localhost/"] {
+        assert loopback_host(url)
+    }
+    for url in ["http://127.0.0.1.evil.com", "http://evil.com?localhost", "http://localhost@evil.com", "http://0.0.0.0", "https://example.com", "file:///x"] {
+        assert !loopback_host(url)
+        let env = std.sys.EnvMap.from([("OPENAI_BASE_URL", url.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert (try model_access(ModelAccess { offline: true, endpoint: LOCAL_ENDPOINT })) is .Err(.InvalidRequest { .. })
+        }
+    }
+}
+
+test "auto: a session with no questions sends no HTTP requests and discovery is cached" {
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, FULL_REPLY)), ConfiguredDecider(ModelAccess { auto: true, offline: true }, "", "") } {
+        assert http.ClientStubCtrl.request_count() == 0
+        assert Decider.decide(full_request())?.calibrated
+        assert Decider.decide(full_request())?.calibrated
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[0].url == HEALTH && requests[1].url == LOCAL_ENDPOINT && requests[2].url == LOCAL_ENDPOINT
+    }
+}

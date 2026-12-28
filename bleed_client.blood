@@ -188,7 +188,7 @@ priv fn bleed_sealed(raw: i32, size: u64) -> bool needs { std.sys.Fs, bwl.ScmSys
         is_denied(try std.sys.Fs.truncate(fd, size - 1)) && is_denied(try std.sys.Fs.truncate(fd, size + 1))
 }
 
-priv fn is_denied(done: Result<(), std.sys.IoError>) -> bool { done is .Err(e) && e.kind is .Denied }
+priv fn is_denied(done: Result<(), std.sys.IoError>) -> bool { done is .Err(e) && e.kind is .NotPermitted | .Denied }
 
 priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }

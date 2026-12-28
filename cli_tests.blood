@@ -31,7 +31,7 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
             let got: Option<BackendChoice> = match parse_cli_args(args_of(command, options))? {
                 .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
                 | .Handoff { backend, .. } | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
-                .Journal { .. } | .Types => .None
+                .Doctor { .. } | .Connect { .. } | .Journal { .. } | .Types => .None
             }
             assert got == .Some(backend.clone())
         }
@@ -358,4 +358,19 @@ test "cli: bleed session can precede command and resolves explicit, environment 
     }
     let runtime = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run")])?
     provide { std.sys.Env.Fixed(move runtime) } { assert bleed_socket(.None)? == "/run/bleed-ctl.sock" }
+}
+
+test "cli: offline disables escalation and accepts repeatable frame masks" {
+    let cmd = parse_cli_args(["mcp", "--offline", "--local", "auto", "--redact", "--redact-rect", "-1,2,3,4", "--redact-rect=5,6,7,8", "--escalate", "ultra"])?
+    assert cmd is .Mcp { access, setup, .. } && access.auto && access.offline && access.redact && access.rects.len() == 2 && setup.escalate.is_none()
+    for bad in ["1,2,3", "a,1,1,1", "0,0,-1,1", "0,0,1,4294967296"] {
+        assert (try parse_cli_args(["look", "--redact-rect", bad.clone()])) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: doctor and connect reject inapplicable arguments" {
+    assert parse_cli_args(["doctor", "--json"])? == .Doctor { json: true }
+    assert (try parse_cli_args(["doctor", "--socket", "/test"])) is .Err(.InvalidInput { .. })
+    assert (try parse_cli_args(["connect", "unknown"])) is .Err(.InvalidInput { .. })
+    assert parse_cli_args(["connect", "cursor", "--dry-run", "--socket", "/s"])? is .Connect { backend: .Argos { .. }, dry_run: true, .. }
 }

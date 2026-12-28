@@ -9,13 +9,17 @@ priv const JOURNAL_SCHEMA: u32 = 1
 /// when several processes append.
 ///
 /// Fails `Decode` when the last line is no record, and then appends nothing.
-pub fn append_journal(path: str, event: JournalEvent) -> JournalRecord needs { std.sys.Fs } fails { JournalError } {
+pub fn append_journal(path: str, event: JournalEvent, secrets: Option<Vec<str>> = .None) -> JournalRecord needs { std.sys.Fs } fails { JournalError } {
     make_parent(path) catch { e => fail journal_io("make the directory of", path, e) }
     let file = std.sys.Fs.open(path, .Append) catch { e => fail journal_io("open", path, e) }
     defer std.sys.Fs.close_quiet(move file)
     std.sys.Fs.lock(file, .Exclusive) catch { e => fail journal_io("lock", path, e) }
     let text = journal_text(path)?
     let record = JournalRecord { schema_version: JOURNAL_SCHEMA, seq: last_seq(text)? + 1, event: event.clone() }
+    if secrets is .Some(values) {
+        let encoded = scrub_record(std.json.encode(record), values)?
+        record = decode_record(encoded, record.seq)?
+    }
     let start = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
     std.sys.Fs.write_all(file, "$start${std.json.encode(record)}\n") catch { e => fail journal_io("append to", path, e) }
     record
@@ -74,4 +78,56 @@ priv fn journal_text(path: str) -> str needs { std.sys.Fs } fails { JournalError
 
 priv fn journal_io(what: str, path: str, e: std.sys.IoError) -> JournalError {
     JournalError.Io { detail: "cannot $what '$path': ${e.kind.message()}" }
+}
+
+/// Decode string values before matching, so quotes and newlines in secrets
+/// cannot break JSON or evade a match. Never rewrite schema keys or numbers.
+priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) != '"' { i += 1; continue }
+        let start = i
+        i += 1
+        while i < line.len() && line.byte(i) != '"' {
+            if line.byte(i) == '\\' { i += 1 }
+            i += 1
+        }
+        i += 1
+        if i < line.len() && line.byte(i) == ':' { continue }
+        let value = std.json.decode<str>(line[start..i]) catch { bad => fail .Decode { line: 0, detail: bad.format() } }
+        out.push(line[copied..start])
+        out.push(std.json.encode(redact_text(value, values)))
+        copied = i
+    }
+    out.push(line[copied..line.len()])
+    out
+}
+
+/// Script logging normally belongs to the VM host. With redaction, keep its
+/// records in memory until scrubbed, including failures and pinned scripts.
+priv fn journaled_script(secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+{
+    let .Some(path) = req.journal_path else { return run_script(id, req, seen)? }
+    if secrets.is_none() { return run_script(id, req, seen)? }
+    let (ended, records) = provide { std.sys.MemFs } {
+        let outcome = run_script(id, DesktopEvalRequest { journal_path: .Some("/events"), ..req.clone() }, seen)?
+        let events = read_journal("/events") catch { e => fail ReflexError.Journal { err: e } }
+        (outcome, events)
+    }
+    for record in records {
+        let _ = append_journal(path, record.event, secrets) catch { e => fail .Journal { err: e } }
+    }
+    ended
+}
+
+priv fn journaled_eval(secrets: Option<Vec<str>>, req: DesktopEvalRequest) -> DesktopEvalResult
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+{
+    if secrets.is_none() || req.journal_path.is_none() { return desktop_eval(req)? }
+    if (try std.json.Value.parse(req.args_json)) is .Err(bad) { fail invalid(bad.format()) }
+    let ns = std.num.max(std.sys.Clock.wall().ns, 0)
+    journaled_script(secrets, "eval-$ns", req, .None)?.result.clone()
 }

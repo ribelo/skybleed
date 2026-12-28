@@ -1,0 +1,36 @@
+namespace skybleed
+
+test "redact: token families, UTF-8 and literal environment values" {
+    for prefix in ["sk-", "ghp_", "gho_", "github_pat_", "AIza", "liquid_", "xoxb-", "xoxp-", "AKIA", "Bearer ", "eyJ"] {
+        assert redact_text("東京 ${prefix}AB_c.d-e.7!", []) == "東京 [REDACTED]!"
+    }
+    let env = std.sys.EnvMap.from([("SOME_TOKEN", "two words"), ("SERVICE_SECRET", "quote\""), ("OPENAI_API_KEY", "abcd"), ("NORMAL", "safe")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert redact_text("two words quote\" abcd safe", sensitive_values()) == "[REDACTED] [REDACTED] [REDACTED] safe"
+    }
+}
+
+test "redact: opaque black masks clip on all sides and never mutate the original" {
+    let frame = DesktopFrame { token: FrameToken { opaque: "frame" }, width: 3, height: 1, rgba: Vec.filled<u8>(12, 72) }
+    let masked = redact_frame_rects(frame, [Rect { x: -1, y: -1, width: 2, height: 2 }, Rect { x: 2, y: 0, width: 99, height: 99 }])
+    assert masked.rgba == [0,0,0,255,72,72,72,72,0,0,0,255] && frame.rgba[0] == 72
+}
+
+test "redact: journal scrubs escaped values before append, not keys or source input" {
+    provide { std.sys.MemFs } {
+        let event = JournalEvent.ScriptStarted { run_id: "run", name: "sk-example", target_id: "a\"b\nc", code_bytes: 12, timestamp_ms: 3 }
+        let record = append_journal("/journal", event, .Some(["a\"b\nc"]))?
+        assert record.event is .ScriptStarted { name, target_id, .. } && name == "[REDACTED]" && target_id == "[REDACTED]"
+        assert read_journal("/journal")?[0] == record
+        assert !std.sys.Fs.read_text("/journal")?.contains("example")
+        assert append_journal("/journal", event)?.event == event
+    }
+}
+
+test "redact: scripts journal both records without disclosing the script name" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let result = journaled_eval(.Some([]), DesktopEvalRequest { code: "return 1", name: "ghp_example", journal_path: .Some("/journal") })?
+        assert result.ok && read_journal("/journal")?.len() == 2
+        assert !std.sys.Fs.read_text("/journal")?.contains("ghp_example")
+    }
+}

@@ -1,0 +1,35 @@
+namespace skybleed
+
+test "auto: probe Liquid first and stop as soon as possible" {
+    provide { http.Client.Stub(stub_replying(200, "{}")) } {
+        assert auto_model(.None)?.local_endpoint == .Some(LOCAL_ENDPOINT)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "auto: select a loaded model from Ollama when Liquid is down" {
+    provide { http.Client.Stub(stub_replying(404, "")) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":"vision"}]}"#)
+        let settings = auto_model(.None)?
+        assert settings.openai_model == .Some("vision") && settings.openai_url == .Some(OLLAMA)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "auto: an unavailable computer is reported after three probes, never cloud" {
+    provide { http.Client.Stub(stub_replying(503, "")) } {
+        assert (try auto_model(.None)) is .Err(.InvalidRequest { .. })
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && sent[0].url == HEALTH && sent[1].url == "$OLLAMA/models" && sent[2].url == "$LM_STUDIO/models"
+    }
+}
+
+test "doctor: reports API key presence only" {
+    let vars = std.sys.EnvMap.from([("LIQUID_API_KEY", "private-value")])?
+    provide { std.sys.Host } { provide { std.sys.Env.Fixed(move vars), bwl.ScmSys, http.Client.Stub(stub_replying(404, "")) } {
+        let report = doctor(true)
+        assert !report.contains("private-value") && !doctor(false).contains("private-value")
+        let checks = std.json.decode<Map<str, bool>>(report)?
+        assert checks.get("LIQUID_API_KEY")? && !checks.get("OPENAI_API_KEY")? && !checks.get("wayland_registry")?
+    } }
+}

@@ -3,16 +3,16 @@
     "blood-nightly": {
       "flake": false,
       "locked": {
-        "lastModified": 1798184699,
-        "narHash": "sha256-C40fsI6Ntp9S4sW0sI/bCtBG4T1dXuRvnLr0YodxAQE=",
+        "lastModified": 1798377690,
+        "narHash": "sha256-hQwC9P6/LHMcSGHXbuIc8pDBgsZDp6mACqT/CCRPcFA=",
         "owner": "anomalyco",
         "repo": "blood",
-        "rev": "f3fc22cb0beab5bef698feaf274a7d472deb61af",
+        "rev": "43aeeb8c8ccd79b20758b65e0e9516c0afff9d26",
         "type": "github"
       },
       "original": {
         "owner": "anomalyco",
-        "ref": "v0.0.23",
+        "ref": "dev",
         "repo": "blood",
         "type": "github"
       }
@@ -38,6 +38,39 @@
         "type": "github"
       }
     },
+    "blood-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798309224,
+        "narHash": "sha256-iLFovwUeOrIohBL1ucCvyhvwCU0q/QbEeVhTmy5f83M=",
+        "owner": "anomalyco",
+        "repo": "blood",
+        "rev": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "anomalyco",
+        "ref": "v0.0.24",
+        "repo": "blood",
+        "type": "github"
+      }
+    },
+    "bwl-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798476091,
+        "narHash": "sha256-rgp+zn7sH+Wgh20tW1uBJr71s3ph09XvzU7LgPK9Ugg=",
+        "owner": "ribelo",
+        "repo": "bwl",
+        "rev": "9c155021870a0aa95bfa98f5809bd1ae50cf55d4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ribelo",
+        "repo": "bwl",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -51,6 +84,7 @@
       "original": {
         "owner": "NixOS",
         "repo": "flake-compat",
+        "rev": "5edf11c44bc78a0d334f6334cdaf7d60d732daab",
         "type": "github"
       }
     },
@@ -89,6 +123,8 @@
     "root": {
       "inputs": {
         "blood-nix": "blood-nix",
+        "blood-src": "blood-src",
+        "bwl-src": "bwl-src",
         "nixpkgs": "nixpkgs_2"
       }
     },

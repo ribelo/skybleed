@@ -6,6 +6,8 @@ pub fn cli_usage() -> str {
     """
     usage: skybleed COMMAND [OPTIONS]
 
+      doctor [--json]
+      connect claude-code|codex|opencode|cursor|antigravity [SESSION] [--config-path FILE] [--dry-run]
       targets [SESSION]
       look [SESSION] [--target ID] [--image] [--ask-json FILE] [MODELS]
       run [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
@@ -26,6 +28,9 @@ pub fn cli_usage() -> str {
       [--backend argos] --socket PATH, the agent.sock of an argos session
     MODELS is [--model local|small|ultra] [--endpoint URL] [--local-endpoint URL], or --local, which is short for the
     model local at http://127.0.0.1:8712/decisions/v1/systemone unless --local-endpoint tells another place.
+    --local auto tries Liquid, Ollama then LM Studio. --offline allows only loopback and never escalates.
+    --openai-url BASE --openai-model ID selects a vision model (OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY).
+    --redact scrubs journal secrets. Repeat --redact-rect X,Y,W,H to mask frame pixels.
     Without either, do asks the model ultra, and the others ask small.
 
     ID is one that targets lists, such as output:DP-4, niri:12 or win:1. Without --target it is the first one with the
@@ -81,11 +86,19 @@ pub enum BackendChoice {
 pub struct ModelAccess {
     pub endpoint: str = LIQUID_ENDPOINT
     pub local_endpoint: Option<str> = .None
+    pub openai_url: Option<str> = .None
+    pub openai_model: Option<str> = .None
+    pub auto: bool = false
+    pub offline: bool = false
+    pub redact: bool = false
+    pub rects: Vec<Rect> = []
 }
 
 /// What the runs of an MCP server have in common.
 @derive(std.Eq, std.Show)
 pub struct McpSetup {
+    pub secrets: Option<Vec<str>> = .None
+    pub offline: bool = false
     pub journal: Option<str> = .None
     pub model: ModelTier = .Small
     pub escalate: Option<ModelTier> = .Some(.Ultra)
@@ -111,6 +124,8 @@ pub enum ScriptSource {
 /// A parsed command line. Without a target it is for the one that [[pick_target]] finds.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
+    Doctor { json: bool }
+    Connect { client: str, backend: BackendChoice, path: Option<str>, dry_run: bool }
     Targets { backend: BackendChoice }
     Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier }
     Run {
@@ -163,14 +178,28 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
     let (options, operands) = scan_args(args)?
     let .Some(name) = operands.get_cloned(0) else { fail invalid("missing command") }
     let words = operands.slice(1, operands.len())
-    if !words.is_empty() && !(name is "run" | "do") {
+    if !words.is_empty() && !(name is "run" | "do" | "connect") {
         fail invalid("unexpected argument '${words[0]}'")
     }
     // Taken only where they apply, so that they are refused elsewhere.
     let (access, model) = if name is "look" | "run" | "do" | "eval" | "mcp" {
         take_models(mut options, if name == "do" { .Ultra } else { .Small })?
     } else { (ModelAccess {}, ModelTier.Small) }
+    let escalate: Option<ModelTier> = if name is "run" | "do" | "eval" | "mcp" {
+        let tier = parse_escalate(options.remove("--escalate") ?? "ultra")?
+        if access.offline || access.openai_url.is_some() || access.openai_model.is_some() { .None } else { tier }
+    } else { .None }
     let command: CliCommand = match name {
+        "doctor" => .Doctor { json: options.remove("--json").is_some() }
+        "connect" => {
+            if words.len() != 1 || !(words[0] is "claude-code" | "codex" | "opencode" | "cursor" | "antigravity") {
+                fail invalid("connect needs one client: claude-code, codex, opencode, cursor or antigravity")
+            }
+            .Connect {
+                client: words[0].clone(), backend: take_backend(mut options)?, path: optional(mut options, "--config-path")?,
+                dry_run: options.remove("--dry-run").is_some(),
+            }
+        }
         "targets" => .Targets { backend: take_backend(mut options)? }
         "look" => .Look {
             backend: take_backend(mut options)?,
@@ -188,7 +217,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             budget: take_budget(mut options)?,
             journal: options.remove("--journal"),
             model,
-            escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            escalate,
             return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
         "do" => .Do {
@@ -199,7 +228,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             budget: take_budget(mut options)?,
             journal: options.remove("--journal"),
             model,
-            escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            escalate,
             return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
         "eval" => .Eval {
@@ -210,7 +239,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             args_json: json_args(options.remove("--args") ?? "{}")?,
             journal: options.remove("--journal"),
             model,
-            escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            escalate,
             return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
         "types" => .Types
@@ -225,9 +254,10 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             backend: take_backend(mut options)?,
             access,
             setup: McpSetup {
+                offline: access.offline,
                 journal: options.remove("--journal"),
                 model,
-                escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+                escalate,
             },
         }
         _ => fail invalid("unknown command '$name'")
@@ -309,13 +339,18 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
             .Err(_) => (arg.clone(), .None)
         }
         let value = match name {
-            "--image" | "--local" => {
+            "--local" if given.is_none() && i < args.len() && args[i] == "auto" => {
+                i += 1
+                "auto"
+            }
+            "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
                 if given is .Some(_) {
                     fail invalid("option '$name' takes no value")
                 }
                 ""
             }
-            "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
+            "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
+            | "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
             | "--bleed-socket" | "--wayland-display" => match given {
                 .Some(value) => value.clone()
@@ -328,6 +363,10 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 }
             }
             _ => fail invalid("unknown option '$name'")
+        }
+        if name == "--redact-rect" {
+            let previous = options.remove(name)
+            if previous is .Some(rect) { value = "$rect;$value" }
         }
         if options.contains(name) {
             fail invalid("option '$name' is given twice")
@@ -367,13 +406,23 @@ priv fn take_backend(mut options: Map<str, str>) -> BackendChoice fails { Reflex
 
 /// Where the models are, and which one is asked first, which is `usual` unless the options name one.
 priv fn take_models(mut options: Map<str, str>, usual: ModelTier) -> (ModelAccess, ModelTier) fails { ReflexError } {
-    let access = ModelAccess {
-        endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
-        local_endpoint: options.remove("--local-endpoint"),
+    let offline = options.remove("--offline").is_some()
+    let rects: Vec<Rect> = []
+    if options.remove("--redact-rect") is .Some(values) {
+        for spec in values.split(";") { rects.push(parse_mask(spec)?) }
     }
+    let access = ModelAccess {
+        endpoint: optional(mut options, "--endpoint")? ?? if offline { LOCAL_ENDPOINT.clone() } else { LIQUID_ENDPOINT.clone() },
+        local_endpoint: optional(mut options, "--local-endpoint")?,
+        openai_url: optional(mut options, "--openai-url")?,
+        openai_model: optional(mut options, "--openai-model")?,
+        auto: options.lookup("--local") == .Some("auto"),
+        offline, redact: options.remove("--redact").is_some(), rects,
+    }
+    if offline && access.local_endpoint.is_none() { access.local_endpoint = .Some(access.endpoint.clone()) }
     let named = options.remove("--model")
     if options.remove("--local") is .None {
-        return (access, if named is .Some(n) { parse_model(n)? } else { usual })
+        return (access, if named is .Some(n) { parse_model(n)? } else if offline { .Local } else { usual })
     }
     if named is .Some(_) {
         fail invalid("--local names the model already, so leave out --model")
