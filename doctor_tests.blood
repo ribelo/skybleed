@@ -27,9 +27,31 @@ test "auto: an unavailable computer is reported after three probes, never cloud"
 test "doctor: reports API key presence only" {
     let vars = std.sys.EnvMap.from([("LIQUID_API_KEY", "private-value")])?
     provide { std.sys.Host } { provide { std.sys.Env.Fixed(move vars), bwl.ScmSys, http.Client.Stub(stub_replying(404, "")) } {
-        let report = doctor(true)
-        assert !report.contains("private-value") && !doctor(false).contains("private-value")
+        let (report, _) = doctor(true)
+        let (plain, _) = doctor(false)
+        assert !report.contains("private-value") && !plain.contains("private-value")
         let checks = std.json.decode<Map<str, bool>>(report)?
         assert checks.get("LIQUID_API_KEY")? && !checks.get("OPENAI_API_KEY")? && !checks.get("wayland_registry")?
     } }
+}
+
+test "auto: ambient OPENAI_MODEL cannot override the first non-empty local model" {
+    let env = std.sys.EnvMap.from([("OPENAI_MODEL", "gpt-4o")])?
+    provide { std.sys.Env.Fixed(move env), http.Client.Stub(stub_replying(404, "")) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":""},{"id":"local-vision"},{"id":"other"}]}"#)
+        let .Mcp { access, .. } = parse_cli_args(["mcp", "--local", "auto", "--offline"])? else { assert false; return }
+        let settings = auto_model(model_access(access)?.openai_model)?
+        assert settings.openai_model == .Some("local-vision") && settings.openai_url == .Some(OLLAMA)
+        assert http.ClientStubCtrl.requests()[1].url == "$OLLAMA/models"
+        let .Mcp { access: explicit, .. } = parse_cli_args(["mcp", "--local", "auto", "--openai-model", "other"])? else { assert false; return }
+        assert auto_model(model_access(explicit)?.openai_model)?.openai_model == .Some("other")
+    }
+}
+
+test "auto: HTTP 200 HTML is not a model listing even with an explicit model" {
+    provide { http.Client.Stub(stub_replying(404, "")) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, "<html>not a model server</html>")
+        assert (try auto_model(.Some("vision"))) is .Err(.InvalidRequest { .. })
+        assert http.ClientStubCtrl.request_count() == 3
+    }
 }

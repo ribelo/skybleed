@@ -13,7 +13,7 @@ Blood-native god-mode MCP & CLI desktop reflex runner with an embedded pure-Bloo
 - **89.5% local cascade** (~100 ms, $0) via `d1-2B` -> `d1.3-ultra`, or run 100% offline with `--local auto --offline` against Ollama/LM Studio.
 - **Zero-API-key direct execution:** `desktop.*` PsychoScript and direct coordinate/key/path commands run with unset API keys, zero model calls, and zero external planner.
 
-Status: **0.2.0 experimental**. Built and tested with Blood `0.0.24` on `x86_64` Linux (**245** uncached & memory-scrubbed native tests, **0** `skybleed` lint findings). Offline `nix build` release binary is **12.4 MB** (`12,443,472` bytes / `11.9 MiB`), linking only `libc.so.6` and `libm.so.6` (zero `libwayland`, zero `grim`/`wtype`/`uinput`, zero DOM/CDP scrapers, zero Python/GPU deps in the binary, zero `unsafe` in `skybleed`).
+Status: **0.2.0 experimental**. Built and tested with Blood `0.0.24` on `x86_64` Linux (**253** uncached & memory-scrubbed native tests, **0** `skybleed` lint findings). Offline `nix build` release binary is **12.4 MB** (`12,443,472` bytes / `11.9 MiB`), linking only `libc.so.6` and `libm.so.6` (zero `libwayland`, zero `grim`/`wtype`/`uinput`, zero DOM/CDP scrapers, zero Python/GPU deps in the binary, zero `unsafe` in `skybleed`).
 
 ## Pure-Blood Wayland Stack
 

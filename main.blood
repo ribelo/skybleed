@@ -6,7 +6,7 @@ priv const EXIT_FAILURE: u8 = 1
 priv const EXIT_USAGE: u8 = 2
 
 pub fn version() -> str {
-    "0.0.1"
+    "0.2.0"
 }
 
 /// Exits 0 on success, 1 when a run stopped before its last step or its goal, a script failed, or on a failure, 2 on bad usage.
@@ -38,7 +38,8 @@ pub fn main() -> u8
         .Doctor { json } => {
             let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
             return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), bwl.ScmSys } {
-                print_out(doctor(json), 0)
+                let (report, status) = doctor(json)
+                print_out(report, status)
             }
         }
         .Connect { client, backend, path, dry_run } => {

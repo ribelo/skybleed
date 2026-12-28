@@ -4,9 +4,9 @@ test "redact: token families, UTF-8 and literal environment values" {
     for prefix in ["sk-", "ghp_", "gho_", "github_pat_", "AIza", "liquid_", "xoxb-", "xoxp-", "AKIA", "Bearer ", "eyJ"] {
         assert redact_text("東京 ${prefix}AB_c.d-e.7!", []) == "東京 [REDACTED]!"
     }
-    let env = std.sys.EnvMap.from([("SOME_TOKEN", "two words"), ("SERVICE_SECRET", "quote\""), ("OPENAI_API_KEY", "abcd"), ("NORMAL", "safe")])?
+    let env = std.sys.EnvMap.from([("SOME_TOKEN", "two words"), ("SERVICE_SECRET", "quoted!\""), ("OPENAI_API_KEY", "12345678"), ("NORMAL", "safe")])?
     provide { std.sys.Env.Fixed(move env) } {
-        assert redact_text("two words quote\" abcd safe", sensitive_values()) == "[REDACTED] [REDACTED] [REDACTED] safe"
+        assert redact_text("two words quoted!\" 12345678 safe", sensitive_values()) == "[REDACTED] [REDACTED] [REDACTED] safe"
     }
 }
 
@@ -32,5 +32,13 @@ test "redact: scripts journal both records without disclosing the script name" {
         let result = journaled_eval(.Some([]), DesktopEvalRequest { code: "return 1", name: "ghp_example", journal_path: .Some("/journal") })?
         assert result.ok && read_journal("/journal")?.len() == 2
         assert !std.sys.Fs.read_text("/journal")?.contains("ghp_example")
+    }
+}
+
+test "redact: token boundaries keep disk-usage and task-run intact" {
+    assert redact_text("disk-usage task-run 0ghp_test", []) == "disk-usage task-run 0ghp_test"
+    for token in ["sk-abc123456789", "sk_live_abc12345", "sk_test_xyz98765", "ghu_1234567890", "ghs_foo", "ghr_bar", "ASIA1234567890", "Basic dXNlcjpwYXNz"] {
+        assert redact_text(token, []) == "[REDACTED]"
+        assert redact_text("auth: $token!", []) == "auth: [REDACTED]!"
     }
 }

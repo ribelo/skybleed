@@ -21,8 +21,8 @@ priv fn auto_model(preferred: Option<str>) -> ModelAccess needs { http.Client } 
     if probe(HEALTH).is_some() { return ModelAccess { local_endpoint: .Some(LOCAL_ENDPOINT.clone()) } }
     for base in [OLLAMA, LM_STUDIO] {
         let .Some(bytes) = probe("$base/models") else { continue }
-        if preferred is .Some(id) { return ModelAccess { openai_url: .Some(base.clone()), openai_model: .Some(id.clone()) } }
         let .Ok(listing) = try std.json.decode_bytes<ModelListing>(bytes) else { continue }
+        if preferred is .Some(id) { return ModelAccess { openai_url: .Some(base.clone()), openai_model: .Some(id.clone()) } }
         for model in listing.data {
             if !model.id.is_empty() { return ModelAccess { openai_url: .Some(base.clone()), openai_model: .Some(model.id.clone()) } }
         }
@@ -104,16 +104,20 @@ priv fn argos_ready() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std
     false
 }
 
-priv fn doctor(json: bool) -> str
+priv fn doctor(json: bool) -> (str, u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, http.Client }
 {
     let checks: Map<str, bool> = Map.new()
     for key in ["NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
         checks.insert(key.clone(), std.sys.Env.var_non_empty(key).is_some())
     }
-    checks.insert("niri", socket_ready(std.sys.Env.var_non_empty("NIRI_SOCKET") ?? ""))
-    checks.insert("argos", argos_ready())
-    checks.insert("bleed", socket_ready(bleed_socket(.None) ?? ""))
+    let niri = socket_ready(std.sys.Env.var_non_empty("NIRI_SOCKET") ?? "")
+    let argos = argos_ready()
+    let bleed = socket_ready(bleed_socket(.None) ?? "")
+    let exit_code: u8 = if niri || argos || bleed { 0 } else { EXIT_FAILURE }
+    checks.insert("niri", niri)
+    checks.insert("argos", argos)
+    checks.insert("bleed", bleed)
     let registry = check_registry() ?? RegistryCheck {}
     checks.insert("wayland_registry", registry.connected)
     checks.insert("zwlr_screencopy_manager_v1", registry.zwlr_screencopy_manager_v1)
@@ -122,11 +126,11 @@ priv fn doctor(json: bool) -> str
     checks.insert("liquid:8712", probe(HEALTH).is_some())
     checks.insert("ollama:11434", probe("$OLLAMA/models").is_some())
     checks.insert("lm_studio:1234", probe("$LM_STUDIO/models").is_some())
-    if json { return "${std.json.encode(checks)}\n" }
+    if json { return ("${std.json.encode(checks)}\n", exit_code) }
     let out = ""
     for (name, ready) in checks.entries() {
         let status = if ready { "yes" } else { "no " }
         out.push("$status  $name\n")
     }
-    out
+    (out, exit_code)
 }

@@ -177,7 +177,7 @@ priv fn loopback_host(endpoint: str) -> bool {
 
 priv fn model_access(given: ModelAccess) -> ModelAccess needs { std.sys.Env } fails { DeciderError } {
     let access = given.clone()
-    if access.openai_model.is_none() { access.openai_model = std.sys.Env.var_non_empty("OPENAI_MODEL") }
+    if !access.auto && access.openai_model.is_none() { access.openai_model = std.sys.Env.var_non_empty("OPENAI_MODEL") }
     if !access.auto && (given.openai_model.is_some() || access.local_endpoint.is_none() || access.offline) {
         if access.openai_url.is_none() { access.openai_url = std.sys.Env.var_non_empty("OPENAI_BASE_URL") }
         if access.openai_url.is_none() && access.openai_model.is_some() && (access.local_endpoint.is_none() || given.openai_model.is_some()) {
@@ -210,7 +210,7 @@ priv layer ConfiguredDecider(access: ModelAccess, liquid_key: str, chat_key: str
             return ask_endpoint(LOCAL_ENDPOINT, "", DecideRequest { model: .Local, ..req.clone() })?
         }
         if access.openai_url is .Some(base) {
-            return ask_chat(base, access.openai_model ?? "", chat_key, req)?
+            return ask_chat(base, access.openai_model ?? "", if access.offline { "" } else { chat_key }, req)?
         }
         if access.offline || req.model == .Local {
             let .Some(local) = access.local_endpoint else { fail .InvalidRequest { detail: "the local model has no endpoint" } }
@@ -496,20 +496,27 @@ priv fn image_extent(images: Vec<ImageBlob>) -> (f64, f64) {
     (std.num.max(1, width).to_f64(), std.num.max(1, height).to_f64())
 }
 
-priv fn normalize_rect(rect: NormBox, extent: (f64, f64)) -> NormBox {
-    let largest = std.num.max(std.num.max(rect.right, rect.bottom), std.num.max(rect.left, rect.top))
-    let (w, h): (f64, f64) = if largest <= 1.0 { (1.0, 1.0) } else if largest <= 1000.0 { (1000.0, 1000.0) } else { extent }
-    NormBox {
-        left: std.num.clamp(rect.left / w, 0.0, 1.0), top: std.num.clamp(rect.top / h, 0.0, 1.0),
-        right: std.num.clamp(rect.right / w, 0.0, 1.0), bottom: std.num.clamp(rect.bottom / h, 0.0, 1.0),
+/// Prefer unit coordinates, then the requested 1000-grid. A fractional
+/// overshoot is ambiguous, not a subpixel target near the origin. Only use
+/// pixels when the grid cannot fit the box and both image dimensions can.
+priv fn normalize_rect(rect: NormBox, extent: (f64, f64)) -> NormBox fails { DeciderError } {
+    if !rect.left.is_finite() || !rect.top.is_finite() || !rect.right.is_finite() || !rect.bottom.is_finite()
+        || rect.left < 0.0 || rect.top < 0.0 || rect.left >= rect.right || rect.top >= rect.bottom {
+        fail .Decode { detail: "invalid box edges" }
     }
+    let largest = std.num.max(rect.right, rect.bottom)
+    if largest <= 1.0 { return rect }
+    if largest < 2.0 { fail .Decode { detail: "ambiguous box scale" } }
+    let (w, h): (f64, f64) = if largest <= 1000.0 { (1000.0, 1000.0) } else { extent }
+    if rect.right > w || rect.bottom > h { fail .Decode { detail: "box outside the image" } }
+    NormBox { left: rect.left / w, top: rect.top / h, right: rect.right / w, bottom: rect.bottom / h }
 }
 
 priv fn chat_answer(asked: NamedQuestion, answer: WireAnswer, extent: (f64, f64)) -> Answer fails { DeciderError } {
     match answer {
-        .Box { rect: .Some(r), found, confidence } => read_answer(asked, .Box { rect: .Some(normalize_rect(r, extent)), found, confidence })?
+        .Box { rect: .Some(r), found, confidence } => read_answer(asked, .Box { rect: .Some(normalize_rect(r, extent)?), found, confidence })?
         .Boxes { boxes, count, at_least } => {
-            let normalized = [WireDetectedBox { rect: normalize_rect(b.rect, extent), ..b } for b in boxes]
+            let normalized = [WireDetectedBox { rect: normalize_rect(b.rect, extent)?, ..b } for b in boxes]
             read_answer(asked, .Boxes { boxes: normalized, count, at_least })?
         }
         _ => read_answer(asked, answer)?

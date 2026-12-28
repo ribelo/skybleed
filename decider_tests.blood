@@ -389,9 +389,16 @@ test "OpenAICompat: strict schema for six kinds, data URI, uncalibrated answers 
     }
 }
 
-test "OpenAICompat: pixel edges clamp to image dimensions" {
-    let r = normalize_rect(NormBox { left: -20.0, top: 400.0, right: 1500.0, bottom: 800.0 }, (1280.0, 800.0))
-    assert r == NormBox { left: 0.0, top: 0.5, right: 1.0, bottom: 1.0 }
+test "OpenAICompat: unit, grid and pixel edges retain their scale and order" {
+    let extent: (f64, f64) = (1280.0, 800.0)
+    let unit = NormBox { left: 0.1, top: 0.5, right: 1.0, bottom: 1.0 }
+    assert normalize_rect(unit, extent)? == unit
+    assert normalize_rect(NormBox { left: 0.0, top: 0.0, right: 2.0, bottom: 1.0 }, extent)?.right == 0.002
+    assert normalize_rect(NormBox { left: 100.0, top: 500.0, right: 1000.0, bottom: 1000.0 }, extent)? == unit
+    assert normalize_rect(NormBox { left: 0.0, top: 0.0, right: 1001.0, bottom: 800.0 }, extent)?.right == 1001.0 / 1280.0
+    let px = normalize_rect(NormBox { left: 1050.0, top: 400.0, right: 1200.0, bottom: 800.0 }, extent)?
+    assert px == NormBox { left: 1050.0 / 1280.0, top: 0.5, right: 1200.0 / 1280.0, bottom: 1.0 }
+    check_norm_box("px", px)?
 }
 
 test "OpenAICompat: rejects prose and wrong kinds" {
@@ -423,5 +430,39 @@ test "auto: a session with no questions sends no HTTP requests and discovery is 
         assert Decider.decide(full_request())?.calibrated
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 3 && requests[0].url == HEALTH && requests[1].url == LOCAL_ENDPOINT && requests[2].url == LOCAL_ENDPOINT
+    }
+}
+
+test "offline: loopback chat never receives the ambient OPENAI_API_KEY" {
+    let vars = std.sys.EnvMap.from([("OPENAI_API_KEY", "cloud-key")])?
+    let reply = chat_reply(r#"{"answers":{"q":{"type":"noul","noul":0.8}}}"#)
+    provide { std.sys.Env.Fixed(move vars), std.sys.Clock.Test, http.Client.Stub(stub_replying(200, reply)) } {
+        let .Mcp { access, .. } = parse_cli_args(["mcp", "--offline", "--openai-url", OLLAMA, "--openai-model", "vision"])? else { assert false; return }
+        let key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
+        provide { ConfiguredDecider(model_access(access)?, "", key) } {
+            let req = DecideRequest { model: .Local, state: "", images: [], questions: [named("q", .Noul { instructions: "OK?" })] }
+            assert Decider.decide(req)?.model == "vision"
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1 && sent[0].url == "$OLLAMA/chat/completions" && sent[0].headers.get("Authorization").is_none()
+        }
+    }
+}
+
+test "OpenAICompat: malformed and ambiguous boxes fail rather than clamping or shrinking" {
+    let question = named("q", .Box { instructions: "Find it" })
+    for r in [
+        NormBox { left: -5.0, top: -5.0, right: -2.0, bottom: -2.0 },
+        NormBox { left: -0.01, top: 0.0, right: 0.4, bottom: 1.0 },
+        NormBox { left: 1500.0, top: 0.0, right: 1200.0, bottom: 100.0 },
+        NormBox { left: 1400.0, top: 0.0, right: 1500.0, bottom: 100.0 },
+        NormBox { left: 1050.0, top: 0.0, right: 1200.0, bottom: 801.0 },
+        NormBox { left: 0.2, top: 0.0, right: 1.05, bottom: 1.0 },
+        NormBox { left: 0.0, top: 0.0, right: std.f64.INFINITY, bottom: 1.0 },
+        NormBox { left: 0.0, top: std.f64.NAN, right: 0.8, bottom: 1.0 },
+        NormBox { left: 0.1, top: 0.8, right: 0.4, bottom: 0.1 },
+        NormBox { left: 0.5, top: 0.1, right: 0.5, bottom: 0.9 },
+    ] {
+        let answer = WireAnswer.Box { rect: .Some(r), found: 1.0, confidence: 1.0 }
+        assert (try chat_answer(question, answer, (1280.0, 800.0))) is .Err(.Decode { .. })
     }
 }

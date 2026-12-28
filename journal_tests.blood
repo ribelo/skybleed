@@ -120,3 +120,19 @@ test "input_committed: nothing, a part or all" {
     assert input_committed(1, 3) is .Partial && input_committed(2, 3) is .Partial
     assert input_committed(3, 3) is .All && input_committed(4, 3) is .All && input_committed(1, 1) is .All
 }
+
+test "journal: short env values and secrets equal to variant names cannot corrupt records" {
+    let env = std.sys.EnvMap.from([
+        ("TEST_TOKEN", "1"), ("SHORT_KEY", "e"), ("STATUS_SECRET", "StaleExhausted"),
+        ("SEAT_KEY", "SharedPhysical"), ("TAG_KEY", "ScriptStarted"), ("FIELD_KEY", "timestamp_ms"),
+    ])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let values = sensitive_values()
+        let events = journal_events()
+        for event in events { assert append_journal("/j", event, .Some(values.clone()))?.event == event }
+        assert [r.event.clone() for r in read_journal("/j")?] == events
+        let script = JournalEvent.ScriptStarted { run_id: "r1", name: "StaleExhausted", target_id: "editor", code_bytes: 1, timestamp_ms: 2 }
+        let record = append_journal("/j", script, .Some(values))?
+        assert record.event is .ScriptStarted { name, run_id, target_id, .. } && name == "[REDACTED]" && run_id == "r1" && target_id == "editor"
+    }
+}

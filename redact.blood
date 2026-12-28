@@ -63,7 +63,7 @@ priv fn sensitive_values() -> Vec<str> needs { std.sys.Env } {
         let name = entry.key.to_str() ?? ""
         if name.ends_with("_KEY") || name.ends_with("_TOKEN") || name.ends_with("_SECRET") {
             let value = entry.value.to_str() ?? ""
-            if !value.is_empty() { values.push(value) }
+            if value.len() >= 8 { values.push(value) }
         }
     }
     values
@@ -72,19 +72,25 @@ priv fn sensitive_values() -> Vec<str> needs { std.sys.Env } {
 priv fn secret_prefix(rest: view str) -> u64 {
     match rest.byte(0) {
         's' if rest.starts_with("sk-") => 3
-        'g' if rest.starts_with("ghp_") || rest.starts_with("gho_") => 4
+        's' if rest.starts_with("sk_live_") || rest.starts_with("sk_test_") => 8
+        'g' if rest.starts_with("ghp_") || rest.starts_with("gho_") || rest.starts_with("ghu_") || rest.starts_with("ghs_") || rest.starts_with("ghr_") => 4
         'g' if rest.starts_with("github_pat_") => 11
-        'A' if rest.starts_with("AIza") || rest.starts_with("AKIA") => 4
+        'A' if rest.starts_with("AIza") || rest.starts_with("AKIA") || rest.starts_with("ASIA") => 4
         'l' if rest.starts_with("liquid_") => 7
         'x' if rest.starts_with("xoxb-") || rest.starts_with("xoxp-") => 5
         'B' if rest.starts_with("Bearer ") => 7
+        'B' if rest.starts_with("Basic ") => 6
         'e' if rest.starts_with("eyJ") => 3
         _ => 0
     }
 }
 
+priv fn ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 priv fn token_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b is '-' | '_' | '.' | '/' | '+' | '=' | '~'
+    ascii_alnum(b) || b is '-' | '_' | '.' | '/' | '+' | '=' | '~'
 }
 
 /// The byte scan consumes a whole token after each prefix match. Explicit
@@ -96,7 +102,7 @@ pub fn redact_text(text: str, values: Vec<str>) -> str {
     while i < text.len() {
         if !text.is_char_boundary(i) { i += 1; continue }
         let rest: view str = text[i..text.len()]
-        let prefix = secret_prefix(rest)
+        let prefix = if i == 0 || !ascii_alnum(text.byte(i - 1)) { secret_prefix(rest) } else { 0 }
         let end = i
         if prefix > 0 {
             let cursor = i + prefix

@@ -80,11 +80,13 @@ priv fn journal_io(what: str, path: str, e: std.sys.IoError) -> JournalError {
     JournalError.Io { detail: "cannot $what '$path': ${e.kind.message()}" }
 }
 
-/// Decode string values before matching, so quotes and newlines in secrets
-/// cannot break JSON or evade a match. Never rewrite schema keys or numbers.
+/// Only string payloads of JournalEvent and its nested types may be scrubbed.
+/// Enum tags can themselves coincide with secrets. Decode escaped payloads
+/// before matching so embedded quotes and newlines cannot evade redaction.
 priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } {
     let out = ""
     let copied: u64 = 0
+    let payload = false
     let i: u64 = 0
     while i < line.len() {
         if line.byte(i) != '"' { i += 1; continue }
@@ -95,7 +97,13 @@ priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } 
             i += 1
         }
         i += 1
-        if i < line.len() && line.byte(i) == ':' { continue }
+        if i < line.len() && line.byte(i) == ':' {
+            let key: view str = line[start + 1..i - 1]
+            payload = key is "run_id" | "target_id" | "opaque" | "tile_hash" | "model" | "label" | "action" | "why" | "reason" | "name" | "error"
+            continue
+        }
+        if !payload { continue }
+        payload = false
         let value = std.json.decode<str>(line[start..i]) catch { bad => fail .Decode { line: 0, detail: bad.format() } }
         out.push(line[copied..start])
         out.push(std.json.encode(redact_text(value, values)))
