@@ -136,3 +136,42 @@ test "journal: short env values and secrets equal to variant names cannot corrup
         assert record.event is .ScriptStarted { name, run_id, target_id, .. } && name == "[REDACTED]" && run_id == "r1" && target_id == "editor"
     }
 }
+
+/// Exercise real descriptor I/O inside a script capture, not just before or
+/// after the VM. The start must already be readable on disk at this point.
+priv layer TimedCapture(delay_ms: u64, journal: Option<str>): Desktop needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: delay_ms.to_i64() * 1_000_000 })
+        if journal is .Some(path) {
+            let fd = std.sys.Fs.open(path, .Read) catch { _ => fail .Io { detail: "missing start" } }
+            defer std.sys.Fs.close(move fd) ?? ()
+            let bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, 0, 4096, mut bytes) catch { _ => fail .Io { detail: "read_at failed" } }
+            assert (bytes.to_str() ?? "").contains("ScriptStarted")
+        }
+        Desktop.capture(target, include_popups)?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        Desktop.act(target, basis, events, guard)?
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+}
+
+test "R2 journaled script has live capture fds and a durable scrubbed start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("skybleed-fd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "events.jsonl")
+        provide { DesktopReplay(scene([0])), NoKey, TimedCapture(0, .Some(path.clone())) } {
+            let result = journaled_eval(.Some(["sensitive"]), DesktopEvalRequest {
+                target: .Some(editor()), journal_path: .Some(path.clone()), name: "sensitive", code: "desktop.key('a')",
+            })?
+            assert result.ok && read_journal(path)?.len() == 2 && !std.sys.Fs.read_text(path)?.contains("sensitive")
+        }
+    }
+}

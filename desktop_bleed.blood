@@ -193,6 +193,14 @@ priv fn whole_events(p: BleedPlan, count: u64) -> u64 { [end for end in p.ends i
 /// Reuses the evdev expansion shared by the virtual devices. The compositor owns its modifier state and accepts UTF-8 directly.
 priv fn bleed_plan(world_id: u64, events: Vec<DesktopEvent>) -> BleedPlan fails { DesktopError } {
     check_holds(events)?
+    for i in 0..events.len() {
+        if events[i] is .Hold { key, button, .. } {
+            let paired = for j in i + 1..events.len() {
+                if events[j] is .Release { key: k, button: b, .. } && k == key && b == button { break true }
+            } else { false }
+            if !paired { fail .Unsupported { detail: "bleed holds require a matching release in the same input batch" } }
+        }
+    }
     let plan = BleedPlan {}
     let settle_ns: i64 = 0
     for event in events {

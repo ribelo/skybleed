@@ -112,6 +112,13 @@ pub struct DesktopLookRequest {
 /// Result of `desktop_look`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct DesktopLookResult {
+    /// Damage and at.token points use full capture pixels. For a transformed
+    /// image the source edge is roi.origin + image_edge / scale on each axis.
+    pub roi: Option<Rect> = .None
+    pub source_width: Option<u32> = .None
+    pub source_height: Option<u32> = .None
+    pub scale_x: Option<f64> = .None
+    pub scale_y: Option<f64> = .None
     pub unchanged: bool = false
     pub changed_rects: Vec<Rect> = []
     pub calibrated: bool = true

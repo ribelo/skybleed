@@ -29,3 +29,73 @@ test "speed: tile cache checks the edge pixel but ignores a change in another ti
     f.rgba[(399 * 1280 + 639) * 4] = 4
     assert grounding_lookup(mut cache, editor(), f, "r").is_none() && cache.entries.is_empty()
 }
+
+/// An editor surface with sidebar, toolbar, document lines and a painted
+/// selection. Both frames are full RGBA buffers, not replay shade shortcuts.
+priv fn editor_pixels(selected: bool) -> Vec<u8> {
+    let rgba = std.bytes.Bytes.with_capacity(4_096_000)
+    for y in 0..800 {
+        let row = std.bytes.Bytes.with_capacity(5120)
+        for x in 0..1280 {
+            let color: u32 = if y < 48 { 0xff363433 } else if x < 220 { 0xff494744 }
+                else if selected && x >= 320 && x < 600 && y >= 200 && y < 224 { 0xff876841 }
+                else if x >= 320 && x < 960 && y % 24 < 4 { 0xff737372 } else { 0xffededed }
+            row.push_u32_le(color)
+        }
+        rgba.push_bytes(row)
+    }
+    std.bytes.Bytes.into_vec(move rgba)
+}
+
+@timeout(ms: 20000)
+test "R2 1280x800 RGBA editor trace: journal compile, zero-model replay, readiness, crop, tile eviction and JSON report" {
+    let before = editor_pixels(false)
+    let after = editor_pixels(true)
+    let scenario = scene([0, 0])
+    scenario.targets[0].width = 1280
+    scenario.targets[0].height = 800
+    scenario.frames = [ReplayFrameSpec { width: 1280, height: 800, token: tok("start"), rgba: before.clone() },
+        ReplayFrameSpec { width: 1280, height: 800, token: tok("selected"), rgba: after.clone() }]
+    let step = ReflexStep { action: .Click {}, at: .Some(DirectPoint { x: 360.0, y: 210.0, token: tok("start") }) }
+    let wait = ReflexStep { action: .WaitReady { quiet_ms: 20, timeout_ms: 500 } }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("skybleed-editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "trace.jsonl")
+        provide { std.sys.Clock.Test, DesktopReplay(scenario.clone()), NoKey } {
+            let run = desktop_run(DesktopRunRequest { journal_path: .Some(path.clone()), ..run_of([step, wait]) })?
+            assert run.status == .Done && run.decider_calls == 0
+        }
+        let json = offline_output(parse_cli_args(["plan", "compile", "--journal", path.clone()])?)?
+        let plan = std.json.decode<CompiledPlan>(json)?
+        assert plan.steps.len() == 2 && plan.steps[0].width == 1280 && plan.steps[1].height == 800
+        provide { std.sys.Clock.Test, DesktopReplay(scenario.clone()), NoKey } {
+            let r = desktop_replay(DesktopReplayRequest { target: editor(), plan, journal_path: .Some(path.clone()) })?
+            assert r.status == .Done && r.decider_calls == 0 && r.events_applied == 1 && r.total_cost_usd == 0.0
+        }
+        let report = std.json.decode<JournalReport>(offline_output(parse_cli_args(["report", "--journal", path.clone(), "--json"])?)?)?
+        assert report.runs == 2 && report.steps == 4 && report.total_cost_usd == 0.0 && report.decisions == 0
+    }
+    let roi = Rect { x: 320, y: 200, width: 280, height: 24 }
+    scenario.settles = [SettleScript { token: tok("start") }, SettleScript { token: tok("selected"), changed_rects: [roi] }]
+    provide { std.sys.Clock.Test, DesktopReplay(scenario), NoKey } {
+        let req = DesktopLookRequest { target: editor(), roi: .Some(roi), zoom: .Some(3.0), max_size: .Some(560), include_image: true }
+        let image = desktop_look(req)?
+        assert image.width == 560 && image.height == 48 && image.roi == .Some(roi) && image.scale_x == .Some(2.0) && image.scale_y == .Some(2.0)
+        req.since_token = .Some(image.token.opaque.clone())
+        let same = desktop_look(req)?
+        assert same.unchanged && same.image_png_base64.is_none() && same.source_width == .Some(1280) && same.source_height == .Some(800)
+        let changed = desktop_look(req)?
+        assert changed.changed_rects == [roi] && changed.roi == .Some(roi) && changed.image_png_base64 != image.image_png_base64
+    }
+    let frame = DesktopFrame { token: tok("start"), width: 1280, height: 800, rgba: before }
+    let cache = GroundingCache {}
+    let answer = JournalBox { label: "selection", rect: .Some(NormBox { left: 0.25, top: 0.25, right: 0.3, bottom: 0.28 }), found: 1.0, confidence: 1.0 }
+    grounding_remember(mut cache, editor(), frame, "selection", JournalBox { confidence: 0.1, ..answer.clone() })
+    grounding_remember(mut cache, editor(), frame, "selection", answer)
+    assert cache.entries.len() == 1 && grounding_lookup(mut cache, editor(), frame, "selection") == .Some(answer.clone())
+    frame.rgba = move after
+    assert grounding_lookup(mut cache, editor(), frame, "selection").is_none()
+    grounding_remember(mut cache, editor(), frame, "selection", JournalBox { confidence: 0.1, ..answer.clone() })
+    assert grounding_lookup(mut cache, editor(), frame, "selection").is_none() && cache.entries.is_empty()
+}

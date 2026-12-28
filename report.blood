@@ -53,12 +53,12 @@ pub fn journal_report(records: Vec<JournalRecord>) -> JournalReport {
                 step_times.append_copy(step_ms)
                 count_stop(mut out, std.text.show(status).replace("RunStopStatus.", ""))
             }
-            .ScriptEnded { run_id, steps, decisions, decider_calls, cost_usd, elapsed_ms, ok, .. } => {
+            .ScriptEnded { run_id, steps, decisions, decider_calls, cost_usd, elapsed_ms, ok, error, .. } => {
                 if !active.contains(run_id) {
                     out.runs += 1
                     out.steps += steps.len()
                     step_times.push(elapsed_ms)
-                    count_stop(mut out, if ok { "Done" } else { "ScriptError" })
+                    count_stop(mut out, if ok { "Done" } else if error == .Some("Cancelled") { "Cancelled" } else { "ScriptError" })
                 }
                 for d in decisions {
                     count_decision(mut out, d.model, d.input_tokens, d.cost_usd)

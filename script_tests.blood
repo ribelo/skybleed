@@ -256,7 +256,7 @@ test "desktop_eval: the journal tells when a script began and ended, and the las
         let events = [r.event.clone() for r in read_journal("/j")?]
         assert events == [
             .ScriptStarted { run_id: ok.run_id.clone(), name: "<eval>", target_id: "editor", code_bytes: 16, timestamp_ms: 0 },
-            .ScriptEnded { run_id: ok.run_id, name: "<eval>", ok: true, host_calls: 1, decider_calls: 0, cost_usd: 0.0, elapsed_ms: 0, timestamp_ms: 0 },
+            .ScriptEnded { steps: [PlanStep { action: .Key { key: "a" }, width: 32, height: 16 }], run_id: ok.run_id, name: "<eval>", ok: true, host_calls: 1, decider_calls: 0, cost_usd: 0.0, elapsed_ms: 0, timestamp_ms: 0 },
             .ScriptStarted { run_id: bad.run_id.clone(), name: "b.ts", target_id: "editor", code_bytes: 9, timestamp_ms: 0 },
             .ScriptEnded {
                 run_id: bad.run_id, name: "b.ts", ok: false, host_calls: 1, decider_calls: 1, cost_usd: 0.0, elapsed_ms: 0, error: bad.error,

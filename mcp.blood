@@ -480,7 +480,7 @@ priv struct McpConnection {
     session: mcp.Session
     writer: mcp.stdio.Runner
     active: Option<mcp.CallId> = .None
-    queued: Vec<mcp.CallId> = []
+    pending: Vec<mcp.CallId> = []
 }
 
 priv fn accept_line(mut conn: McpConnection, control: RunControl, line: [u8]) -> Option<mcp.Tool.Call> {
@@ -489,8 +489,8 @@ priv fn accept_line(mut conn: McpConnection, control: RunControl, line: [u8]) ->
     match move event {
         .Cancelled { call: .Some(id), .. } => {
             if conn.active == .Some(id) { let _ = control.cancel() }
-            for i in 0..conn.queued.len() {
-                if conn.queued[i] == id { let _ = conn.queued.try_remove(i); break }
+            for i in 0..conn.pending.len() {
+                if conn.pending[i] == id { let _ = conn.pending.try_remove(i); break }
             }
         }
         .CallTool(call) => {
@@ -508,7 +508,7 @@ priv fn accept_line(mut conn: McpConnection, control: RunControl, line: [u8]) ->
                     conn.active = .Some(call.id)
                     let _ = control.begin_run()
                 }
-                conn.queued.push(call.id)
+                conn.pending.push(call.id)
                 return .Some(call.clone())
             }
         }
@@ -535,7 +535,7 @@ priv fn close_reader(move reader: McpReader) {
 }
 
 priv fn read_calls(reader: McpReader) needs { std.sys.Stdio } fails { mcp.stdio.Error } {
-    let input = LineInput { limit: reader.limit }
+    let input = line_input(reader.limit)?
     while read_line(mut input)? is .Some(line) {
         let (call, open) = reader.shared.with_mutex { mut c =>
             let call = accept_line(mut c, reader.control, line)
@@ -547,36 +547,49 @@ priv fn read_calls(reader: McpReader) needs { std.sys.Stdio } fails { mcp.stdio.
 }
 
 
+priv fn publish_progress(shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, control: RunControl, gen: u64, id: mcp.CallId,
+    index: u64, total: u64, message: str) needs { std.sys.Stdio }
+{
+    shared.with_mutex { mut c =>
+        if control.is_cancelled(gen) { return }
+        if c.session.notify_progress(id, mcp.Progress {
+            progress: index.to_f64(), total: .Some(total.to_f64()), message: .Some(message.clone()),
+        }) {
+            if !(c.writer.flush(mut c.session) ?? false) { let _ = control.cancel(.Some(gen)) }
+        }
+    }
+}
+
 priv fn serve_call(mut cache: GroundingCache, setup: McpSetup, shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, control: RunControl, call: mcp.Tool.Call)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
 {
-    let gen = shared.with_mutex { mut c =>
-        if !c.queued.contains(call.id) { return 0u64 }
-        let _ = c.queued.try_remove(0)
-        if !(call.name is "desktop_run" | "desktop_eval" | "desktop_replay") { return 0u64 }
-        if c.active == .Some(call.id) { return control.generation() }
+    let generation: Option<u64> = shared.with_mutex { mut c =>
+        if !c.pending.contains(call.id) {
+            if c.active == .Some(call.id) {
+                control.end_run(control.generation())
+                c.active = .None
+            }
+            return .None
+        }
+        if !(call.name is "desktop_run" | "desktop_eval" | "desktop_replay") { return .Some(0u64) }
+        if c.active == .Some(call.id) { return .Some(control.generation()) }
         c.active = .Some(call.id)
-        control.begin_run()
+        .Some(control.begin_run())
     }
+    let .Some(gen) = generation else { return }
     let result = if gen == 0 {
-        if call.name is "desktop_run" | "desktop_eval" | "desktop_replay" { return }
         run_mcp_tool(mut cache, setup, call.name, call.arguments_raw, { _, _, _ => () })
     } else {
         provide { ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
             run_mcp_tool(mut cache, setup, call.name, call.arguments_raw, { index, total, message =>
-                if control.is_cancelled(gen) { return }
-                shared.with_mutex { mut c =>
-                    if c.session.notify_progress(call.id, mcp.Progress {
-                        progress: index.to_f64(), total: .Some(total.to_f64()), message: .Some(message.clone()),
-                    }) {
-                        if !(c.writer.flush(mut c.session) ?? false) { let _ = control.cancel(.Some(gen)) }
-                    }
-                }
+                publish_progress(shared, control, gen, call.id, index, total, message)
             })
         }
     }
     shared.with_mutex { mut c =>
         if gen != 0 { control.end_run(gen); c.active = .None }
+        let .Some(at) = c.pending.find_index(|id| id == call.id) else { return }
+        let _ = c.pending.try_remove(at)
         let _ = c.session.reply_tool(call.id, move result)
         if (try c.writer.flush(mut c.session)) is .Err(e) { std.sys.Stdio.eprintln(e.message) }
     }

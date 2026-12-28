@@ -118,22 +118,40 @@ priv fn bind_step(step: PlanStep, values: Map<str, str>, compile: bool) -> PlanS
     if step.action is .Drag { to_referent, to_x, to_y, button, steps } {
         bound.action = .Drag { to_referent: slot_text(to_referent, values, compile), to_x, to_y, button: button.clone(), steps }
     }
+    if step.action is .WaitReady { timeout_ms, quiet_ms, check: .Some(c) } {
+        bound.action = .WaitReady { timeout_ms, quiet_ms, check: .Some(slot_text(c, values, compile)) }
+    }
     if bound != step { bound.after_hash = .None }
     bound
 }
 
-pub fn compile_plan(records: Vec<JournalRecord>, bindings: Map<str, str>) -> CompiledPlan fails { ReflexError } {
+pub fn compile_plan(records: Vec<JournalRecord>, bindings: Map<str, str>, run_id: Option<str> = .None) -> CompiledPlan fails { ReflexError } {
     let plan = CompiledPlan {}
     for (name, value) in bindings.entries() {
         if value.is_empty() { fail invalid("slot '$name' has no literal to replace") }
         plan.slots.push(name.clone())
     }
-    for r in records {
-        if r.event is .RunStopped { steps, .. } | .ScriptEnded { steps, .. } {
-            for step in steps {
-                if step.action is .Type { redact: true, .. } { fail invalid("cannot replay redacted input") }
-                plan.steps.push(bind_step(step, bindings, true))
+    // Pinned scripts share their enclosing run id and are not separate runs.
+    let active: Set<str> = Set.new()
+    let selected: Option<u64> = .None
+    for i in 0..records.len() {
+        match records[i].event {
+            .RunStarted { run_id: id, .. } => { let _ = active.insert(id.clone()) }
+            .RunStopped { run_id: id, status, .. } => {
+                let _ = active.remove(id)
+                if status == .Done && (run_id.is_none() || run_id == .Some(id.clone())) { selected = .Some(i) }
             }
+            .ScriptEnded { run_id: id, ok: true, .. } if !active.contains(id) => {
+                if run_id.is_none() || run_id == .Some(id.clone()) { selected = .Some(i) }
+            }
+            _ => ()
+        }
+    }
+    let .Some(at) = selected else { fail invalid("no matching clean completed run in journal") }
+    if records[at].event is .RunStopped { steps, .. } | .ScriptEnded { steps, .. } {
+        for step in steps {
+            if step.action is .Type { redact: true, .. } { fail invalid("cannot replay redacted input") }
+            plan.steps.push(bind_step(step, bindings, true))
         }
     }
     if plan.steps.is_empty() { fail invalid("journal contains no recorded actions") }
@@ -156,6 +174,14 @@ priv fn check_box(b: NormBox) fails { ReflexError } {
     }
 }
 
+priv fn projected_action(p: PlanStep, w: u32, h: u32) -> Action {
+    if p.action is .Drag { button, steps, to_referent, .. } && p.to is .Some(dest) && to_referent.is_empty() {
+        let aim = plan_aim(dest, w, h)
+        return .Drag { button: button.clone(), steps, to_x: .Some(aim.x), to_y: .Some(aim.y) }
+    }
+    p.action.clone()
+}
+
 pub fn desktop_replay(a: DesktopReplayRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
@@ -171,14 +197,10 @@ pub fn desktop_replay(a: DesktopReplayRequest, secrets: Option<Vec<str>> = .None
         if p.to is .Some(b) { check_box(b)? }
         if p.action is .Script { .. } { fail invalid("plans require concrete inputs, not scripts") }
         if p.action is .Drag { .. } && p.to.is_none() { fail invalid("missing drag destination") }
-        let action: Action = match p.action {
-            .WaitReady { timeout_ms, quiet_ms, .. } => .WaitReady { timeout_ms, quiet_ms }
-            .Drag { button, steps: count, .. } => .Drag { button: button.clone(), steps: count, to_x: .Some(0.0), to_y: .Some(0.0) }
-            _ => p.action.clone()
-        }
+        let action = projected_action(p, std.num.max(1, p.width), std.num.max(1, p.height))
         // Validation only. Run.aim always uses the current capture, not this placeholder.
         let at: Option<DirectPoint> = if p.rect.is_some() { .Some(DirectPoint { x: 0.0, y: 0.0, token: FrameToken { opaque: "project" } }) } else { .None }
-        steps.push(ReflexStep { step_id: p.step_id.clone(), action, at, ignore_rects: p.ignore_rects.clone() })
+        steps.push(ReflexStep { step_id: p.step_id.clone(), referent: p.referent.clone(), action, at, ignore_rects: p.ignore_rects.clone() })
         bound.push(move p)
     }
     check_steps(steps)?
@@ -224,7 +246,14 @@ pub fn plan_script(plan: CompiledPlan) -> str fails { ReflexError } {
             }
         }
         let timeout = match s.action { .Wait { timeout_ms } | .WaitReady { timeout_ms, .. } => timeout_ms, _ => 2500 }
-        source.push("desktop.settle({timeout_ms: $timeout, ignore: ${std.json.encode(s.ignore_rects)}});\n")
+        let quiet = if s.action is .WaitReady { quiet_ms, .. } { "quiet_ms: $quiet_ms, " } else { "" }
+        source.push("desktop.settle({${quiet}timeout_ms: $timeout, ignore: ${std.json.encode(s.ignore_rects)}});\n")
+        if s.action is .WaitReady { check: .Some(c), .. } {
+            source.push("if (!d1.yes(${script_text(c, plan.slots)})) throw new Error('not ready');\n")
+        }
+        if s.expect is .Some(e) {
+            source.push("if (!d1.yes(${script_text(e, plan.slots)})) throw new Error('expect failed');\n")
+        }
     }
     source
 }

@@ -588,3 +588,29 @@ test "speed: Argos key wire format carries action separately from modifiers" {
     }
     assert std.json.encode(wire_batch_key("a", ["Ctrl"], .None, .None)).contains(r#""action":"tap""#)
 }
+
+test "R2 argos partial path releases its button and preceding modifier at the committed position" {
+    let begun = BatchApplyOutcome.Applied { applied: 3, total: 3, seq: 10 }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], batches: [begun, .HumanLocked] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        let stroke = DesktopEvent.Path { points: [Pt { x: 70.0, y: 65.0 }, Pt { x: 8.0, y: 5.0 }] }
+        assert Desktop.act(win7(), basis, [.Hold { key: .Some("Ctrl") }, stroke], .None)? is .Locked { .. }
+        let calls = ArgosSpy.take_calls()
+        assert calls.len() == 5 && calls[3].contains("Up") && calls[3].contains("66.0") && calls[4].contains("Ctrl") && calls[4].contains("up")
+    }
+}
+
+test "R2 argos bare token and coordinate-free buttons use window center then latest pointer" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos, NoKey } {
+        let basis = Desktop.capture(win7(), true)?.token
+        let r = desktop_look(DesktopLookRequest { target: TargetId { value: "7" }, since_token: .Some(basis.opaque.clone()) })?
+        assert r.unchanged && r.width == 100
+        ArgosSpy.take_calls()
+        let _ = Desktop.act(win7(), basis, [.Hold { button: .Some("left") }], .None)?
+        let _ = Desktop.act(win7(), basis, [.Move { x: 41.0, y: 31.0 }], .None)?
+        let _ = Desktop.act(win7(), basis, [.Release { button: .Some("left") }], .None)?
+        let calls = ArgosSpy.take_calls()
+        assert calls[0].contains("46.0") && calls[0].contains("48.0")
+        assert calls[2].contains("37.0") && calls[2].contains("29.0")
+    }
+}

@@ -330,25 +330,15 @@ pub fn desktop_eval(req: DesktopEvalRequest) -> DesktopEvalResult
         fail .InvalidInput { detail: "the args of the script are no JSON: ${bad.format()}" }
     }
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
-    run_script("eval-$wall_ns", req, .None)?.result.clone()
+    let recorded: Vec<PlanStep> = []
+    journaled_script(mut recorded, .None, "eval-$wall_ns", req, .None)?.result.clone()
 }
 
 /// [[desktop_eval]] as a part of the run `run_id`, on a target that shows `seen` now if that is known.
 priv fn run_script(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
-    fails { ReflexError }
+    needs { Desktop, Decider, std.sys.Clock }
 {
-    if req.code.trim().is_empty() {
-        fail .InvalidInput { detail: "the script is empty" }
-    }
-    if req.code.len() > req.limits.max_source_bytes {
-        fail .InvalidInput { detail: "the script has ${req.code.len()} bytes, more than ${req.limits.max_source_bytes}" }
-    }
     let started_ms = monotonic_ms()
-    note_script(req, .ScriptStarted {
-        run_id: run_id.clone(), name: req.name.clone(), target_id: if req.target is .Some(t) { t.value.clone() } else { "" },
-        code_bytes: req.code.len(), timestamp_ms: wall_ms(),
-    })?
     let start = ScriptRun { req: req.clone(), target: req.target.clone() }
     if seen is .Some(frame) { start.show(frame.clone()) }
     let held = std.sync.Shared.new_mutex(move start)
@@ -358,11 +348,6 @@ priv fn run_script(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFra
     let ended = held.with_mutex(|mut s: ScriptRun| -> ScriptOutcome { s.outcome(run_id, outcome) })
     std.sync.Shared.release_mutex(move held)
     ended.result.elapsed_ms = monotonic_ms().saturating_sub(started_ms)
-    note_script(req, .ScriptEnded {
-        run_id: run_id.clone(), name: req.name.clone(), ok: ended.result.ok, host_calls: ended.result.host_calls,
-        decider_calls: ended.result.decider_calls, cost_usd: ended.result.total_cost_usd, elapsed_ms: ended.result.elapsed_ms,
-        error: ended.result.error.clone(), timestamp_ms: wall_ms(),
-    })?
     ended
 }
 
@@ -404,12 +389,6 @@ priv fn ScriptRun.outcome(mut s: ScriptRun, run_id: str, ended: ps.Outcome) -> S
             last_frame_png_base64: png,
         },
         status,
-    }
-}
-
-priv fn note_script(req: DesktopEvalRequest, event: JournalEvent) needs { std.sys.Fs } fails { ReflexError } {
-    if req.journal_path is .Some(path) {
-        let _ = append_journal(path, event) catch { e => fail .Journal { err: e } }
     }
 }
 
@@ -597,6 +576,7 @@ priv fn ScriptRun.act(mut s: ScriptRun, asked: Vec<DesktopEvent>, guard: InputGu
     }
     let applied = applied_of(outcome)
     record_holds(mut s.holds, target, basis, events, applied)
+    let _ = interrupted_stroke(mut s.holds, events, outcome)
     s.events_applied += applied
     s.current = false
     if applied > 0 && s.look is .Some(_) {

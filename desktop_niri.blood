@@ -64,6 +64,17 @@ pub layer DesktopNiri(): Desktop needs { NiriTransport, std.sys.Clock } {
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
         fails { DesktopError }
     {
+        // Unguarded releases belong to the virtual devices, not a window.
+        // Do not refocus, re-resolve a vanished target or move the pointer.
+        if guard is .None && !events.is_empty() && !events.any(|e| !(e is .Release { .. })) {
+            check_holds(events)?
+            let ups: Vec<DesktopEvent> = []
+            for e in events {
+                if e is .Release { key, button, .. } { ups.push(.Release { key: key.clone(), button: button.clone() }) }
+            }
+            NiriTransport.send_events("", 1, 1, ups) catch { e => fail niri_failed(e) }
+            return .Applied { applied: ups.len(), now: basis.clone(), proof: .Unchecked }
+        }
         let place = place_of_target(target)?
         let seq = shot_seq(place.key, basis)?
         check_paths(events)?

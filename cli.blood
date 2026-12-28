@@ -19,7 +19,7 @@ pub fn cli_usage() -> str {
       types
       handoff [SESSION] [--target ID] --reason TEXT
       conformance [SESSION] [--target ID]
-      plan compile --journal FILE [--slot name=value]... [--format json|ts] [--out FILE]
+      plan compile --journal FILE [--run-id ID] [--slot name=value]... [--format json|ts] [--out FILE]
       replay [SESSION] --plan FILE [--slot name=value]... [--target ID] [--allow-d1] [--journal FILE]
       report --journal FILE [--json]
       journal --path FILE
@@ -135,7 +135,7 @@ pub enum CliCommand {
     Targets { backend: BackendChoice }
     Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier,
         roi: Option<Rect> = .None, zoom: Option<f64> = .None, max_size: Option<u32> = .None, since_token: Option<str> = .None }
-    Compile { journal: str, slots: Map<str, str>, format: str, out: Option<str> }
+    Compile { journal: str, run_id: Option<str>, slots: Map<str, str>, format: str, out: Option<str> }
     Replay { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, path: str, slots: Map<str, str>, allow_d1: bool, journal: Option<str>, model: ModelTier }
     Report { journal: str, json: bool }
     Run {
@@ -215,7 +215,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             if words != ["compile"] { fail invalid("expected plan compile") }
             let format = options.remove("--format") ?? "json"
             if !(format is "json" | "ts") { fail invalid("--format must be json or ts") }
-            .Compile { journal: required(mut options, "--journal")?, format, out: options.remove("--out"), slots: take_slots(mut options)? }
+            .Compile { run_id: options.remove("--run-id"), journal: required(mut options, "--journal")?, format, out: options.remove("--out"), slots: take_slots(mut options)? }
         }
         "report" => .Report { journal: required(mut options, "--journal")?, json: options.remove("--json").is_some() }
         "replay" => .Replay {
@@ -386,7 +386,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 }
                 ""
             }
-            "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
+            "--run-id" | "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
             | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
             | "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
@@ -857,9 +857,9 @@ priv fn offline_output(command: CliCommand) -> str needs { std.sys.Fs } fails { 
             let r = journal_report(records)
             if json { "${std.json.encode(r)}\n" } else { report_text(r) }
         }
-        .Compile { journal, slots, format, out } => {
+        .Compile { journal, run_id, slots, format, out } => {
             let records = read_journal(journal) catch { e => fail .Journal { err: e } }
-            let plan = compile_plan(records, slots)?
+            let plan = compile_plan(records, slots, run_id)?
             let text = if format == "ts" { plan_script(plan)? } else { "${std.json.encode(plan)}\n" }
             if out is .Some(path) {
                 std.sys.write_text(path, text) catch { e => fail invalid("cannot write '$path': ${e.kind.message()}") }

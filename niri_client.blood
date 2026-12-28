@@ -131,6 +131,7 @@ priv enum LinkEvent {
 /// A Wayland connection with a virtual keyboard, and the file into which outputs are captured.
 pub linear struct NiriLink {
     priv held_mods: u32 = 0
+    priv held_buttons: Map<u32, u32> = Map.new()
     priv niri_socket: str
     priv sock: std.os.Fd
     priv poller: std.sys.Poller
@@ -1061,18 +1062,26 @@ priv fn NiriLink.send_input(mut l: NiriLink, name: str, width: u32, height: u32,
         fail .Protocol { detail: "input for a frame of ${width}x$height" }
     }
     let parts = device_moves(events)?
-    let at = l.begin(name)?
-    let (pointer, keyboard) = (l.pointer_on(at)?, l.keyboard)
+    let pointer = if name.is_empty() && !events.any(|e| !(e is .Release { .. })) {
+        0u32
+    } else {
+        let at = l.begin(name)?
+        l.pointer_on(at)?
+    }
+    let keyboard = l.keyboard
     for part in parts {
         std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns })
         let time = monotonic_ms().to_u32()
         for step in part.moves {
-            if step is .Key { code, pressed } {
-                let bit = modifier_bit(code)
-                if pressed { l.held_mods |= bit } else { l.held_mods = l.held_mods & (std.u32.MAX - bit) }
+            let device = pointer
+            if step is .Button { code, pressed } {
+                if pressed { l.held_buttons.insert(code, pointer) }
+                else { device = l.held_buttons.remove(code) ?? pointer }
+                if device == 0 { continue }
             }
+            if step is .Key { code, pressed } { l.held_mods = held_mask(l.held_mods, code, pressed) }
             let actual = if step is .Mods { mask } { DeviceMove.Mods { mask: mask | l.held_mods } } else { step }
-            l.put() { mut w => try actual.encode(mut w, pointer, keyboard, time, width, height) }?
+            l.put() { mut w => try actual.encode(mut w, device, keyboard, time, width, height) }?
         }
         l.flush()?
     }
@@ -1137,4 +1146,9 @@ priv fn DeviceMove.encode(step: DeviceMove, mut w: bwl.WireWriter, pointer: u32,
 /// The position of a virtual pointer that stands for the coordinate `v`, one of `extent`.
 priv fn pointer_part(v: f64, extent: u32) -> u32 {
     std.num.clamp(std.f64.round(v * POINTER_PARTS.to_f64()).to_i64(), 0, extent.to_i64() - 1).to_u32()
+}
+
+priv fn held_mask(mask: u32, code: u32, pressed: bool) -> u32 {
+    let bit = modifier_bit(code)
+    if pressed { mask | bit } else { mask & (std.u32.MAX - bit) }
 }

@@ -25,7 +25,7 @@ priv fn test_bleed_shot() -> BleedShot {
 
 priv fn test_bleed_stale() -> Vec<BleedRect> { [BleedRect { x: 0, y: 0, w: 1, h: 1 }, BleedRect { x: 1, y: 0, w: 1, h: 1 }] }
 
-priv fn serve_test_bleed(listener: std.os.Fd) -> TestBleedLog
+priv fn serve_test_bleed(listener: std.os.Fd, cancel: () -> bool) -> TestBleedLog
     needs { std.sys.Net, std.sys.Unix, bwl.ScmSys } fails { std.sys.IoError, std.os.Errno, std.json.Bad }
 {
     let log = TestBleedLog {}
@@ -65,6 +65,13 @@ priv fn serve_test_bleed(listener: std.os.Fd) -> TestBleedLog
             "input_batch" => {
                 let batch = std.json.decode<TestBleedBatch>(raw)?.params
                 assert batch.world_id == 2 && batch.guard_win_id == 7 && batch.target_win_id == 7
+                if batch.steps.any(|step| step is .Pause { .. }) && cancel() {
+                    log.batches.push(batch.clone())
+                    let release = std.bytes.Bytes.new()
+                    while std.sys.Net.recv_upto(peer, mut release, 4096)? != 0 {}
+                    log.batches.push(std.json.decode<TestBleedBatch>(release.to_str() ?? "")?.params.clone())
+                    continue
+                }
                 let answer = BleedApplied { applied: batch.steps.len().to_u32(), aborted: false, damage_seq: seq }
                 log.batches.push(batch)
                 match log.batches.len() {
@@ -150,7 +157,7 @@ test "bleed: Desktop conformance via SCM_RIGHTS, batch guards, partial stale and
         let control = std.sync.Shared.new_atomic<u64>(0)
         defer control.release_atomic()
         let log = scope {
-            let server = fork { serve_test_bleed(listener) catch {
+            let server = fork { serve_test_bleed(listener, { => false }) catch {
                 std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
                 std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
                 e => fail DesktopError.Protocol { detail: e.format() }
@@ -330,4 +337,59 @@ test "M2 Bleed holds and releases within an input batch" {
         .PointerButton { world_id: 2, button: 273, pressed: true }, .PointerButton { world_id: 2, button: 273, pressed: false },
         .Key { world_id: 2, keycode: 42, pressed: false }]
     assert plan.ends == [1, 3, 4, 5]
+}
+
+test "R2 bleed rejects cross-call holds and emits only the button spanning the cancelled pause" {
+    assert (try bleed_plan(2, [.Hold { key: .Some("Ctrl") }])) is .Err(.Unsupported { .. })
+    assert (try bleed_plan(2, [.Hold { button: .Some("left") }, .Release { button: .Some("right") }])) is .Err(.Unsupported { .. })
+    let path = DesktopEvent.Path { button: "right", points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 10.0, y: 5.0 }] }
+    let drag = DesktopEvent.Drag { button: "right", x1: 1.0, y1: 2.0, x2: 10.0, y2: 5.0, steps: 4 }
+    for event in [path, drag] {
+        let plan = bleed_plan(2, [event.clone()])?
+        let batch = BleedBatch { world_id: 2, steps: plan.steps, expect_seq: .Some(1), guard_win_id: 7, target_win_id: 7 }
+        let (up, names) = gesture_release(batch)
+        assert names == ["right"] && up.expect_seq.is_none()
+        assert up.steps == [.PointerButton { world_id: 2, button: 273, pressed: false }]
+    }
+}
+
+@timeout(ms: 20000)
+test "R2 AF_UNIX bleed mid-pause cancellation sends an up before EOF and returns partial handback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, NoKey } {
+        let dir = std.r#test.TempDir.with_prefix("bleed-pause")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ctl")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let requests = std.sync.Channel.new<BleedRequest>(1)
+        defer requests.close_drain({ move item => discard_bleed_request(move item) })
+        let control = RunControl.new()
+        defer control.close()
+        let gen = control.begin_run()
+        let state = control.state.share()
+        defer state.release_atomic()
+        let log = scope {
+            let server = fork { serve_test_bleed(listener, { => let stop = RunControl { state: state.share() }; defer stop.close(); stop.cancel(.Some(gen)) }) catch {
+                std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
+                std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
+                e => fail DesktopError.Protocol { detail: e.format() }
+            } }
+            let worker = fork { serve_bleed_requests(requests, state) }
+            let stroke = ReflexStep { action: .Path { points: [Pt { x: 0.0, y: 0.0 }, Pt { x: 1.0, y: 0.0 }], duration_ms: 1000 } }
+            let result = provide { BleedTransportLive(requests), Desktop.Bleed(path), ControlledDesktop(control.state, gen) } {
+                try desktop_run(DesktopRunRequest { target: TargetId { value: "7" }, steps: [stroke] })
+            }
+            requests.close()
+            worker.join_ok()
+            match move (try std.sys.Unix.connect(path)) {
+                .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                .Err(_) => assert false
+            }
+            let seen = server.join()?
+            let r = result?
+            assert r.status == .Cancelled && r.input_committed == .Partial && r.released_holds == ["left"]
+            seen
+        }
+        assert log.batches.len() == 2 && log.batches[1].steps == [.PointerButton { world_id: 2, button: 272, pressed: false }]
+    }
 }

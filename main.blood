@@ -218,7 +218,7 @@ priv fn run_bleed_command(path: str, command: CliCommand, rects: Vec<Rect>, secr
 priv fn stream_steps(req: DesktopRunRequest, secrets: Option<Vec<str>>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
 {
-    let input = LineInput {}
+    let input = line_input(16_777_216) catch { e => return report_failure(invalid(e.message)) }
     let status: u8 = 0
     loop {
         let line = read_line(mut input) catch { e => return report_failure(invalid(e.message)) }
@@ -247,28 +247,32 @@ priv struct StreamError { error: str }
 priv struct LineInput {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
     offset: u64 = 0
-    limit: u64 = 16_777_216
+    framer: mcp.LineFramer
+}
+
+priv fn line_input(limit: u64) -> LineInput fails { mcp.stdio.Error } {
+    let framer = mcp.LineFramer.new(limit) catch { e => fail mcp.stdio.Error { kind: .InvalidConfig, message: e.message.clone() } }
+    LineInput { framer }
 }
 
 priv fn read_line(mut input: LineInput) -> Option<std.bytes.Bytes>
     needs { std.sys.Stdio } fails { mcp.stdio.Error }
 {
     let out = std.bytes.Bytes.new()
-    let framer = mcp.LineFramer.new(input.limit) catch { e => fail mcp.stdio.Error { kind: .InvalidConfig, message: e.message.clone() } }
     loop {
         if input.offset == input.buf.len() {
             input.buf.clear()
             input.offset = 0
             let count = std.sys.Stdio.read_in(mut input.buf) catch { e => fail mcp.stdio.Error { kind: .Io, message: e.kind.message() } }
             if count == 0 {
-                return match framer.finish_into(mut out) {
+                return match input.framer.finish_into(mut out) {
                     .Empty => .None
                     .TooLong => .Some(std.bytes.Bytes.new())
                     .Line => .Some(move out)
                 }
             }
         }
-        match framer.feed(input.buf.view_of()[input.offset..input.buf.len()], mut out) {
+        match input.framer.feed(input.buf.view_of()[input.offset..input.buf.len()], mut out) {
             .NeedMore => input.offset = input.buf.len()
             .TooLong { consumed } => { input.offset += consumed; return .Some(std.bytes.Bytes.new()) }
             .Line { consumed } => { input.offset += consumed; return .Some(move out) }

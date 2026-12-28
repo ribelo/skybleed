@@ -189,14 +189,37 @@ priv fn controlled_stroke(state: std.sync.Shared<std.sync.Atomic<u64>>, gen: u64
             left -= slice
         }
         let events: Vec<DesktopEvent> = [.Move { x: points[i].x, y: points[i].y }]
-        let sent = Desktop.act(target, token, events, .None)?
+        let sent = Desktop.act(target, token, events, .None) catch {
+            DesktopError.NotFound { detail } => .TargetLost { applied: 0, why: detail.clone() }
+            DesktopError.Cancelled { .. } => {
+                release_holds(mut holds)?
+                fail .Cancelled { released: holds.released.clone() }
+            }
+            e => fail e
+        }
         let .Applied { now: latest, applied: 1, .. } = sent else {
             release_holds(mut holds)?
-            return sent
+            return match sent {
+                .Stale { changed, now, .. } => .Stale { applied: 1, changed: changed.clone(), now: now.clone() }
+                .TargetLost { why, .. } => .TargetLost { applied: 1, why: why.clone() }
+                .Locked { reason, .. } => .Locked { applied: 1, reason: reason.clone() }
+                .Applied { .. } => .TargetLost { applied: 1, why: "stroke move was not applied" }
+            }
         }
         record_holds(mut holds, target, token, events, 1)
         token = latest.clone()
     }
     release_holds(mut holds)?
     .Applied { applied: 1, proof, now: token }
+}
+
+/// A started, interrupted single stroke has already lifted its button.
+priv fn interrupted_stroke(mut holds: Holds, events: Vec<DesktopEvent>, outcome: InputOutcome) -> bool {
+    if events.len() == 1 && !(outcome is .Applied { .. }) && applied_of(outcome) == 1 {
+        if events[0] is .Path { button, .. } | .Drag { button, .. } {
+            holds.released.push(button.clone())
+            return true
+        }
+    }
+    false
 }

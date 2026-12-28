@@ -329,27 +329,21 @@ pub fn desktop_look(req: DesktopLookRequest) -> DesktopLookResult
         // Polling desktops mint a fresh token even for byte-identical frames.
         unchanged = delta.changed_rects.is_empty() && !delta.damage_overflow && (delta.token.opaque == token || Desktop.caps().damage == .Polling)
         changed_rects = delta.changed_rects.clone()
-        if unchanged && req.ask.is_empty() {
+        if unchanged && req.ask.is_empty() && Desktop.caps().capture == .WindowBuffer {
             let targets = Desktop.targets() catch { e => fail .Desktop { err: e } }
             for t in targets {
-                if t.id != req.target { continue }
-                let (_, w, h) = look_geometry(t.width, t.height, req)?
-                return DesktopLookResult {
-                    target: req.target.clone(), token: delta.token.clone(), width: w, height: h, unchanged: true,
-                    tile_hash: "", latency_ms: monotonic_ms().saturating_sub(started_ms),
-                }
+                if t.id != req.target && t.id.value != "win:${req.target.value}" { continue }
+                return look_result(req, delta.token, t.width, t.height, started_ms, true, [])?
             }
             fail .Desktop { err: .NotFound { detail: "target disappeared" } }
         }
     }
-    let frame = look_pixels(capture_frame(req.target, req.include_popups)?, req)?
-    let result = DesktopLookResult {
-        target: req.target.clone(),
-        token: frame.token.clone(),
-        width: frame.width,
-        height: frame.height,
-        tile_hash: masked_tile_hash(frame, []), unchanged, changed_rects,
-    }
+    // Output capture pixels are not window layout units, even without scaling.
+    let source = capture_frame(req.target, req.include_popups)?
+    let result = look_result(req, source.token, source.width, source.height, started_ms, unchanged, changed_rects)?
+    if unchanged && req.ask.is_empty() { return result }
+    let frame = look_pixels(move source, req)?
+    result.tile_hash = masked_tile_hash(frame, [])
     if req.include_image || !req.ask.is_empty() {
         let png = png_of(frame)?
         if req.include_image {
@@ -457,7 +451,11 @@ priv fn run_to_halt(mut cache: GroundingCache, req: DesktopRunRequest, sprint: O
         ReflexError.Desktop { err: .NotFound { detail } } => Halt { status: .TargetLost, reason: detail.clone() }
         e => fail run.explain(e)
     }
-    release_holds(mut run.holds) catch { e => fail .Desktop { err: e } }
+    if (try release_holds(mut run.holds)) is .Err(e) {
+        if halt.status == .Done { halt.status = .TargetLost }
+        halt.reason.push("; ")
+        halt.reason.push(error_text(.Desktop { err: e.clone() }))
+    }
     cache = std.mem.replace(mut run.cache, GroundingCache {})
     let total = if sprint is .Some(_) { run.summaries.len() } else { req.steps.len() }
     run.finish(req, total, halt) catch { e => fail run.explain(e) }
@@ -608,7 +606,10 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
     let what = describe_steps(req.steps, burst.start, burst.end)
 
     // A held modifier need not paint anything. Do not treat it as a dead click.
-    if (step.action is .Hold { .. } | .Release { .. }) && step.expect.is_none() && step.repeat.is_none() {
+    let holds_only = for i in burst.start..burst.end {
+        if !(req.steps[i].action is .Hold { .. } | .Release { .. }) { break false }
+    } else { true }
+    if holds_only && step.expect.is_none() && step.repeat.is_none() {
         run.at = burst.end
         return
     }
@@ -822,12 +823,16 @@ priv fn Run.settle(run: Run, req: DesktopRunRequest, now: FrameToken, quiet_ms: 
     fails { ReflexError }
 {
     let settled = Desktop.settle(req.target, now, quiet_ms, timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
+    run.note_settled(settled)?
+    settled
+}
+
+priv fn Run.note_settled(run: Run, settled: Settled) needs { std.sys.Clock, std.sys.Fs } fails { ReflexError } {
     run.note(.SettledObserved {
         run_id: run.run_id.clone(), step_index: run.at.to_u32(), quiet: settled.quiet, token: settled.token.clone(),
         changed_rects: settled.changed_rects.clone(), damage_overflow: settled.damage_overflow,
         ignored_updates: settled.ignored_updates, timestamp_ms: wall_ms(),
     })?
-    settled
 }
 
 /// Finds what the steps from the one at hand to `end` aim at, and applies their input to the target as it was then. When
@@ -857,7 +862,7 @@ priv fn Run.send(mut run: Run, req: DesktopRunRequest, end: u64, round: u32, ign
         // Keys and text for whatever has the focus miss nothing when the target changes.
         let guard: InputGuard = if rects.is_empty() && run.projected.is_some() { .WholeTarget } else if rects.is_empty() { .None } else { .Region { rects, ignore: ignore.clone() } }
         let outcome = run.apply(req, burst.basis, events, guard)?
-        let whole = run.credit(req, burst, applied_of(outcome))
+        let whole = if run.committed == .Partial && events.len() == 1 { burst.start } else { run.credit(req, burst, applied_of(outcome)) }
         if run.journal_path.is_some() {
             let (w, h) = run.frame_size()?
             // Keep the entire batch private when a form mixes ordinary and secret text.
@@ -893,7 +898,7 @@ priv fn Run.apply(mut run: Run, req: DesktopRunRequest, basis: FrameToken, event
     run.current = false
     let applied = applied_of(outcome)
     record_holds(mut run.holds, req.target, basis, events, applied)
-    run.committed = input_committed(applied, events.len())
+    run.committed = if interrupted_stroke(mut run.holds, events, outcome) { .Partial } else { input_committed(applied, events.len()) }
     run.events_applied += applied
     run.note(.InputAttempted {
         run_id: run.run_id.clone(), step_index: run.at.to_u32(), basis: basis.clone(), event_count: events.len(),
@@ -977,7 +982,7 @@ priv fn Run.verify(
     run.at = burst.end - 1
     let questions: Vec<NamedQuestion> = []
     if step.repeat is .Some(repeat) { questions.push(condition_question("until", repeat.until)) }
-    if step.action is .WaitReady { check: .Some(c), .. } { questions.push(condition_question("ready", c)) }
+    if step.action is .WaitReady { check: .Some(c), .. } { questions.push(readiness_question(c)) }
     if step.expect is .Some(expect) { questions.push(condition_question("postcond", expect)) }
     // The model reads the state before it looks at the pixels, so typed text is only in the question.
     if typed is .Some(text) && step.expect is .Some(_) {
@@ -1013,7 +1018,7 @@ priv fn Run.verify(
     if matches is .Some(p) && p < least {
         fail Halt { status: .NoEffect, reason: "the field does not show the text: $p" }
     }
-    if step.expect.is_some() && !run.recorded.is_empty() && !(step.action is .Script { .. }) {
+    if (step.expect.is_some() || step.action is .WaitReady { check: .Some(_), .. }) && !run.recorded.is_empty() && !(step.action is .Script { .. }) {
         let last = run.recorded.len() - 1
         let hash = run.tile_hash(step.ignore_rects)?
         run.recorded[last].after_hash = .Some(hash)
@@ -1842,7 +1847,7 @@ priv fn Run.seek(mut run: Run, req: DesktopRunRequest, sought: Vec<Sought>, star
     let missing: Vec<Sought> = []
     let .Some(snapshot) = run.frame else { fail invalid("cannot ground without a frame") }
     for q in sought {
-        if grounding_lookup(mut run.cache, req.target, snapshot, q.referent) is .Some(hit) && doubt(hit, req.thresholds).is_none() {
+        if grounding_lookup(mut run.cache, req.target, snapshot, q.referent, req.thresholds) is .Some(hit) {
             boxes.insert(q.name.clone(), hit.clone())
             run.cache_hits += 1
         } else { missing.push(q.clone()) }
@@ -2059,6 +2064,15 @@ priv fn describe_step(step: ReflexStep) -> str {
 }
 
 // Questions and answers. The words are those of the Phase 0 evaluation, which the thresholds rest on.
+
+priv fn readiness_question(condition: str) -> NamedQuestion {
+    NamedQuestion {
+        name: "ready", question: .Noul {
+            instructions: condition.clone(), true_criteria: .Some("The latest image clearly shows this condition, even if it was already true."),
+            false_criteria: .Some("The condition is absent or not visible in the latest image."),
+        },
+    }
+}
 
 priv fn condition_question(name: str, condition: str) -> NamedQuestion {
     NamedQuestion {
@@ -2440,11 +2454,10 @@ priv fn Spinner.local(mut s: Spinner, before: [u8], after: [u8], columns: u64) -
         if before[at..at + 32] == after[at..at + 32] { continue }
         changed = true
         if s.tiles.contains(i) { continue }
-        if s.tiles.len() == 2 { return false }
-        if !s.tiles.is_empty() {
-            let j = s.tiles[0]
-            let d = std.num.max(i, j) - std.num.min(i, j)
-            if d != columns && !(d == 1 && i / columns == j / columns) { return false }
+        // A rotating icon can straddle both seams of the tile grid.
+        for j in s.tiles {
+            if std.num.max(i, j) / columns - std.num.min(i, j) / columns > 1 { return false }
+            if std.num.max(i % columns, j % columns) - std.num.min(i % columns, j % columns) > 1 { return false }
         }
         s.tiles.push(i)
     }
@@ -2462,7 +2475,8 @@ priv fn Run.wait_ready(mut run: Run, req: DesktopRunRequest, timeout_ms: u64, qu
 {
     let step = req.steps[run.at].clone()
     run.check_time(req)?
-    let verify = check.is_some() || step.expect.is_some() || step.repeat.is_some()
+    // A replay verifies both predicates against its witness after settling.
+    let verify = run.projected.is_none() && (check.is_some() || step.expect.is_some() || step.repeat.is_some())
     if verify { run.check_calls(req)? }
     if !run.current { run.capture(req, step.ignore_rects)? }
     let .Some(first) = std.mem.replace(mut run.frame, .None) else { fail .Encode { detail: "missing readiness frame" } }
@@ -2472,32 +2486,44 @@ priv fn Run.wait_ready(mut run: Run, req: DesktopRunRequest, timeout_ms: u64, qu
     let spinner = Spinner {}
     let limit = std.num.min(timeout_ms, run.left_ms(req))
     let start = monotonic_ms()
-    let elapsed: u64 = 0
+    let prev_ms = start
     loop {
         run.check_time(req)?
+        let elapsed = prev_ms.saturating_sub(start)
         if elapsed >= limit { fail Halt { status: .BudgetExhausted, reason: "target not ready within $limit ms" } }
         let slice = std.num.min(10, limit - elapsed)
-        let settled = run.settle(req, token, slice, slice, step.ignore_rects)?
+        // Keep a late-paint deadline beyond the idle wait, within each poll.
+        let idle = std.num.min(quiet_ms, slice - 1)
+        let settled = Desktop.settle(req.target, token, idle, slice, step.ignore_rects) catch { e => fail .Desktop { err: e } }
         let frame = capture_frame(req.target, req.include_popups)?
         let current = tile_digests(frame, step.ignore_rects)
+        let spare = slice.saturating_sub(monotonic_ms().saturating_sub(prev_ms))
+        if spare > 0 { std.sys.Clock.sleep(std.time.Duration { ns: spare.to_i64() * 1_000_000 }) }
+        let now_ms = monotonic_ms()
+        let dt = now_ms.saturating_sub(prev_ms)
+        prev_ms = now_ms
         let same = previous.view_of() == current.view_of()
         let changed = !same || !settled.quiet || settled.damage_overflow || !settled.changed_rects.is_empty()
         if changed {
             spinner.still = 0
             let columns = (frame.width.to_u64() + 7) / 8
             if !spinner.local(previous, current, columns) { spinner = Spinner {} }
-            else { spinner.age += slice }
+            else { spinner.age += dt }
         } else {
-            spinner.still += slice
-            spinner.age += slice
+            spinner.still += dt
+            spinner.age += dt
         }
         grounding_damage(mut run.cache, req.target, settled.changed_rects)
         run.changed_rects = settled.changed_rects.clone()
         run.overflowed = settled.damage_overflow
         token = frame.token.clone()
         run.show(move frame)
-        elapsed = std.num.max(elapsed + slice, monotonic_ms().saturating_sub(start))
-        if spinner.still >= quiet_ms || (spinner.repeating && spinner.age >= quiet_ms) { break }
+        let ready = (!changed && spinner.still >= quiet_ms) || (quiet_ms > 0 && spinner.repeating && spinner.age >= quiet_ms)
+        if ready || now_ms.saturating_sub(start) >= limit {
+            run.note_settled(Settled { token: token.clone(), quiet: ready, ..settled.clone() })?
+            if !ready { fail Halt { status: .BudgetExhausted, reason: "target not ready within $limit ms" } }
+            break
+        }
         previous = move current
     }
     let what = describe_step(step)
@@ -2510,6 +2536,24 @@ priv fn Run.wait_ready(mut run: Run, req: DesktopRunRequest, timeout_ms: u64, qu
     if !verify { run.at += 1; return }
     let burst = Burst { start: run.at, end: run.at + 1, aims: [.None], basis }
     run.verify(req, burst, step, .None, png_of(first)?, what)?
+}
+
+priv fn look_result(req: DesktopLookRequest, token: FrameToken, w: u32, h: u32, started: u64, unchanged: bool, damage: Vec<Rect>) -> DesktopLookResult
+    needs { std.sys.Clock } fails { ReflexError }
+{
+    let (area, width, height) = look_geometry(w, h, req)?
+    let result = DesktopLookResult {
+        target: req.target.clone(), token: token.clone(), width, height, unchanged, changed_rects: damage.clone(),
+        tile_hash: "", latency_ms: monotonic_ms().saturating_sub(started),
+    }
+    if req.roi.is_some() || req.zoom.is_some() || req.max_size.is_some() {
+        result.roi = .Some(area)
+        result.source_width = .Some(w)
+        result.source_height = .Some(h)
+        result.scale_x = .Some(width.to_f64() / area.width.to_f64())
+        result.scale_y = .Some(height.to_f64() / area.height.to_f64())
+    }
+    result
 }
 
 /// Clip in target pixels; compute the final size once to avoid an intermediate enlarged frame.
@@ -2584,8 +2628,8 @@ priv fn digest_tile(frame: DesktopFrame, place: Rect, ignore_rects: Vec<Rect>, m
 }
 
 /// Replay uses the same apply, settlement, hold cleanup and handback as live runs.
-/// No natural-language check is sent on the fast path. Compare a verified trace's
-/// post-frame locally instead; a parameterized step can only require visible change.
+/// A matching post-frame is a local witness. A missing or mismatched one
+/// requires explicit model permission, never a second input.
 priv fn Run.play(mut run: Run, req: DesktopRunRequest, replay: Vec<PlanStep>)
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { Halt, ReflexError }
 {
@@ -2596,6 +2640,11 @@ priv fn Run.play(mut run: Run, req: DesktopRunRequest, replay: Vec<PlanStep>)
         run.projected = .Some(p.clone())
         if !run.current { run.capture(req, p.ignore_rects)? }
         let (w, h) = run.frame_size()?
+        live.steps[i].action = projected_action(p, w, h)
+        if p.rect.is_none() && !p.referent.is_empty() {
+            if req.budget.max_decider_calls == 0 { fail Halt { status: .TargetNotFound, reason: "plan requires grounding; enable allow_d1" } }
+            run.projected = .None
+        }
         if p.width != 0 && p.height != 0 && (w, h) != (p.width, p.height) {
             let sx = w.to_f64() / p.width.to_f64()
             let sy = h.to_f64() / p.height.to_f64()
@@ -2607,26 +2656,47 @@ priv fn Run.play(mut run: Run, req: DesktopRunRequest, replay: Vec<PlanStep>)
                 width: (r.width.to_f64() * sx).to_u32(), height: (r.height.to_f64() * sy).to_u32(),
             } for r in p.ignore_rects]
         }
+        // A postcondition is not evidence that input was never sent. Only
+        // retry the projected action on pre-input staleness or no change.
         try {
             run.take_burst(live, i + 1, 0)?
-            if p.expect.is_some() && p.after_hash is .Some(expected) && (p.width, p.height) == (w, h) && run.tile_hash(p.ignore_rects)? != expected {
-                run.at = i
-                fail Halt { status: .NoEffect, reason: "verified frame differs from the plan" }
-            }
         } catch {
             Halt { status, reason } => {
-                if req.budget.max_decider_calls == 0 || p.referent.is_empty() || !(status is .NoEffect | .StaleExhausted) || run.committed == .Partial {
+                let retry = status == .NoEffect || (status == .StaleExhausted && run.committed == .None)
+                if req.budget.max_decider_calls == 0 || p.referent.is_empty() || run.projected.is_none() || !retry || run.committed == .Partial {
                     fail Halt { status, reason: reason.clone() }
                 }
                 run.projected = .None
                 run.cache = GroundingCache {}
-                live.steps[i].referent = p.referent.clone()
                 live.steps[i].at = .None
-                live.steps[i].expect = p.expect.clone()
-                if p.action is .Drag { to_referent, .. } && !to_referent.is_empty() { live.steps[i].action = p.action.clone() }
                 run.take_burst(live, i + 1, 0)?
             }
             e => fail e
+        }
+        let questions: Vec<NamedQuestion> = []
+        if p.action is .WaitReady { check: .Some(c), .. } { questions.push(readiness_question(c)) }
+        if p.expect is .Some(expect) { questions.push(condition_question("postcond", expect)) }
+        if questions.is_empty() { continue }
+        let hash = run.tile_hash(live.steps[i].ignore_rects)?
+        if p.after_hash != .Some(hash.clone()) {
+            run.at = i
+            if req.budget.max_decider_calls == 0 {
+                fail Halt { status: .NoEffect, reason: "no matching verified frame for plan expectation" }
+            }
+            let reply = run.decide(req, DecideRequest {
+                model: req.default_model, state: "The current window after replaying the input.",
+                images: [run.encoded()?], questions: questions.clone(),
+            })?
+            let probability = 1.0
+            for q in questions { probability = std.num.min(probability, noul_answer(reply, q.name)?) }
+            run.note_decision(reply, [], .Some(probability), .None)?
+            if probability < req.thresholds.postcond_min { fail Halt { status: .NoEffect, reason: "plan expectation failed: $probability" } }
+            run.at = i + 1
+        }
+        if !run.recorded.is_empty() {
+            let last = run.recorded.len() - 1
+            run.recorded[last].expect = p.expect.clone()
+            run.recorded[last].after_hash = .Some(hash)
         }
     }
 }

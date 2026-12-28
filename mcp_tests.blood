@@ -368,3 +368,56 @@ test "speed: consecutive MCP runs share groundings and look reports exact output
         assert look.contains(r#""width":16,"height":8"#)
     }
 }
+
+test "R2 cancelled queued work neither executes nor replies and releases its generation" {
+    for line in [CONTROL_RUN, r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"desktop_look","arguments":{"target":"editor"}}}"#] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let control = RunControl.new()
+            defer control.close()
+            let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+            let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+            let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+            let _ = conn.session.take_outbound()
+            let .Some(call) = accept_line(mut conn, control, line) else { assert false; return }
+            let _ = accept_line(mut conn, control, CANCEL_RUN)
+            let shared = std.sync.Shared.new_mutex(move conn)
+            defer shared.release_mutex()
+            let cache = GroundingCache {}
+            serve_call(mut cache, McpSetup {}, shared, control, call)
+            assert shared.with_mutex(|mut c| c.active.is_none() && c.pending.is_empty())
+            assert control.state.with(|a| a.load(.Acquire)) % 4 == 0
+            assert calls_of("capture").is_empty() && calls_of("act").is_empty()
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
+    }
+}
+
+test "R2 oversized line cannot smuggle a suffix into the next call" {
+    provide { std.sys.Stdio.Capture } {
+        let input = line_input(5)?
+        std.sys.Stdio.Capture.feed_text("123456{}\nnext\n")
+        let .Some(bad) = read_line(mut input)? else { assert false; return }
+        assert bad.len() == 0
+        let .Some(good) = read_line(mut input)? else { assert false; return }
+        assert good.to_str()? == "next" && read_line(mut input)?.is_none()
+    }
+}
+
+test "R2 progress queued before a stop cannot flush after its receipt" {
+    provide { std.sys.Stdio.Capture } {
+        let control = RunControl.new()
+        defer control.close()
+        let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+        let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+        let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+        let .Some(call) = accept_line(mut conn, control, CONTROL_RUN) else { assert false; return }
+        let gen = control.generation()
+        let shared = std.sync.Shared.new_mutex(move conn)
+        defer shared.release_mutex()
+        shared.with_mutex { mut c => let _ = accept_line(mut c, control, STOP_RUN) }
+        publish_progress(shared, control, gen, call.id, 1, 3, "late")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let frames = shared.with_mutex { mut c => c.session.take_outbound() }
+        assert frames.len() == 2
+    }
+}

@@ -37,6 +37,7 @@ priv struct KeptFrame {
 
 /// The last frames of each window, the latest last.
 priv struct RecentFrames {
+    pointers: Map<u64, Pt> = Map.new()
     windows: Map<u64, Vec<KeptFrame>>
 }
 
@@ -46,6 +47,7 @@ priv struct FramePlace {
     origin_x: i32
     origin_y: i32
     area: u64
+    center: Pt
 }
 
 /// Input that argos applies at one go, some time after the part before it.
@@ -170,7 +172,8 @@ priv fn act_on_window(
         known ?? now
     }
     let expected: Option<u64> = if guard is .None { .None } else { .Some(seq) }
-    let parts = place.parts(events, expected)
+    let cursor = recent.with_mutex(|mut r: RecentFrames| -> Pt { r.pointers.lookup(win_id) ?? place.center })
+    let parts = place.parts(events, expected, cursor)
     let sent = ArgosTransport.input_batch(win_id, parts[0].inputs, true)?
     if sent is .Stale { applied: 0, actual_seq, .. } && guard is .Region { rects, ignore } {
         let watch = GuardedRegion { rects: [padded(r) for r in rects], ignore: ignore.clone() }
@@ -183,26 +186,37 @@ priv fn act_on_window(
             }
         }
         if rebased is .Some(fresh_seq) {
-            parts = place.parts(events, .Some(fresh_seq))
+            parts = place.parts(events, .Some(fresh_seq), cursor)
             sent = ArgosTransport.input_batch(win_id, parts[0].inputs, true)?
         }
     }
     match sent {
         .Applied { applied, seq: now, .. } => {
             let (inputs, seq_now) = (applied, now)
+            remember_pointer(recent, win_id, parts[0].inputs, applied)
             for i in 1..parts.len() {
                 std.sys.Clock.sleep(std.time.Duration { ns: parts[i].pause_ms.to_i64() * 1_000_000 })
                 match (try ArgosTransport.input_batch(win_id, parts[i].inputs, false)) {
-                    .Ok(.Applied { applied: more, seq: later, .. }) | .Ok(.Stale { applied: more, actual_seq: later, .. }) => {
+                    .Ok(.Stale { applied: more, actual_seq, .. }) => {
+                        remember_pointer(recent, win_id, parts[i].inputs, more)
+                        let_go(win_id, parts, inputs + more)
+                        return .Stale { applied: events_begun(events, inputs + more), changed: [], now: frame_token(win_id, actual_seq) }
+                    }
+                    .Ok(.Applied { applied: more, seq: later, .. }) => {
+                        remember_pointer(recent, win_id, parts[i].inputs, more)
                         inputs += more
                         seq_now = later
                     }
-                    .Ok(.HumanLocked) => return .Locked { applied: events_begun(events, inputs), reason: "human control locked" }
+                    .Ok(.HumanLocked) => {
+                        let_go(win_id, parts, inputs)
+                        return .Locked { applied: events_begun(events, inputs), reason: "human control locked" }
+                    }
                     .Err(.Rpc { code, message }) if code == WINDOW_NOT_FOUND => {
+                        let_go(win_id, parts, inputs)
                         return .TargetLost { applied: events_begun(events, inputs), why: message.clone() }
                     }
                     .Err(e) => {
-                        let_go(win_id, parts, i)
+                        let_go(win_id, parts, inputs)
                         fail e.clone()
                     }
                 }
@@ -213,6 +227,8 @@ priv fn act_on_window(
             }
         }
         .Stale { applied, actual_seq, .. } => {
+            remember_pointer(recent, win_id, parts[0].inputs, applied)
+            if applied > 0 { let_go(win_id, parts, applied) }
             // What was applied must be told even when the damage cannot be.
             let changed: Vec<Rect> = match (try ArgosTransport.damage_rects(win_id, seq)) {
                 .Ok(damage) => [place.to_frame(r) for r in damage.rects]
@@ -224,14 +240,53 @@ priv fn act_on_window(
     }
 }
 
-/// Releases the button of the path that broke off before the part at `at`, or else it drags along whatever comes next.
-priv fn let_go(win_id: u64, parts: Vec<ArgosPart>, at: u64) needs { ArgosTransport } {
-    for i in at..parts.len() {
-        if parts[i].inputs[0] is .Up { .. } {
-            // The failure that broke the path off is the one to tell.
-            match (try ArgosTransport.input_batch(win_id, [parts[i].inputs[0].clone()], false)) {
-                .Ok(_) | .Err(_) => return
+priv fn input_point(input: BatchInput) -> Option<Pt> {
+    match input {
+        .Click { x, y, .. } | .Move { x, y, .. } | .Down { x, y, .. } | .Up { x, y, .. } | .Scroll { x, y, .. } => .Some(Pt { x, y })
+        _ => .None
+    }
+}
+
+priv fn remember_pointer(recent: std.sync.Shared<std.sync.Mutex<RecentFrames>>, win_id: u64, inputs: Vec<BatchInput>, count: u64) {
+    let i = std.num.min(count, inputs.len())
+    while i > 0 {
+        i -= 1
+        if input_point(inputs[i]) is .Some(p) {
+            recent.with_mutex { mut r => r.pointers.insert(win_id, p) }
+            return
+        }
+    }
+}
+
+/// Reconstruct only the acknowledged prefix, in window coordinates. Never
+/// drag to a planned endpoint that the pointer did not actually reach.
+priv fn let_go(win_id: u64, parts: Vec<ArgosPart>, applied: u64) needs { ArgosTransport } {
+    let left = applied
+    let ups: Vec<BatchInput> = []
+    let point: Option<Pt> = .None
+    for part in parts {
+        for input in part.inputs {
+            if left == 0 { break }
+            left -= 1
+            if input_point(input) is .Some(p) { point = .Some(p) }
+            match input {
+                .Down { x, y, button, .. } => ups.push(.Up { x, y, button: button.clone() })
+                .Up { button, .. } => ups.retain { up => !(up is .Up { button: b, .. } && b == button) }
+                .Key { key, action: .Some("down"), .. } => ups.push(.Key { key: key.clone(), action: .Some("up") })
+                .Key { key, action: .Some("up"), .. } => ups.retain { up => !(up is .Key { key: k, .. } && k == key) }
+                _ => ()
             }
+        }
+        if left == 0 { break }
+    }
+    while (try ups.pop()) is .Ok(up) {
+        let event: BatchInput = if up is .Up { button, .. } && point is .Some(p) {
+            .Up { x: p.x, y: p.y, button: button.clone() }
+        } else { up.clone() }
+        // Preserve the fault that interrupted input, trying all remaining ups.
+        match (try ArgosTransport.input_batch(win_id, [event], false)) {
+            .Err(_) => continue
+            .Ok(_) => ()
         }
     }
 }
@@ -288,7 +343,7 @@ priv fn seq_of(win_id: u64, token: FrameToken) -> u64 fails { DesktopError } {
 }
 
 priv fn place_of(raw: RawFrame) -> FramePlace {
-    FramePlace { origin_x: raw.origin_x, origin_y: raw.origin_y, area: raw.width.to_u64() * raw.height.to_u64() }
+    FramePlace { center: Pt { x: raw.origin_x.to_f64() + raw.width.to_f64() / 2.0, y: raw.origin_y.to_f64() + raw.height.to_f64() / 2.0 }, origin_x: raw.origin_x, origin_y: raw.origin_y, area: raw.width.to_u64() * raw.height.to_u64() }
 }
 
 /// `v + by`, stopped at the limits of the type.
@@ -306,10 +361,11 @@ priv fn FramePlace.to_frame(p: FramePlace, r: Rect) -> Rect {
 
 /// `events` in window-local points, in as many parts as the paths among them need. Only the first input tells the `seq` it
 /// is meant for: argos applies a part at one go, and no client draws in between.
-priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u64>) -> Vec<ArgosPart> {
+priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u64>, cursor: Pt) -> Vec<ArgosPart> {
     let (left, top) = (p.origin_x.to_f64(), p.origin_y.to_f64())
     let parts: Vec<ArgosPart> = []
     let batch: Vec<BatchInput> = []
+    let point = cursor
     let pause_ms: u64 = 0
     for event in events {
         let expect_seq: Option<u64> = if parts.is_empty() && batch.is_empty() { seq } else { .None }
@@ -342,8 +398,8 @@ priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u
             }
             .Hold { key, button, x, y } | .Release { key, button, x, y } => {
                 let pressed = event is .Hold { .. }
-                let px = (x ?? 0.0) + left
-                let py = (y ?? 0.0) + top
+                let px = if x is .Some(v) { v + left } else { point.x }
+                let py = if y is .Some(v) { v + top } else { point.y }
                 if key is .Some(k) {
                     batch.push(.Key { key: k.clone(), action: .Some(if pressed { "down" } else { "up" }), expect_seq })
                 } else if button is .Some(b) {
@@ -356,6 +412,7 @@ priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u
             .Type { text, redact } => batch.push(.Type { text: text.clone(), redact, expect_seq })
             .Key { key, mods } => batch.push(.Key { key: key.clone(), mods: mods.clone(), expect_seq })
         }
+        if !batch.is_empty() && input_point(batch[batch.len() - 1]) is .Some(pos) { point = pos }
     }
     parts.push(ArgosPart { pause_ms, inputs: batch })
     parts
@@ -516,6 +573,7 @@ priv fn RecentFrames.retain(mut r: RecentFrames, windows: Vec<ArgosWindowInfo>) 
     for win_id in r.windows.keys() {
         if !windows.any(|w| w.win_id == win_id) {
             r.windows.remove(win_id)
+            r.pointers.remove(win_id)
         }
     }
 }

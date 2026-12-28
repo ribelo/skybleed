@@ -66,7 +66,7 @@ test "speed: eval trace keeps concrete inputs rather than executable source" {
     }
 }
 
-test "speed: expect compares a known post-frame without d1 and re-grounds mismatched frames only on request" {
+test "speed: expect compares a known post-frame without d1 and verifies mismatches without repeating input" {
     provide { std.sys.Clock.Test, std.sys.MemFs } {
         let mask = Rect { x: 1, y: 1, width: 1, height: 1 }
         let step = ReflexStep { expect: .Some("saved"), ignore_rects: [mask], ..click_on("Save") }
@@ -85,9 +85,9 @@ test "speed: expect compares a known post-frame without d1 and re-grounds mismat
             assert r.status == .NoEffect && r.decider_calls == 0
         }
         req.allow_d1 = true
-        provide { DesktopReplay(scene([0, 120, 100])), ScriptedModel([[found(0, 0.99)], [noul("postcond", 0.95)]]) } {
+        provide { DesktopReplay(scene([0, 120])), ScriptedModel([[noul("postcond", 0.95)]]) } {
             let r = desktop_replay(req)?
-            assert r.status == .Done && r.decider_calls == 2 && r.events_applied == 2
+            assert r.status == .Done && r.decider_calls == 1 && r.events_applied == 1 && calls_of("act").len() == 1
         }
     }
 }
@@ -101,5 +101,77 @@ test "speed: replay scales normalized coordinates and guards to the current targ
         assert r.status == .Done && r.decider_calls == 0
         let guard = Rect { x: 16, y: 8, width: 32, height: 16 }
         assert calls_of("act") == [act_call("f0", [.Click { x: 32.0, y: 16.0 }], .Region { rects: [guard] })]
+    }
+}
+
+test "R2 plan compile selects one completed run and reports cancellations separately" {
+    provide { std.sys.MemFs } {
+        for id in ["one", "two", "cancelled"] {
+            let _ = append_journal("/j", .ScriptEnded {
+                run_id: id.clone(), name: "trial", ok: id != "cancelled", error: if id == "cancelled" { .Some("Cancelled") } else { .None },
+                steps: [PlanStep { action: .Type { text: id.clone() } }], host_calls: 1, decider_calls: 0, cost_usd: 0.0, elapsed_ms: 9, timestamp_ms: 0,
+            })?
+        }
+        let latest = compile_plan(read_journal("/j")?, Map.new())?
+        assert latest.steps.len() == 1 && latest.steps[0].action is .Type { text: "two", .. }
+        let raw = offline_output(parse_cli_args(["plan", "compile", "--journal", "/j", "--run-id", "one"])?)?
+        let selected = std.json.decode<CompiledPlan>(raw)?
+        assert selected.steps.len() == 1 && selected.steps[0].action is .Type { text: "one", .. }
+        assert (try compile_plan(read_journal("/j")?, Map.new(), .Some("cancelled"))) is .Err(.InvalidInput { .. })
+        let report = std.json.decode<JournalReport>(offline_output(parse_cli_args(["report", "--journal", "/j", "--json"])?)?)?
+        assert report.stop_reasons.lookup("Cancelled") == .Some(1) && !report.stop_reasons.contains("ScriptError")
+    }
+}
+
+test "R2 replay preserves projected drag destination through re-grounding and accepts referent-only plans" {
+    let step = PlanStep { action: .Drag {}, referent: "handle", width: 64, height: 32, rect: .Some(point_box(4.0, 8.0, 64, 32)), to: .Some(point_box(40.0, 24.0, 64, 32)) }
+    let req = DesktopReplayRequest { target: editor(), plan: CompiledPlan { steps: [step] }, allow_d1: true }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 0, 120])), ScriptedModel([[found(0, 0.99)]]) } {
+        let r = desktop_replay(req)?
+        assert r.status == .Done && r.decider_calls == 1
+        let calls = calls_of("act")
+        assert calls.len() == 2 && calls[1].contains(r#""x2":20.0,"y2":12.0"#)
+    }
+    req.plan.steps[0] = PlanStep { action: .Click {}, referent: "Save" }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 100])), ScriptedModel([[found(0, 0.99)]]) } {
+        assert desktop_replay(req)?.status == .Done && calls_of("act").len() == 1
+    }
+}
+
+test "R2 resized expect requires evidence, never a second keystroke" {
+    let step = PlanStep { width: 64, height: 32, action: .Key { key: "a" }, expect: .Some("typed"), after_hash: .Some("old") }
+    let req = DesktopReplayRequest { target: editor(), plan: CompiledPlan { steps: [step] } }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 150])), NoKey } {
+        assert desktop_replay(req)?.status == .NoEffect && calls_of("act").len() == 1
+    }
+    req.allow_d1 = true
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 150])), ScriptedModel([[noul("postcond", 0.99)]]) } {
+        let r = desktop_replay(req)?
+        assert r.status == .Done && r.decider_calls == 1 && calls_of("act").len() == 1
+    }
+}
+
+test "R2 plan and generated script keep readiness timing, check and expectation" {
+    let step = PlanStep { action: .WaitReady { quiet_ms: 25, timeout_ms: 90, check: .Some("loaded?") }, expect: .Some("saved?") }
+    let plan = CompiledPlan { steps: [step] }
+    let code = plan_script(plan)?
+    assert code.contains("quiet_ms: 25") && code.contains("timeout_ms: 90") && code.contains("loaded?") && code.contains("saved?")
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[noul("ready", 0.99), noul("postcond", 0.99)]]) } {
+        let r = desktop_replay(DesktopReplayRequest { target: editor(), plan, allow_d1: true })?
+        assert r.status == .Done && r.decider_calls == 1 && asked_names(ModelSpy.asked()[0]) == "ready postcond"
+    }
+}
+
+test "R2 a verified static readiness witness replays without a model" {
+    let step = ReflexStep { action: .WaitReady { quiet_ms: 10, check: .Some("loaded?") } }
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        provide { DesktopReplay(scene([7])), ScriptedModel([[noul("ready", 0.98)]]) } {
+            assert desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of([step]) })?.status == .Done
+        }
+        let plan = compile_plan(read_journal("/j")?, Map.new())?
+        provide { DesktopReplay(scene([7])), NoKey } {
+            let result = desktop_replay(DesktopReplayRequest { target: editor(), plan })?
+            assert result.status == .Done && result.decider_calls == 0
+        }
     }
 }

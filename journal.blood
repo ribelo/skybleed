@@ -113,35 +113,37 @@ priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } 
     out
 }
 
-/// Script logging normally belongs to the VM host. With redaction, keep its
-/// records in memory until scrubbed, including failures and pinned scripts.
+/// Append the scrubbed start before entering the VM. Desktop capture must
+/// retain the caller's filesystem, including raw descriptor operations.
 priv fn journaled_script(mut recorded: Vec<PlanStep>, secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
-    let .Some(path) = req.journal_path else { return run_script(id, req, seen)? }
+    if req.code.trim().is_empty() {
+        fail .InvalidInput { detail: "the script is empty" }
+    }
+    if req.code.len() > req.limits.max_source_bytes {
+        fail .InvalidInput { detail: "the script has ${req.code.len()} bytes, more than ${req.limits.max_source_bytes}" }
+    }
+    let .Some(path) = req.journal_path else { return run_script(id, req, seen) }
+    let _ = append_journal(path, .ScriptStarted {
+        run_id: id.clone(), name: req.name.clone(), target_id: if req.target is .Some(t) { t.value.clone() } else { "" },
+        code_bytes: req.code.len(), timestamp_ms: wall_ms(),
+    }, secrets) catch { e => fail .Journal { err: e } }
     let trace = std.sync.Shared.new_mutex(ScriptTrace {})
     defer trace.release_mutex()
     if seen is .Some(f) { trace.with_mutex { mut t => t.width = f.width; t.height = f.height } }
-    let (ended, records) = provide { std.sys.MemFs } {
-        let outcome = provide { TracedDesktop(trace), TracedDecider(trace) } {
-            run_script(id, DesktopEvalRequest { journal_path: .Some("/events"), ..req.clone() }, seen)?
-        }
-        let events = read_journal("/events") catch { e => fail ReflexError.Journal { err: e } }
-        (outcome, events)
+    let ended = provide { TracedDesktop(trace), TracedDecider(trace) } {
+        run_script(id, req, seen)
     }
     let steps = trace.with_mutex(|mut t: ScriptTrace| -> Vec<PlanStep> { std.mem.replace(mut t.steps, []) })
     // Pinned scripts belong in the parent's ordered RunStopped trace.
     if seen.is_some() { for step in steps { recorded.push(step.clone()) }; steps.clear() }
-    for record in records {
-        let event: JournalEvent = match record.event {
-            .ScriptEnded { run_id, name, ok, host_calls, decider_calls, cost_usd, elapsed_ms, error, timestamp_ms, .. } => .ScriptEnded {
-                run_id: run_id.clone(), name: name.clone(), ok, host_calls, decider_calls, cost_usd, elapsed_ms, error: error.clone(), timestamp_ms,
-                steps: steps.clone(), decisions: trace.with_mutex(|mut t: ScriptTrace| -> Vec<ScriptDecision> { t.decisions.clone() }),
-            }
-            _ => record.event.clone()
-        }
-        let _ = append_journal(path, event, secrets) catch { e => fail .Journal { err: e } }
-    }
+    let _ = append_journal(path, .ScriptEnded {
+        run_id: id.clone(), name: req.name.clone(), ok: ended.result.ok, host_calls: ended.result.host_calls,
+        decider_calls: ended.result.decider_calls, cost_usd: ended.result.total_cost_usd, elapsed_ms: ended.result.elapsed_ms,
+        error: ended.result.error.clone(), timestamp_ms: wall_ms(),
+        steps, decisions: trace.with_mutex(|mut t: ScriptTrace| -> Vec<ScriptDecision> { std.mem.take(mut t.decisions) }),
+    }, secrets) catch { e => fail .Journal { err: e } }
     ended
 }
 

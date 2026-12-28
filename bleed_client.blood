@@ -108,7 +108,24 @@ priv fn bleed_exchange(path: str, method: str, params: str, mut files: Vec<i32>,
     // A server-paced gesture stays inside one batch. The peer owns the
     // button until completion or EOF, including during a long Pause.
     if method == "input_batch" && params.contains("\"Pause\"") {
-        poll_gesture(fd, cancelled)?
+        poll_gesture(fd, cancelled) catch {
+            DesktopError.Cancelled { .. } => {
+                // Release on the owning peer before EOF. EOF also clears the
+                // device if the peer has already stopped accepting writes.
+                let batch = std.json.decode<BleedBatch>(params) catch { e => fail .Protocol { detail: e.format() } }
+                let (ups, released) = gesture_release(batch)
+                if !released.is_empty() {
+                    let release = jsonrpc.Request { id: .Int { value: 2 }, method: "input_batch", params: .Some(std.json.encode(ups)) }
+                    let encoded = jsonrpc.encode_request(release) catch { e => fail .Protocol { detail: e.message.clone() } }
+                    std.sys.Net.send(fd, "$encoded\n") catch {
+                        // A closed peer already released the batch on EOF.
+                        std.sys.IoError { .. } => fail .Cancelled { released: released.clone() }
+                    }
+                }
+                fail .Cancelled { released }
+            }
+            e => fail e
+        }
     }
     let buf = Vec.filled<u8>(65_536, 0)
     let arrived = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
@@ -297,4 +314,28 @@ priv fn poll_gesture(fd: std.os.Fd, cancelled: () -> bool) needs { std.sys.Poll 
         if cancelled() { fail .Cancelled {} }
         let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(10_000_000)) catch { e => fail .Io { detail: e.kind.message() } }
     }
+}
+
+/// Only buttons spanning a pause need cleanup. A click before a focus
+/// delay has already lifted and must not be reported as a cancelled drag.
+priv fn gesture_release(batch: BleedBatch) -> (BleedBatch, Vec<str>) {
+    let ups = BleedBatch { world_id: batch.world_id, target_win_id: batch.target_win_id, guard_win_id: batch.guard_win_id, expect_seq: .None, steps: [] }
+    let down: Vec<u32> = []
+    let names: Vec<str> = []
+    for step in batch.steps {
+        match step {
+            .PointerButton { button, pressed: true, .. } => down.push(button)
+            .PointerButton { button, pressed: false, .. } => down.retain { code => code != button }
+            .Pause { .. } => {
+                for button in down {
+                    let name = match button { 272 => "left", 273 => "right", _ => "middle" }
+                    if names.contains(name) { continue }
+                    names.push(name)
+                    ups.steps.push(.PointerButton { world_id: batch.world_id, button, pressed: false })
+                }
+            }
+            _ => ()
+        }
+    }
+    (ups, names)
 }

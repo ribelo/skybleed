@@ -26,11 +26,11 @@ priv fn grounding_damage(mut cache: GroundingCache, target: TargetId, rects: Vec
     }
 }
 
-priv fn grounding_lookup(mut cache: GroundingCache, target: TargetId, f: DesktopFrame, referent: str) -> Option<JournalBox> {
+priv fn grounding_lookup(mut cache: GroundingCache, target: TargetId, f: DesktopFrame, referent: str, limits: ReflexThresholds = ReflexThresholds {}) -> Option<JournalBox> {
     for i in 0..cache.entries.len() {
         let e = cache.entries[i]
         if e.target != target || e.referent != referent || e.width != f.width || e.height != f.height { continue }
-        if tile_fingerprints(f, e.neighborhood) == e.tile_hashes { return .Some(e.answer.clone()) }
+        if doubt(e.answer, limits).is_none() && tile_fingerprints(f, e.neighborhood) == e.tile_hashes { return .Some(e.answer.clone()) }
         let _ = cache.entries.try_remove(i)
         break
     }
@@ -38,6 +38,7 @@ priv fn grounding_lookup(mut cache: GroundingCache, target: TargetId, f: Desktop
 }
 
 priv fn grounding_remember(mut cache: GroundingCache, target: TargetId, f: DesktopFrame, referent: str, answer: JournalBox) {
+    cache.entries.retain { e => e.target != target || e.referent != referent || e.width != f.width || e.height != f.height }
     let .Some(b) = answer.rect else { return }
     let a = aim_at(b, f.width, f.height).area
     let x = a.x.to_u32() / TILE * TILE

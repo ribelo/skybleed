@@ -1783,3 +1783,73 @@ test "speed: clamped ROI, zoom and max_size bilinearly sample exact RGBA colors"
     assert parse_cli_args(["look", "--roi", "1,-1,8,2", "--zoom", "2", "--max-size", "4", "--since-token", "x"])? is .Look {
         zoom, max_size: .Some(4), since_token: .Some("x"), .. } && zoom == .Some(2.0)
 }
+
+test "R2 a failed release preserves successful releases and the terminal journal record" {
+    let scenario = scene([0])
+    scenario.act_faults = [.Apply { next_token: tok("a") }, .Apply { next_token: tok("b") }, .TargetLost { applied: 0, why: "gone" }]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scenario), NoKey } {
+        let steps: Vec<ReflexStep> = [ReflexStep { action: .Hold { key: .Some("Ctrl") } }, ReflexStep { action: .Hold { button: .Some("left") } }]
+        let r = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of(steps) })?
+        assert r.status == .TargetLost && r.released_holds == ["left"] && r.reason.contains("Ctrl")
+        let log = read_journal("/j")?
+        assert log[log.len() - 1].event is .RunStopped { status: .TargetLost, .. }
+    }
+}
+
+test "R2 committed stroke move faults stop with one press and a release, never retry" {
+    let faults: Vec<ActFault> = [.Stale { applied: 0, changed: [], next_token: tok("y") }, .Locked { applied: 0, reason: "locked" }, .TargetLost { applied: 0, why: "gone" }]
+    for fault in faults {
+        let control = RunControl.new()
+        defer control.close()
+        let gen = control.begin_run()
+        let scenario = scene([0])
+        scenario.act_faults = [.Apply { next_token: tok("x") }, fault.clone()]
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scenario), NoKey, ControlledDesktop(control.state, gen) } {
+            let stroke = ReflexStep { action: .Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 7.0, y: 8.0 }] } }
+            let r = desktop_run(run_of([stroke]))?
+            assert r.status is .StaleExhausted | .TargetLost | .Locked
+            assert r.input_committed == .Partial && r.stopped_at == .Some(0) && r.released_holds == ["left"]
+            let calls = calls_of("act")
+            assert calls.len() == 3 && calls[0].contains("Hold") && calls[2].contains("Release")
+        }
+    }
+}
+
+test "R2 trailing Hold does not suppress NoEffect on a click" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[found(0, 0.99)]]) } {
+        let r = desktop_run(run_of([click_on("Save"), ReflexStep { action: .Hold { key: .Some("Shift") } }]))?
+        assert r.status == .NoEffect && calls_of("settle").len() == 1 && r.released_holds == ["Shift"]
+    }
+}
+
+test "R2 readiness counts capture latency, preserves late-paint grace and records once" {
+    let action = Action.WaitReady { quiet_ms: 60, timeout_ms: 80, check: .Some("visible?") }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([1])), TimedCapture(30, .None), ScriptedModel([[noul("ready", 0.99)]]) } {
+        let r = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of([ReflexStep { action }]) })?
+        let calls = calls_of("settle")
+        assert r.status == .Done && calls.len() == 2 && calls[0].contains(" 9 10 ")
+        assert [1u64 for record in read_journal("/j")? if record.event is .SettledObserved { .. }].len() == 1
+        let prompt = std.json.encode(ModelSpy.asked()[0].questions)
+        assert !prompt.contains("nothing meaningfully changed") && prompt.contains("already true")
+    }
+}
+
+test "R2 zero quiet still requires an unchanged observation" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 1, 2, 2])), NoKey } {
+        let r = desktop_run(run_of([ReflexStep { action: .WaitReady { quiet_ms: 0, timeout_ms: 60 } }]))?
+        assert r.status == .Done && calls_of("settle").len() == 3
+    }
+}
+
+test "R2 readiness recognizes a 2 by 2 corner spinner and rejects a walking tile" {
+    let replay = scene([0, 0, 0, 0, 0])
+    for i in [1u64, 3u64] {
+        let pixels = Vec.filled<u8>(32 * 16 * 4, 0)
+        for y in 4..12 { for x in 4..12 { pixels[4 * (y * 32 + x)] = 250 } }
+        replay.frames[i].rgba = move pixels
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(replay), NoKey } {
+        let r = desktop_run(run_of([ReflexStep { action: .WaitReady { quiet_ms: 40, timeout_ms: 40 } }]))?
+        assert r.status == .Done && r.decider_calls == 0
+    }
+}
