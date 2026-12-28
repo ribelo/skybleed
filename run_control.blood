@@ -76,7 +76,9 @@ priv fn record_holds(mut h: Holds, target: TargetId, basis: FrameToken, events: 
             }
         }
         if event is .Hold { key, button, x, y } | .Release { key, button, x, y } {
-            for j in 0..h.down.len() {
+            for offset in 0..h.down.len() {
+                if event is .Hold { .. } { break }
+                let j = h.down.len() - 1 - offset
                 if h.down[j].target == target && h.down[j].key == key && h.down[j].button == button {
                     let _ = h.down.try_remove(j)
                     break

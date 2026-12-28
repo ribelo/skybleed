@@ -8,20 +8,20 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
     }
 
     fn targets() -> Vec<TargetInfo> fails { DesktopError } {
-        let windows = bleed_windows(socket_path)?
+        let windows = bleed_windows(socket_path, bleed_principal(socket_path)?)?
         [TargetInfo { id: TargetId { value: "${w.win_id}" }, app_id: w.app_id.clone(), title: w.title.clone(),
             width: w.rect.w, height: w.rect.h, focused: w.focused } for w in windows]
     }
 
     // Window shots already include the composited popup tree.
     fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
-        let (frame, _) = BleedTransport.shot(socket_path, bleed_id(target)?)?
+        let (frame, _) = bleed_capture(socket_path, bleed_id(target)?)?
         frame
     }
 
     fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
         let win_id = bleed_id(target)?
-        let (since_seq, _, _) = bleed_basis(win_id, since)?
+        let (since_seq, before) = bleed_basis(win_id, since)?
         let wait: BleedWait = if quiet_ms == 0 { .WaitDamage { win_id, since_seq, timeout_ms } }
             else { .WaitIdle { win_id, quiet_ms, timeout_ms } }
         let result: BleedWaited = bleed_result(BleedTransport.call(socket_path, "wait", std.json.encode(wait))?)?
@@ -31,11 +31,11 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
             return Settled { quiet: result.satisfied, token: since.clone(), changed_rects: [] }
         }
         // wait gives only the sequence. shot gives the most recent commit, not the entire damage history.
-        let (frame, rects) = BleedTransport.shot(socket_path, win_id)?
-        let (seq, _, _) = bleed_basis(win_id, frame.token)?
-        let overflow = seq != since_seq + 1 || rects.is_empty()
+        let (frame, rects) = bleed_capture(socket_path, win_id)?
+        let (seq, grid) = bleed_basis(win_id, frame.token)?
+        let overflow = grid != before || seq != since_seq + 1 || rects.is_empty()
         let damage: Vec<Rect> = if overflow { [Rect { x: 0, y: 0, width: frame.width, height: frame.height }] } else {
-            let scale = bleed_scale(bleed_window(socket_path, win_id)?, frame.width, frame.height)
+            let scale = bleed_scale(grid)
             [scale.pixels(r) for r in rects]
         }
         let changed = [r for r in damage if !ignore.any(|mask| rect_holds(mask, r))]
@@ -46,10 +46,13 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
 
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
         let win_id = bleed_id(target)?
-        let (seq, width, height) = bleed_basis(win_id, basis)?
-        let window = bleed_window(socket_path, win_id)?
+        let (seq, grid) = bleed_basis(win_id, basis)?
+        let (window, output_scale) = bleed_window(socket_path, win_id)?
         let world_id = window.world_id
-        let scale = bleed_scale(window, width, height)
+        if bleed_grid(window, output_scale, grid.width, grid.height) != grid && !events.all(|e| e is .Release { .. }) {
+            return .Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: grid.width, height: grid.height }], now: basis.clone() }
+        }
+        let scale = bleed_scale(grid)
         let plan = bleed_plan(world_id, events)?
         scale.points(mut plan.steps)
         let proof: FreshnessProof = if guard is .None { .Unchecked } else { .Atomic }
@@ -78,14 +81,14 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
             sent += count
             seq = result.damage_seq
             if result.aborted {
-                return bleed_aborted(result, whole_events(plan, sent), bleed_token(win_id, seq, width, height), scale)
+                return bleed_aborted(result, whole_events(plan, sent), bleed_frame_token(win_id, seq, grid), scale)
             }
         }
-        .Applied { applied: events.len(), proof, now: bleed_token(win_id, seq, width, height) }
+        .Applied { applied: events.len(), proof, now: bleed_frame_token(win_id, seq, grid) }
     }
 
     fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
-        let w = bleed_window(socket_path, bleed_id(target)?)?
+        let (w, _) = bleed_window(socket_path, bleed_id(target)?)?
         // Only the human can take over at once. An agent asks, and the human answers in the HUD of bleed.
         if bleed_principal(socket_path)? == 1 {
             let _ = BleedTransport.call(socket_path, "takeover", "{\"client_id\":${w.client_id}}")?
@@ -103,36 +106,69 @@ priv fn bleed_id(target: TargetId) -> u64 fails { DesktopError } {
     id
 }
 
-priv fn bleed_window(path: str, win_id: u64) -> BleedWindow needs { BleedTransport } fails { DesktopError } {
-    let windows = bleed_windows(path)?
-    for w in windows { if w.win_id == win_id { return w.clone() } }
+priv fn output_scale_for(outputs: Vec<BleedOutput>, id: u64) -> u32 {
+    for o in outputs { if o.output_id == id && o.scale_x120 != 0 { return o.scale_x120 } }
+    120
+}
+
+priv fn bleed_window(path: str, win_id: u64) -> (BleedWindow, u32) needs { BleedTransport } fails { DesktopError } {
+    let status = bleed_status(path)?
+    let windows = bleed_windows(path, status.principal_world_id)?
+    for w in windows { if w.win_id == win_id { return (w.clone(), output_scale_for(status.outputs, w.output_id)) } }
     fail .NotFound { detail: "unknown window $win_id" }
 }
 
-/// Keep the basis pixel grid in the token, including across CLI invocations and input-only replies.
+/// Pin physical extents and output scale alongside the buffer. A later resize
+/// invalidates the basis even when the new surface has the same logical size.
+@derive(Copy, std.Eq)
+priv struct BleedGrid { width: u32, height: u32, physical_w: u32, physical_h: u32, scale: u32 }
+
+priv fn bleed_grid(w: BleedWindow, scale: u32, width: u32, height: u32) -> BleedGrid {
+    BleedGrid { width, height, physical_w: w.rect.w, physical_h: w.rect.h, scale }
+}
+
+priv fn bleed_capture(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) needs { BleedTransport } fails { DesktopError } {
+    let (window, scale) = bleed_window(path, win_id)?
+    let (frame, damage) = BleedTransport.shot(path, win_id)?
+    let (seq, _) = bleed_basis(win_id, frame.token)?
+    frame.token = bleed_frame_token(win_id, seq, bleed_grid(window, scale, frame.width, frame.height))
+    (move frame, move damage)
+}
+
 priv fn bleed_token(win_id: u64, seq: u64, width: u32, height: u32) -> FrameToken {
-    FrameToken { opaque: "bleed:$win_id:$seq:$width:$height" }
+    bleed_frame_token(win_id, seq, BleedGrid { width, height, physical_w: width, physical_h: height, scale: 120 })
 }
 
-priv fn bleed_basis(win_id: u64, token: FrameToken) -> (u64, u32, u32) fails { DesktopError } {
+priv fn bleed_frame_token(win_id: u64, seq: u64, g: BleedGrid) -> FrameToken {
+    FrameToken { opaque: "bleed:$win_id:$seq:${g.width}:${g.height}:${g.physical_w}:${g.physical_h}:${g.scale}" }
+}
+
+priv fn bleed_basis(win_id: u64, token: FrameToken) -> (u64, BleedGrid) fails { DesktopError } {
     let parts = token.opaque.split(":")
-    if parts.len() != 5 || parts[0] != "bleed" || parts[1] != "$win_id" { fail .InvalidToken { detail: "expected a frame of $win_id" } }
-    let seq = std.num.parse_u64(parts[2]) catch { _ => fail .InvalidToken { detail: "invalid frame of $win_id" } }
-    let (w, h) = (std.num.parse_u64(parts[3]) ?? 0, std.num.parse_u64(parts[4]) ?? 0)
-    if w == 0 || h == 0 || w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() { fail .InvalidToken { detail: "invalid frame size" } }
-    (seq, w.to_u32(), h.to_u32())
+    let invalid = DesktopError.InvalidToken { detail: "expected a frame of $win_id" }
+    if parts.len() != 8 || parts[0] != "bleed" || parts[1] != "$win_id" { fail invalid }
+    let seq = std.num.parse_u64(parts[2]) catch { _ => fail invalid }
+    let dims: Vec<u32> = []
+    for i in 3..8u64 {
+        let n = std.num.parse_u64(parts[i]) catch { _ => fail invalid }
+        if n > std.u32.MAX.to_u64() || (n == 0 && i != 5 && i != 6) { fail invalid }
+        dims.push(n.to_u32())
+    }
+    (seq, BleedGrid { width: dims[0], height: dims[1], physical_w: dims[2], physical_h: dims[3], scale: dims[4] })
 }
 
-/// The exact ratio wins over a rounded advertised scale, independently on each axis.
 @derive(Copy)
 priv struct BleedScale { sx: f64 = 1.0, sy: f64 = 1.0 }
 
-priv fn bleed_scale(w: BleedWindow, width: u32, height: u32) -> BleedScale {
-    let fallback = if w.scale_x120 == 0 { 1.0 } else { 120.0 / w.scale_x120.to_f64() }
-    BleedScale {
-        sx: if w.rect.w > 0 && width > 0 { w.rect.w.to_f64() / width.to_f64() } else { fallback },
-        sy: if w.rect.h > 0 && height > 0 { w.rect.h.to_f64() / height.to_f64() } else { fallback },
-    }
+/// Match bleed client_len: floor in integer arithmetic before computing the
+/// independent ratios. A missing extent uses the advertised inverse scale.
+priv fn bleed_axis(px: u32, scale: u32, buffer: u32) -> f64 {
+    if px == 0 { return 120.0 / scale.to_f64() }
+    std.num.max(1, px.to_u64() * 120 / scale.to_u64()).to_f64() / buffer.to_f64()
+}
+
+priv fn bleed_scale(g: BleedGrid) -> BleedScale {
+    BleedScale { sx: bleed_axis(g.physical_w, g.scale, g.width), sy: bleed_axis(g.physical_h, g.scale, g.height) }
 }
 
 /// All gestures have been expanded to motion steps here. Scroll distances are axis units, not coordinates.

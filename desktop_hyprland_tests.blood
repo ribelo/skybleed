@@ -51,6 +51,9 @@ priv fn exercise_hypr(path: str, display: str)
     let link = HyprlandLink.open(.Some(path.clone()), .Some(display.clone())) catch { e => fail wl_failed(e) }
     provide { HyprlandTransport.Live(move link), Desktop.Hyprland } {
         let target = TargetId { value: "hyprland:0xabc" }
+        // The Wayland peer still announces 3840x2160; j/monitors says 4x2 at 2x.
+        let current = HyprlandTransport.monitors() catch { e => fail wl_failed(e) }
+        assert current[0].output.logical_w == 2 && current[0].output.physical_w == 4
         verify_desktop_conformance(target)?
         verify_desktop_conformance(TargetId { value: "output:DP-4" })?
         HyprlandTransport.focus_monitor("DP-4") catch { e => fail wl_failed(e) }
@@ -104,16 +107,22 @@ test "hyprland: Desktop conformance via command and event sockets with Wayland c
 }
 
 /// The pinned bwl server offers virtual keyboard but not virtual pointer (tested on the wire above).
-priv fn bwl_client_run(path: str)
+priv fn bwl_client_run(path: str, refresh: std.sync.WaitFlag)
     needs { std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, bwl.ScmSys } fails { WlClientError }
 {
     let link = WlLink.open(.Some(path.clone()))?
     defer close_wl_link(move link)
     assert link.outputs.len() == 1 && link.outputs[0].xdg != 0 && link.outputs[0].logical == .Some((4, 2))
-    let outputs = link.layout()
+    let outputs = link.layout()?
     assert outputs.len() == 1 && outputs[0].name == "HEADLESS-1"
     let frame = link.capture("HEADLESS-1", false)?
     assert frame.width == 4 && frame.height == 2 && frame.rgba == Vec.filled<u8>(32, 255)
+    refresh.notify_all()
+    let deadline = monotonic_ms() + 3000
+    while link.layout()?[0].logical_x != -8 && monotonic_ms() < deadline {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    assert link.layout()?[0].logical_x == -8
     link.send_input("HEADLESS-1", 4, 2, [.Hold { key: .Some("Ctrl") }, .Key { key: "a" }])?
     link.send_input("", 1, 1, [.Release { key: .Some("Ctrl") }])?
     assert (try link.send_input("HEADLESS-1", 4, 2, [.Move { x: 0.0, y: 0.0 }])) is .Err(.MissingGlobal { .. })
@@ -131,11 +140,21 @@ test "wl: real bwl.Compositor xdg-output, screencopy and virtual keyboard round-
         defer bwl.Compositor.close(move c, mut poller)
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
             scope {
-                let client = fork { try bwl_client_run(path) }
+                let refresh = std.sync.WaitFlag.new()
+                defer refresh.close()
+                let updated = false
+                let client = fork { try bwl_client_run(path, refresh) }
                 let seen: Vec<bwl.CompositorEvent> = []
                 let deadline = monotonic_ms() + 8000
                 while monotonic_ms() < deadline {
                     c.step(mut poller, .Some(50_000_000), monotonic_ms().to_u32(), mut seen) catch { _ => assert false }
+                    if refresh.is_set() && !updated {
+                        let world = bwl.DEFAULT_WORLD
+                        let changed = c.world_outputs(world)[0].clone()
+                        changed.logical_x = -8
+                        c.apply_output_change(world, .Updated(changed)) catch { _ => assert false }
+                        updated = true
+                    }
                     for event in c.take_desktop_events() {
                         if event is .ScreencopyCopyRequested { request } {
                             c.complete_screencopy_rgba(request.frame, Vec.filled<u8>(32, 255), 1, 0, []) catch { _ => assert false }
@@ -145,6 +164,44 @@ test "wl: real bwl.Compositor xdg-output, screencopy and virtual keyboard round-
                 }
                 client.join_ok()?
             }
+        }
+    }
+}
+
+priv layer HyprPair(focus: std.sync.Shared<std.sync.Mutex<str>>): HyprlandTransport {
+    fn monitors() -> Vec<HyprMonitor> fails { WlClientError } {
+        let monitors = hypr_monitors(r#"[{"id":9,"name":"A","x":0,"y":0,"width":4,"height":2,"scale":1.0,"transform":1,"focused":false},{"id":10,"name":"B","x":8,"y":0,"width":4,"height":2,"scale":1.0,"transform":3,"focused":false}]"#)?
+        let current = focus.with_mutex { mut name => name.clone() }
+        for m in mut monitors { m.output.focused = m.output.name == current }
+        monitors
+    }
+    fn clients() -> Vec<HyprWindow> fails { WlClientError } {
+        hypr_clients(HYPR_CLIENTS.replace("monitor\":9", "monitor\":-1").replace("[-2,300]", "[4,0]"), "{}")?
+    }
+    fn focus_window(address: str) { assert false }
+    fn focus_monitor(name: str) { focus.with_mutex { mut current => current = name.clone() } }
+    fn capture_output(name: str) -> WlCapture {
+        assert focus.with_mutex({ mut current => current == name })
+        WlCapture { output: name.clone(), width: 2, height: 4, rgba: Vec.filled<u8>(32, 255), damage: [] }
+    }
+    fn send_events(name: str, width: u32, height: u32, events: Vec<DesktopEvent>) { assert false }
+}
+
+test "hyprland: monitor -1 gaps are rejected and settle refocuses rotated monitors" {
+    provide { std.sys.Host } {
+        let focus = std.sync.Shared.new_mutex("A")
+        defer focus.release_mutex()
+        provide { HyprPair(focus), Desktop.Hyprland } {
+            let outputs = HyprlandTransport.monitors()?
+            assert outputs[0].output.transform == .Rot90 && outputs[1].output.transform == .Rot270
+            assert outputs[1].output.logical_w == 2 && outputs[1].output.logical_h == 4
+            assert (try Desktop.capture(TargetId { value: "hyprland:0xabc" }, true)) is .Err(.NotFound { .. })
+            let a = TargetId { value: "output:A" }
+            let before = Desktop.capture(a, true)?.token
+            let _ = Desktop.capture(TargetId { value: "output:B" }, true)?
+            assert focus.with_mutex({ mut current => current == "B" })
+            let _ = Desktop.settle(a, before, 0, 0, [])?
+            assert focus.with_mutex({ mut current => current == "A" })
         }
     }
 }

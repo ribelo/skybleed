@@ -110,7 +110,7 @@ priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { Desk
     verify_desktop_conformance(target)?
     assert Desktop.targets()?.len() == 1
     let frame = Desktop.capture(target, true)?
-    assert frame.rgba == test_bleed_pixels() && frame.token.opaque == "bleed:7:10:2:1"
+    assert frame.rgba == test_bleed_pixels() && frame.token.opaque == "bleed:7:10:2:1:2:1:120"
     let unknown = TargetId { value: "99" }
     assert (try Desktop.capture(unknown, false)) is .Err(.NotFound { .. })
     let wrong = FrameToken { opaque: "bleed:6:10" }
@@ -121,7 +121,7 @@ priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { Desk
     let mask = Rect { x: 1, y: 0, width: 1, height: 1 }
     let settled = Desktop.settle(target, frame.token, 0, 100, [mask])?
     assert settled.quiet && settled.changed_rects.is_empty() && settled.ignored_updates == 1
-    assert settled.token.opaque == "bleed:7:11:2:1"
+    assert settled.token.opaque == "bleed:7:11:2:1:2:1:120"
     let events: Vec<DesktopEvent> = [
         .Click { x: 1.0, y: 0.0, button: "right" },
         .Drag { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, steps: 2 },
@@ -132,7 +132,7 @@ priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { Desk
     assert Desktop.act(target, settled.token, events, guard)? is .Applied { applied: 5, proof: .Atomic, now } && now == settled.token
     // The click broke off after the first of its three steps, so it is not applied.
     let stale = Desktop.act(target, settled.token, [.Click { x: 1.0, y: 0.0 }], .WholeTarget)?
-    assert stale is .Stale { applied: 0, changed, now } && changed == [from_bleed_rect(r) for r in test_bleed_stale()] && now.opaque == "bleed:7:12:2:1"
+    assert stale is .Stale { applied: 0, changed, now } && changed == [from_bleed_rect(r) for r in test_bleed_stale()] && now.opaque == "bleed:7:12:2:1:2:1:120"
     assert Desktop.act(target, settled.token, events, .None)? is .Locked { applied: 0, .. }
     // Three steps of the click and two of the drag.
     assert Desktop.act(target, settled.token, events, .None)? is .TargetLost { applied: 1, .. }
@@ -227,7 +227,7 @@ priv fn answered_shot(reply: BleedShot, files: Vec<i32>) -> Result<(DesktopFrame
     let listener = std.sys.Unix.listen(path, 1)?
     defer std.sys.Net.close_quiet(move listener)
     scope {
-        let client = fork { try bleed_shot(path, 7) }
+        let client = fork { try bleed_shot(path, 7, { => false }) }
         let sent: Option<()> = try answer_shot(listener, reply, files)
         let got = client.join_ok()
         assert sent.is_some()
@@ -403,9 +403,8 @@ priv layer ScaledBleed(scale: u32): BleedTransport {
     }
     fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError } {
         let result = match method {
-            "status" => r#"{"principal_world_id":1}"#
-            "windows" => std.json.encode<Vec<BleedWindow>>([BleedWindow { win_id: 7, world_id: 2, client_id: 42, focused: true, title: "test", app_id: "app",
-                rect: BleedRect { x: 5, y: 4, w: 40, h: 40 }, scale_x120: scale }])
+            "status" => r#"{"worlds":[{"world_id":2,"kind":"Agent","socket_path":"agent.sock","window_count":1}],"outputs":[{"layout":"Scrolling","output_id":1,"name":"HDMI","width":1920,"height":1080,"scale_x120":120,"active_workspace":1},{"layout":"Scrolling","output_id":9,"name":"DP","width":2560,"height":1440,"scale_x120":SCALE,"active_workspace":3}],"overview_active":false,"zoom_factor":1.0,"device_name":"test","device_gen":1,"principal_world_id":2}"#.replace("SCALE", "$scale")
+            "windows" => r#"[{"handle":"7","win_id":7,"world_id":2,"output_id":9,"workspace_id":3,"app_id":"app","title":"test","rect":{"x":5,"y":4,"w":SIDE,"h":SIDE},"focused":true,"floating":false,"pinned":false,"fullscreen":false,"occluded":false,"damage_seq":7,"client_id":42}]"#.replace("SIDE", "${scale / 3}")
             "wait" => std.json.encode(BleedWaited { satisfied: true, win_id: .Some(7), damage_seq: 7 })
             "input_batch" => {
                 let batch = std.json.decode<BleedBatch>(params) catch { _ => fail .Protocol { detail: "batch" } }
@@ -416,13 +415,15 @@ priv layer ScaledBleed(scale: u32): BleedTransport {
                     let margin: u32 = if scale == 120 { 16 } else { 0 }
                     let guard: BleedRect = match scale {
                         120 => BleedRect { x: 18, y: 18, w: 6, h: 6 }
+                        150 => BleedRect { x: 1, y: 1, w: 31, h: 31 }
                         180 => BleedRect { x: 1, y: 1, w: 26, h: 26 }
                         _ => BleedRect { x: 1, y: 1, w: 19, h: 19 }
                     }
                     assert batch.guard_rect == .Some(guard) && batch.guard_margin == margin
-                    let side = 720 / scale
-                    assert batch.guard_ignore_rects == [BleedRect { x: side.to_i32(), y: side.to_i32(), w: side, h: side }]
+                    let side = if scale == 150 { 5 } else { 720 / scale }
+                    assert batch.guard_ignore_rects == [BleedRect { x: side.to_i32(), y: side.to_i32(), w: if scale == 150 { 4 } else { side }, h: if scale == 150 { 4 } else { side } }]
                 } else {
+                    assert batch.steps.any(|s| s is .PointerScroll { dx_x10: 0, dy_x10: 20, .. })
                     assert positions == [(6.0,12.0),(12.0,6.0),(12.0,6.0),(6.0,12.0),(6.0,12.0),(12.0,6.0),(6.0,12.0),(12.0,6.0)]
                 }
                 std.json.encode(BleedApplied { applied: 0, aborted: true, reason: .Some("stale"), damage_seq: 8,
@@ -434,8 +435,8 @@ priv layer ScaledBleed(scale: u32): BleedTransport {
     }
 }
 
-test "bleed: 1x, 1.5x and 2x pointer gestures, padded guards, masks, stale and settle damage" {
-    for scale in [120u32, 180, 240] {
+test "bleed: 1x, 1.25x, 1.5x and 2x pointer gestures, padded guards, masks, stale and settle damage" {
+    for scale in [120u32, 150, 180, 240] {
         provide { ScaledBleed(scale), Desktop.Bleed("fixture") } {
             let target = TargetId { value: "7" }
             let basis = Desktop.capture(target, true)?.token
@@ -443,7 +444,7 @@ test "bleed: 1x, 1.5x and 2x pointer gestures, padded guards, masks, stale and s
             let b = a * 2.0
             let guard = InputGuard.Region { rects: [Rect { x: 18, y: 18, width: 6, height: 6 }], ignore: [Rect { x: 6, y: 6, width: 6, height: 6 }] }
             let unit = scale / 60
-            let changed = Rect { x: unit.to_i32(), y: (2 * unit).to_i32(), width: 2 * unit, height: 3 * unit }
+            let changed = if scale == 150 { Rect { x: 2, y: 5, width: 6, height: 8 } } else { Rect { x: unit.to_i32(), y: (2 * unit).to_i32(), width: 2 * unit, height: 3 * unit } }
             let stale = Desktop.act(target, basis, [.Click { x: a, y: b }], guard)?
             assert stale is .Stale { changed: damage, .. } && damage == [changed]
             let events: Vec<DesktopEvent> = [
@@ -452,9 +453,28 @@ test "bleed: 1x, 1.5x and 2x pointer gestures, padded guards, masks, stale and s
                 .Hold { button: .Some("left"), x: .Some(a), y: .Some(b) }, .Release { button: .Some("left"), x: .Some(b), y: .Some(a) },
             ]
             assert Desktop.act(target, basis, events, .None)? is .Stale { .. }
-            let before = bleed_token(7, 6, scale / 3, scale / 3)
+            let before = bleed_frame_token(7, 6, BleedGrid { width: scale/3, height: scale/3, physical_w: scale/3, physical_h: scale/3, scale })
             assert Desktop.settle(target, before, 0, 0, [])?.changed_rects == [changed]
             assert Desktop.settle(target, before, 0, 0, [changed])?.ignored_updates == 1
+        }
+    }
+}
+
+test "bleed: per-axis floor, missing output, resize and scale changes invalidate the old grid" {
+    let grid = BleedGrid { width: 100, height: 50, physical_w: 126, physical_h: 100, scale: 150 }
+    let aspect = bleed_scale(grid)
+    assert aspect.sx == 1.0 && aspect.sy == 1.6
+    assert bleed_axis(0, 150, 100) == 0.8 && bleed_axis(1, 240, 2) == 0.5
+    assert output_scale_for([BleedOutput { output_id: 1, scale_x120: 240 }], 9) == 120
+    assert output_scale_for([BleedOutput { output_id: 9, scale_x120: 0 }], 9) == 120
+    provide { ScaledBleed(150), Desktop.Bleed("fixture") } {
+        let target = TargetId { value: "7" }
+        let (_, captured) = bleed_basis(7, Desktop.capture(target, true)?.token)?
+        for previous in [BleedGrid { physical_w: 75, ..captured }, BleedGrid { scale: 180, ..captured }] {
+            let old = bleed_frame_token(7, 6, previous)
+            assert Desktop.act(target, old, [.Move { x: 1.0, y: 1.0 }], .None)? is .Stale { applied: 0, .. }
+            let settled = Desktop.settle(target, old, 0, 0, [])?
+            assert settled.damage_overflow && settled.changed_rects == [Rect { x: 0, y: 0, width: 50, height: 50 }]
         }
     }
 }

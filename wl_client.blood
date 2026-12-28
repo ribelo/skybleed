@@ -124,8 +124,8 @@ priv enum LinkEvent {
 
 /// A Wayland connection with a virtual keyboard, and the file into which outputs are captured.
 pub linear struct WlLink {
-    priv held_mods: u32 = 0
-    priv held_buttons: Map<u32, u32> = Map.new()
+    priv held_keys: Vec<(u32, u32)> = []
+    priv held_buttons: Vec<(u32, u32)> = []
     priv sock: std.os.Fd
     priv poller: std.sys.Poller
     /// Requests that are not sent yet.
@@ -154,6 +154,7 @@ pub linear struct WlLink {
     /// The bytes of the last capture. Kept for their room.
     priv raw: std.bytes.Bytes
     /// The logical size of each output when they were last listed.
+    priv ipc_geometry: bool = false
     priv hints: Map<str, OutputLayout> = Map.new()
     priv xdg_manager: u32 = 0
     /// False during an exchange, and so forever after one that broke off: late events must not answer the next.
@@ -404,7 +405,7 @@ priv fn WlLink.handle(mut l: WlLink, id: u32, event: LinkEvent) fails { WlClient
                         o.transform = .Some(output_transform(transform)?)
                     }
                     .Mode { flags, width, height, .. } if (flags & 1) != 0 && width > 0 && height > 0 => o.mode = (width.to_u32(), height.to_u32())
-                    .Scale(factor) if factor > 0 => o.scale = factor.to_u32()
+                    .Scale(factor) if factor > 0 => o.scale = std.num.min(MAX_FRAME_SIDE, factor.to_u32())
                     .Name(name) => o.name = name.clone()
                     _ => ()
                 }
@@ -423,7 +424,7 @@ priv fn WlLink.handle(mut l: WlLink, id: u32, event: LinkEvent) fails { WlClient
         }
         .Frame(told) => {
             if l.shot is .Some(shot) {
-                l.shot = .Some(shot.with(told))
+                l.shot = .Some(shot_event(shot, told))
             }
         }
     }
@@ -539,7 +540,7 @@ pub fn WlLink.capture(mut l: WlLink, name: str, with_damage: bool) -> WlCapture
     fails { WlClientError }
 {
     let at = l.begin(name)?
-    let output = describe_output(l.outputs[at], l.hints.lookup(name))
+    let output = l.current_output(l.outputs[at])
     let taken = l.take_shot(l.outputs[at].obj, with_damage)?
     l.usable = true
     let .Some((shot, layout)) = taken else { fail .Io { detail: "the compositor did not capture '$name'" } }
@@ -560,7 +561,7 @@ priv fn WlLink.take_shot(mut l: WlLink, output: u32, with_damage: bool) -> Optio
     l.flush()?
     let one_kind = l.screencopy_version < BUFFER_DONE_SINCE
     l.await_shot() { s => s.described || (one_kind && s.layout is .Some(_)) }?
-    let layout: Option<ShotLayout> = if l.shot is .Some(s) { s.layout } else { .None }
+    let layout = copy_layout(l.shot, one_kind)
     if layout is .Some(b) {
         let len = shot_len(b)?
         l.make_room(len)?
@@ -596,6 +597,11 @@ priv fn WlLink.take_shot(mut l: WlLink, output: u32, with_damage: bool) -> Optio
     .Some((shot, b))
 }
 
+/// Buffer can precede Failed. A terminal frame never accepts a copy.
+priv fn copy_layout(shot: Option<Shot>, one_kind: bool) -> Option<ShotLayout> {
+    if shot is .Some(s) && s.ready.is_none() && (one_kind || s.described) { s.layout } else { .None }
+}
+
 /// Waits until `holds` is true of the capture at hand, or that failed, or the time is over.
 priv fn WlLink.await_shot(mut l: WlLink, holds: (Shot) -> bool)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
@@ -621,7 +627,7 @@ priv fn WlLink.make_room(mut l: WlLink, len: u64) needs { std.sys.Fs } fails { W
 }
 
 /// `shot` once the compositor told `event` of it.
-priv fn Shot.with(shot: Shot, event: bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Event) -> Shot {
+priv fn shot_event(shot: Shot, event: bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Event) -> Shot {
     let next = shot.clone()
     match event {
         .Buffer { format, width, height, stride } => {
@@ -663,22 +669,22 @@ priv fn rgba_of(raw: [u8], b: ShotLayout, y_invert: bool, by: u32) -> Vec<u8> {
     let (width, height, side) = ((b.width / by).to_u64(), (b.height / by).to_u64(), by.to_u64())
     let (red, blue): (u64, u64) = if b.format is ABGR8888 | XBGR8888 { (0, 2) } else { (2, 0) }
     let opaque = b.format is XRGB8888 | XBGR8888
-    let parts = by * by
+    let parts = side * side
     let out = Vec.filled<u8>(width * height * 4, 255)
     for y in 0..height {
         let row = out.slice_mut(y * width * 4, (y + 1) * width * 4)
         for x in 0..width {
-            let (r, g, bl, a): (u32, u32, u32, u32) = (parts / 2, parts / 2, parts / 2, parts / 2)
+            let (r, g, bl, a): (u64, u64, u64, u64) = (parts / 2, parts / 2, parts / 2, parts / 2)
             for i in 0..side {
                 let line = y * side + i
                 let from_top = if y_invert { b.height.to_u64() - 1 - line } else { line }
                 let start = from_top * b.stride.to_u64() + x * side * 4
                 let cells = raw[start..start + side * 4]
                 for j in 0..side {
-                    r += cells[j * 4 + red].to_u32()
-                    g += cells[j * 4 + 1].to_u32()
-                    bl += cells[j * 4 + blue].to_u32()
-                    a += cells[j * 4 + 3].to_u32()
+                    r += cells[j * 4 + red].to_u64()
+                    g += cells[j * 4 + 1].to_u64()
+                    bl += cells[j * 4 + blue].to_u64()
+                    a += cells[j * 4 + 3].to_u64()
                 }
             }
             row[x * 4] = (r / parts).to_u8()
@@ -929,13 +935,12 @@ pub fn WlLink.send_input(mut l: WlLink, name: str, width: u32, height: u32, even
         for step in part.moves {
             let device = pointer
             if step is .Button { code, pressed } {
-                if pressed { l.held_buttons.insert(code, pointer) }
-                else { device = l.held_buttons.remove(code) ?? pointer }
+                device = device_edge(mut l.held_buttons, code, pointer, pressed) ?? 0
                 if device == 0 { continue }
             }
-            if step is .Key { code, pressed } { l.held_mods = held_mask(l.held_mods, code, pressed) }
-            let actual = if step is .Mods { mask } { DeviceMove.Mods { mask: mask | l.held_mods } } else { step }
-            l.put() { mut w => try actual.encode(mut w, device, keyboard, time, width, height) }?
+            if step is .Key { code, pressed } && device_edge(mut l.held_keys, code, keyboard, pressed).is_none() { continue }
+            let actual = if step is .Mods { mask } { DeviceMove.Mods { mask: mask | held_modifiers(l.held_keys) } } else { step }
+            l.put() { mut w => try encode_move(actual, mut w, device, keyboard, time, width, height) }?
         }
         l.flush()?
     }
@@ -963,7 +968,7 @@ priv fn WlLink.pointer_on(mut l: WlLink, at: u64) -> u32 fails { WlClientError }
 }
 
 /// Writes the requests for `step` on a frame of `width` x `height` pixels.
-priv fn DeviceMove.encode(step: DeviceMove, mut w: bwl.WireWriter, pointer: u32, keyboard: u32, time: u32, width: u32, height: u32)
+priv fn encode_move(step: DeviceMove, mut w: bwl.WireWriter, pointer: u32, keyboard: u32, time: u32, width: u32, height: u32)
     fails { bwl.WireError }
 {
     match step {
@@ -999,6 +1004,30 @@ priv fn DeviceMove.encode(step: DeviceMove, mut w: bwl.WireWriter, pointer: u32,
 /// The position of a virtual pointer that stands for the coordinate `v`, one of `extent`.
 priv fn pointer_part(v: f64, extent: u32) -> u32 {
     std.num.clamp(std.f64.round(v * POINTER_PARTS.to_f64()).to_i64(), 0, extent.to_i64() - 1).to_u32()
+}
+
+/// Keep each press on its own device. Nested presses on the same device
+/// count towards the final up but do not generate duplicate physical downs.
+priv fn device_edge(mut held: Vec<(u32, u32)>, code: u32, device: u32, pressed: bool) -> Option<u32> {
+    if pressed {
+        let nested = held.contains((code, device))
+        held.push((code, device))
+        return if nested { .None } else { .Some(device) }
+    }
+    for i in 0..held.len() {
+        let at = held.len() - 1 - i
+        let (key, original) = held[at]
+        if key != code { continue }
+        let _ = held.remove(at) ?? (key, original)
+        return if held.contains((key, original)) { .None } else { .Some(original) }
+    }
+    .None
+}
+
+priv fn held_modifiers(keys: Vec<(u32, u32)>) -> u32 {
+    let mask: u32 = 0
+    for (code, _) in keys { mask = held_mask(mask, code, true) }
+    mask
 }
 
 priv fn held_mask(mask: u32, code: u32, pressed: bool) -> u32 {
@@ -1048,7 +1077,10 @@ pub fn resolve_output_point(outputs: [OutputLayout], global_x: f64, global_y: f6
     .None
 }
 
-priv fn scale_in_120(scale: f64) -> u32 { std.num.max(1, std.f64.round(scale * 120.0).to_u32()) }
+priv fn scale_in_120(scale: f64) -> u32 {
+    if !(scale > 0.0) { return 120 }
+    std.num.max(1, std.f64.round(std.num.min(scale, MAX_FRAME_SIDE.to_f64()) * 120.0).to_u32())
+}
 
 priv fn upright_size(t: OutputTransform, w: u32, h: u32) -> (u32, u32) {
     if t is .Rot90 | .Rot270 | .Flipped90 | .Flipped270 { (h, w) } else { (w, h) }
@@ -1083,20 +1115,28 @@ priv fn WlLink.ask_geometry(mut l: WlLink, at: u64) fails { WlClientError } {
 }
 
 /// Latest Wayland geometry, supplemented by the compositor's IPC focus and fallback geometry.
-pub fn WlLink.layout(l: WlLink) -> Vec<OutputLayout> {
-    [describe_output(o, l.hints.lookup(o.name)) for o in l.outputs if !o.name.is_empty()]
+pub fn WlLink.layout(mut l: WlLink) -> Vec<OutputLayout> needs { std.sys.Net } fails { WlClientError } {
+    l.take_in()?
+    [l.current_output(o) for o in l.outputs if !o.name.is_empty()]
+}
+
+priv fn WlLink.current_output(l: WlLink, o: LinkedOutput) -> OutputLayout {
+    let hint = l.hints.lookup(o.name)
+    if l.ipc_geometry && hint is .Some(current) { return current.clone() }
+    describe_output(o, hint)
 }
 
 priv fn describe_output(o: LinkedOutput, hint: Option<OutputLayout>) -> OutputLayout {
     let (gx, gy) = o.origin
+    let scale = std.num.clamp(o.scale, 1, MAX_FRAME_SIDE)
     let base = hint.clone() ?? OutputLayout { name: o.name.clone(), logical_x: gx, logical_y: gy, logical_w: 0, logical_h: 0,
-        physical_w: 0, physical_h: 0, scale_120: o.scale * 120 }
+        physical_w: 0, physical_h: 0, scale_120: scale * 120 }
     let transform = o.transform ?? base.transform
     let (physical_w, physical_h) = if o.mode == (0, 0) { (base.physical_w, base.physical_h) } else { o.mode }
     let (w, h) = upright_size(transform, physical_w, physical_h)
     let (logical_x, logical_y) = o.position ?? (base.logical_x, base.logical_y)
-    let (logical_w, logical_h) = o.logical ?? if base.logical_w != 0 { (base.logical_w, base.logical_h) } else { (w / o.scale, h / o.scale) }
-    let scale_120 = if w > 0 && logical_w > 0 && (o.logical.is_some() || base.logical_w != 0) {
+    let (logical_w, logical_h) = o.logical ?? if base.logical_w != 0 { (base.logical_w, base.logical_h) } else { (std.num.max(1, w / scale), std.num.max(1, h / scale)) }
+    let scale_120 = if w > 0 && h > 0 && logical_w > 0 && logical_h > 0 && (o.logical.is_some() || base.logical_w != 0) {
         if w >= h { scale_in_120(w.to_f64() / logical_w.to_f64()) } else { scale_in_120(h.to_f64() / logical_h.to_f64()) }
     } else { base.scale_120 }
     OutputLayout { name: o.name.clone(), logical_x, logical_y, logical_w, logical_h, physical_w, physical_h, transform, scale_120, focused: base.focused }
@@ -1127,7 +1167,7 @@ priv fn upright_capture(raw: [u8], b: ShotLayout, shot: Shot, output: OutputLayo
             let (r, g, bl, a) = (count / 2, count / 2, count / 2, count / 2)
             for j in top..bottom {
                 for i in left..right {
-                    let (u, v) = turn_pixel(inv, w, h, i, j)
+                    let (u, v) = turn_pixel(t, w, h, i, j)
                     let line = if shot.y_invert { b.height - 1 - v } else { v }
                     let at = line.to_u64() * b.stride.to_u64() + u.to_u64() * 4
                     r += raw[at + red].to_u64()
@@ -1150,8 +1190,8 @@ priv fn upright_capture(raw: [u8], b: ShotLayout, shot: Shot, output: OutputLayo
         if x >= b.width || y >= b.height { continue }
         let x2 = std.num.min(b.width - 1, x.saturating_add(d.width - 1))
         let y2 = std.num.min(b.height - 1, y.saturating_add(d.height - 1))
-        let (ax, ay) = turn_pixel(t, b.width, b.height, x, if shot.y_invert { b.height - 1 - y } else { y })
-        let (bx, by2) = turn_pixel(t, b.width, b.height, x2, if shot.y_invert { b.height - 1 - y2 } else { y2 })
+        let (ax, ay) = turn_pixel(inv, b.width, b.height, x, if shot.y_invert { b.height - 1 - y } else { y })
+        let (bx, by2) = turn_pixel(inv, b.width, b.height, x2, if shot.y_invert { b.height - 1 - y2 } else { y2 })
         let (l, _) = sample_span(std.num.min(ax, bx), width, w)
         let (_, r) = sample_span(std.num.max(ax, bx), width, w)
         let (top, _) = sample_span(std.num.min(ay, by2), height, h)
@@ -1193,7 +1233,8 @@ priv fn seat_settle(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, target: T
 {
     let place = OutputWire.locate(target)?
     let seq = shot_seq(place.key, since)?
-    settle_place(shots, place, seq, quiet_ms, timeout_ms, ignore) catch { e => fail wl_failed(e) }
+    let focused = OutputWire.focus(place) catch { e => fail wl_failed(e) }
+    settle_place(shots, focused, seq, quiet_ms, timeout_ms, ignore) catch { e => fail wl_failed(e) }
 }
 priv fn seat_act(shots: std.sync.Shared<std.sync.Mutex<SeatShots>>, target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
     needs { OutputWire, std.sys.Clock } fails { DesktopError }

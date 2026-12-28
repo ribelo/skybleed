@@ -2,7 +2,7 @@ namespace skybleed
 
 test "wl: eight transforms rotate buffer pixels and damage together, with and without y_invert" {
     let rows: Vec<Vec<u8>> = [
-        [1,2,3,4,5,6], [3,6,2,5,1,4], [6,5,4,3,2,1], [4,1,5,2,6,3],
+        [1,2,3,4,5,6], [4,1,5,2,6,3], [6,5,4,3,2,1], [3,6,2,5,1,4],
         [3,2,1,6,5,4], [1,4,2,5,3,6], [4,5,6,1,2,3], [6,3,5,2,4,1],
     ]
     let b = ShotLayout { width: 3, height: 2, stride: 12, format: XBGR8888 }
@@ -17,13 +17,21 @@ test "wl: eight transforms rotate buffer pixels and damage together, with and wi
                 let line = if inverted { 1 - k / 3 } else { k / 3 }
                 raw[line * 12 + k % 3 * 4] = k.to_u8() + 1
                 let (x,y) = (k.to_u32() % 3, k.to_u32() / 3)
-                let (u,v) = turn_pixel(t, 3, 2, x, y)
-                assert turn_pixel(inverse_transform(t), w, h, u, v) == (x,y)
+                let (u,v) = turn_pixel(inverse_transform(t), 3, 2, x, y)
+                assert turn_pixel(t, w, h, u, v) == (x,y)
             }
             let damage = Rect { x: 0, y: if inverted { 1 } else { 0 }, width: 1, height: 1 }
             let frame = upright_capture(raw, b, Shot { frame: 1, y_invert: inverted, damage: [damage] }, o)?
             assert [frame.rgba[k * 4] for k in 0..6u64] == rows[i]
             let d = frame.damage[0]
+            // v2 is bound to the output: absolute extents are upright logical, not raw.
+            let wire = bwl.WireWriter.new()
+            let point = DeviceMove.Point { x: d.x.to_f64(), y: d.y.to_f64() }
+            encode_move(point, mut wire, 42, 43, 0, frame.width, frame.height)?
+            let reader = bwl.WireReader.begin(wire.bytes.view_of(), 0, 0)?
+            let motion = bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(1, mut reader, wire.bytes.view_of(), [])?
+            assert motion is .Some(.MotionAbsolute { x, y, x_extent, y_extent, .. }) && x_extent == 16 * w && y_extent == 16 * h &&
+                x == d.x.to_u32() * 16 && y == d.y.to_u32() * 16
             assert d.width == 1 && d.height == 1 && rows[i][d.y.to_u64() * w.to_u64() + d.x.to_u64()] == 1
         }
     }
@@ -50,10 +58,70 @@ test "wl: fractional geometry, negative offsets and half-open monitor gaps" {
             let o = describe_output(LinkedOutput { global: 1, obj: 2, name: "D", mode: (2 * side, side), origin: (0,0), logical: .Some((w,h)), transform: .Some(t) }, .None)
             assert o.scale_120 == scale
             let b = ShotLayout { width: 2 * side, height: side, stride: side * 8, format: XRGB8888 }
-            let raw = Vec.filled<u8>(side.to_u64() * side.to_u64() * 8, 15)
-            let frame = upright_capture(raw, b, Shot { frame: 1, y_invert: true }, o)?
-            assert (frame.width,frame.height) == (w,h) && frame.rgba.len() == 128 && frame.rgba[124] == 15
+            let raw = Vec.filled<u8>(side.to_u64() * side.to_u64() * 8, 0)
+            for k in 0..raw.len() / 4 { raw[k * 4 + 2] = k.to_u8() }
+            // Bottom-left in memory, top-left upright before transform.
+            let dirty = Rect { x: 0, y: side.to_i32() - 1, width: 1, height: 1 }
+            let frame = upright_capture(raw, b, Shot { frame: 1, y_invert: true, damage: [dirty] }, o)?
+            let corners: Vec<(u32,u32)> = [(0,0),(3,0),(7,3),(0,7),(7,0),(0,0),(0,3),(3,7)]
+            let (cx,cy) = corners[i.to_u64()]
+            assert frame.damage == [Rect { x: cx.to_i32(), y: cy.to_i32(), width: 1, height: 1 }]
+            assert (frame.width,frame.height) == (w,h) && frame.rgba.len() == 128
+            // The input is a linear ramp. The mean is its value at the centre of the covered indices.
+            for y in 0..h {
+                for x in 0..w {
+                    let (u,v) = match i {
+                        0 => (x,y), 1 => (y,3-x), 2 => (7-x,3-y), 3 => (7-y,x)
+                        4 => (7-x,y), 5 => (y,x), 6 => (x,3-y), _ => (7-y,3-x)
+                    }
+                    let x2 = u * side / 4 + ((u+1)*side+3)/4 - 1
+                    let y2 = (3-v) * side / 4 + ((4-v)*side+3)/4 - 1
+                    assert frame.rgba[(y*w+x).to_u64()*4] == ((x2+1)/2 + side*y2).to_u8()
+                }
+            }
         }
     }
     assert pointer_part(-1.0, 32) == 0 && pointer_part(0.03125, 32) == 1 && pointer_part(2.0, 32) == 31
+}
+
+test "wl: device edges retain nested buttons and both sides of a modifier" {
+    let held: Vec<(u32,u32)> = []
+    assert device_edge(mut held,272,4,true) == .Some(4)
+    assert device_edge(mut held,272,5,true) == .Some(5)
+    assert device_edge(mut held,272,5,true).is_none()
+    assert device_edge(mut held,272,0,false).is_none()
+    assert device_edge(mut held,272,0,false) == .Some(5)
+    assert device_edge(mut held,272,0,false) == .Some(4)
+    assert device_edge(mut held,29,9,true) == .Some(9)
+    assert device_edge(mut held,97,9,true) == .Some(9)
+    assert device_edge(mut held,29,9,false) == .Some(9) && held_modifiers(held) == 4
+    assert device_edge(mut held,97,9,false) == .Some(9) && held_modifiers(held) == 0
+}
+
+test "wl: extreme wire scale cannot overflow or collapse to zero" {
+    let o = describe_output(LinkedOutput { global: 1, obj: 2, name: "D", mode: (8,4), origin: (0,0), scale: std.u32.MAX }, .None)
+    assert o.scale_120 == MAX_FRAME_SIDE * 120 && o.logical_h == 1
+    assert scale_in_120(1.0e100) == MAX_FRAME_SIDE * 120 && scale_in_120(0.00001) == 1 && scale_in_120(0.0) == 120
+}
+
+test "wl: screencopy Buffer followed by Failed cannot trigger copy" {
+    let offered = shot_event(Shot { frame: 9 }, .Buffer { width: 3, height: 2, stride: 12, format: XRGB8888 })
+    assert copy_layout(.Some(offered.clone()), true).is_some()
+    assert copy_layout(.Some(offered.clone()), false).is_none()
+    let failed = shot_event(offered, .Failed)
+    assert copy_layout(.Some(failed.clone()), true).is_none()
+    assert copy_layout(.Some(shot_event(failed, .BufferDone)), false).is_none()
+}
+
+test "wl: Niri settle takes focus before the first sample, not on subsequent act" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        let target = TargetId { value: "niri:12" }
+        let basis = Desktop.capture(target, true)?.token
+        let _ = Desktop.capture(chrome(), true)?
+        let _ = NiriSpy.take_niri_calls()
+        let _ = Desktop.settle(target, basis, 0, 0, [])?
+        assert NiriSpy.take_niri_calls() == ["focus 12", "capture HDMI-A-2 false"]
+        let _ = Desktop.act(target, basis, [.Key { key: "a" }], .None)?
+        assert NiriSpy.take_niri_calls() == [r#"send HDMI-A-2 100x100 [{"Key":{"key":"a","mods":[]}}]"#]
+    }
 }

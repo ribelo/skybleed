@@ -23,7 +23,7 @@ priv struct BleedWindow {
     world_id: u64
     client_id: u64
     rect: BleedRect
-    scale_x120: u32 = 120
+    output_id: u64 = 0
     app_id: str
     title: str
     focused: bool
@@ -132,6 +132,7 @@ priv fn bleed_exchange(path: str, method: str, params: str, mut files: Vec<i32>,
     let arrived = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
     let reply = std.bytes.Bytes.new()
     loop {
+        poll_gesture(fd, cancelled)?
         let got = bwl.scm_recv_raw(fd.borrow().raw_fd(), mut buf, mut arrived) catch {
             e => fail .Io { detail: "recvmsg '$method': errno ${e.code}" }
         }
@@ -182,16 +183,21 @@ priv fn bleed_result<T: std.Json>(response: jsonrpc.Response) -> T fails { Deskt
 }
 
 @derive(Copy, std.Json)
-priv struct BleedStatus { principal_world_id: u64 }
+priv struct BleedOutput { output_id: u64, scale_x120: u32 }
+
+@derive(std.Json)
+priv struct BleedStatus { principal_world_id: u64 = 1, outputs: Vec<BleedOutput> = [] }
+
+priv fn bleed_status(path: str) -> BleedStatus needs { BleedTransport } fails { DesktopError } {
+    bleed_result(BleedTransport.call(path, "status", "{}")?)?
+}
 
 /// The World that the socket speaks for: 1 is the human's.
 priv fn bleed_principal(path: str) -> u64 needs { BleedTransport } fails { DesktopError } {
-    let status: BleedStatus = bleed_result(BleedTransport.call(path, "status", "{}")?)?
-    status.principal_world_id
+    bleed_status(path)?.principal_world_id
 }
 
-priv fn bleed_windows(path: str) -> Vec<BleedWindow> needs { BleedTransport } fails { DesktopError } {
-    let principal = bleed_principal(path)?
+priv fn bleed_windows(path: str, principal: u64) -> Vec<BleedWindow> needs { BleedTransport } fails { DesktopError } {
     let windows: Vec<BleedWindow> = bleed_result(BleedTransport.call(path, "windows", "{}")?)?
     // The human socket can address all Worlds. Agent sockets can enumerate metadata
     // for other Worlds, but the compositor refuses input addressed there.
@@ -213,13 +219,13 @@ priv fn bleed_sealed(raw: i32, size: u64) -> bool needs { std.sys.Fs, bwl.ScmSys
 
 priv fn is_denied(done: Result<(), std.sys.IoError>) -> bool { done is .Err(e) && e.kind is .NotPermitted | .Denied }
 
-priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
+priv fn bleed_shot(path: str, win_id: u64, cancelled: () -> bool) -> (DesktopFrame, Vec<Rect>)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
 {
     let files: Vec<i32> = []
     defer close_bleed_files(files)
     let params = "{\"target\":{\"Window\":{\"win_id\":$win_id}},\"format\":\"memfd_rgba8\"}"
-    let response = bleed_exchange(path, "shot", params, mut files, { => false })?
+    let response = bleed_exchange(path, "shot", params, mut files, cancelled)?
     if response.error() is .Some(e) { fail bleed_error(e) }
     let shot: BleedShot = bleed_result(response)?
     let size = shot.height.to_u64() * shot.stride.to_u64()
@@ -265,7 +271,7 @@ priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>, state: st
                 reply.release()
             }
             .Shot { path, win_id, reply } => {
-                let _ = reply.send(try bleed_shot(path, win_id))
+                let _ = reply.send(try bleed_shot(path, win_id, { => state.with(|a| a.load(.Acquire)) % 4 == 2 }))
                 reply.release()
             }
         }

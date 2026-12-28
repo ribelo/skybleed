@@ -76,9 +76,13 @@ priv fn hypr_monitors(text: str) -> Vec<HyprMonitor> fails { WlClientError } {
         if !(m.scale > 0.0) || m.width == 0 || m.height == 0 { fail .Protocol { detail: "invalid monitor geometry" } }
         let transform = output_transform(m.transform)?
         let (w, h) = upright_size(transform, m.width, m.height)
+        let (lw, lh) = (std.f64.round(w.to_f64() / m.scale), std.f64.round(h.to_f64() / m.scale))
+        if !(lw >= 1.0 && lh >= 1.0 && lw <= MAX_FRAME_SIDE.to_f64() && lh <= MAX_FRAME_SIDE.to_f64()) {
+            fail .Protocol { detail: "invalid logical monitor size" }
+        }
         result.push(HyprMonitor { id: m.id, output: OutputLayout {
             name: m.name.clone(), logical_x: m.x, logical_y: m.y, physical_w: m.width, physical_h: m.height,
-            logical_w: std.f64.round(w.to_f64() / m.scale).to_u32(), logical_h: std.f64.round(h.to_f64() / m.scale).to_u32(),
+            logical_w: lw.to_u32(), logical_h: lh.to_u32(),
             scale_120: scale_in_120(m.scale), transform, focused: m.focused,
         } })
     }
@@ -153,15 +157,12 @@ priv fn HyprlandLink.refresh_needed(mut l: HyprlandLink) -> bool needs { std.sys
 priv fn HyprlandLink.outputs(mut l: HyprlandLink) -> Vec<HyprMonitor>
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WlClientError }
 {
+    let _ = l.wl.layout()?
     let monitors = hypr_monitors(ask_hypr(l.path, "j/monitors")?)?
     l.wl.hints.clear()
     for m in monitors { l.wl.hints.insert(m.output.name.clone(), m.output.clone()) }
-    let layouts = l.wl.layout()
-    for m in mut monitors {
-        for layout in layouts {
-            if layout.name == m.output.name { m.output = layout.clone(); break }
-        }
-    }
+    // IPC is a complete snapshot. A delayed wl_output event must not roll it back.
+    l.wl.ipc_geometry = true
     monitors
 }
 

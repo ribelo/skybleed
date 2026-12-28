@@ -147,13 +147,13 @@ test "desktop niri: only a target without the focus is brought up" {
         Desktop.capture(TargetId { value: "output:HDMI-A-2" }, true)?
         assert NiriSpy.take_niri_calls()
             == ["focus 12", "capture HDMI-A-2 false", "capture HDMI-A-2 false", "focus HDMI-A-2", "capture HDMI-A-2 false"]
-        // Input goes to what has the focus, so it is taken back first. Settling only looks.
+        // Settling and acting on an unfocused target both bring it into focus first; once settle takes focus, act needs no second focus.
         Desktop.capture(chrome(), true)?
         NiriSpy.take_niri_calls()
         Desktop.settle(TargetId { value: "niri:12" }, basis, 0, 0, [])?
         Desktop.act(TargetId { value: "niri:12" }, basis, [.Key { key: "a" }], .None)?
         assert NiriSpy.take_niri_calls()
-            == ["capture HDMI-A-2 false", "focus 12", r#"send HDMI-A-2 100x100 [{"Key":{"key":"a","mods":[]}}]"#]
+            == ["focus 12", "capture HDMI-A-2 false", r#"send HDMI-A-2 100x100 [{"Key":{"key":"a","mods":[]}}]"#]
     }
 }
 

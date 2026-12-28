@@ -6,11 +6,16 @@ test "broker: full Desktop conformance through a Unix socket and sealed frame" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "seat.sock")
         let listener = listen_broker(path)?
-        defer std.sys.Net.close_quiet(move listener)
+        let BrokerListener { fd: listener_fd, socket_inode, entry_inode } = move listener
+        defer std.sys.Net.close_quiet(move listener_fd)
+        let control = RunControl.new()
+        defer control.close()
         let stop = std.sync.WaitFlag.new()
         defer stop.close()
         scope {
-            let server = fork { serve_broker(path, listener, stop)? }
+            let signal = control.state.share()
+            defer signal.release_atomic()
+            let server = fork { serve_broker(path, listener_fd, socket_inode, entry_inode, stop, signal)? }
             let result = provide { Desktop.Broker(path) } { try verify_desktop_conformance(editor()) }
             stop.notify_all()
             server.join()?
@@ -26,6 +31,8 @@ priv struct TestSeat {
     focus: str = ""
     keys: Vec<str> = []
     resume: bool = false
+    track: bool = false
+    pause_hold: bool = false
 }
 
 priv layer BrokerFixture(profile: DesktopCaps, started: std.sync.Channel<bool>, log: std.sync.Shared<std.sync.Mutex<TestSeat>>): Desktop needs { std.sys.Clock } {
@@ -34,9 +41,11 @@ priv layer BrokerFixture(profile: DesktopCaps, started: std.sync.Channel<bool>, 
         [TargetInfo { id: TargetId { value: id.clone() }, app_id: "test", title: id.clone(), width: 1, height: 1, focused: false } for id in ["a", "b"]]
     }
     fn capture(target: TargetId, _include_popups: bool) -> DesktopFrame {
+        log.with_mutex { mut state => if state.track { state.keys.push("${target.value}:capture") } }
         DesktopFrame { token: tok("same:token"), width: 1, height: 1, rgba: [target.value.byte(0), 2, 3, 255] }
     }
     fn settle(_target: TargetId, since: FrameToken, _quiet_ms: u64, _timeout_ms: u64, _ignore: Vec<Rect>) -> Settled {
+        log.with_mutex { mut state => if state.track { state.keys.push("settle") } }
         Settled { token: since.clone(), quiet: true, changed_rects: [] }
     }
     fn handoff(_target: TargetId, reason: str) -> bool { reason == "transfer" }
@@ -46,13 +55,16 @@ priv layer BrokerFixture(profile: DesktopCaps, started: std.sync.Channel<bool>, 
             let name = match event {
                 .Type { text, .. } => text.clone()
                 .Key { key, .. } => key.clone()
+                .Hold { key, button, .. } => "down ${key.clone() ?? button.clone() ?? ""}"
+                .Release { key, button, .. } => "up ${key.clone() ?? button.clone() ?? ""}"
+                .Move { .. } => "move"
                 _ => fail .Protocol { detail: "unexpected input" }
             }
             log.with_mutex { mut state =>
                 let id = if profile.seat is .SharedPhysical { state.focus.clone() } else { target.value.clone() }
                 state.keys.push("$id:$name")
             }
-            if name == "first" {
+            if name == "first" || (name == "down left" && log.with_mutex({ mut state => state.pause_hold })) {
                 let _ = started.send(true)
                 let deadline = monotonic_ms() + 5000
                 while !log.with_mutex({ mut state => state.resume }) {
@@ -181,7 +193,10 @@ priv fn exercise_lanes(profile: DesktopCaps, same: bool)
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = std.path.join(dir.path(), "seat.sock")
     let listener = listen_broker(path)?
-    defer std.sys.Net.close_quiet(move listener)
+    let BrokerListener { fd: listener_fd, socket_inode, entry_inode } = move listener
+    defer std.sys.Net.close_quiet(move listener_fd)
+    let control = RunControl.new()
+    defer control.close()
     let stop = std.sync.WaitFlag.new()
     defer stop.close()
     let log = std.sync.Shared.new_mutex(TestSeat {})
@@ -190,7 +205,9 @@ priv fn exercise_lanes(profile: DesktopCaps, same: bool)
     defer started.release()
     provide { BrokerFixture(profile, started, log) } {
         scope {
-            let server = fork { serve_broker(path, listener, stop)? }
+            let signal = control.state.share()
+            defer signal.release_atomic()
+            let server = fork { serve_broker(path, listener_fd, socket_inode, entry_inode, stop, signal)? }
             let result: Result<(), DesktopError> = provide { Desktop.Broker(path) } {
                 try { check_overlap(path, started, log, same, profile.seat is .SharedPhysical) catch { std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }, _ => ? } }
             }
@@ -220,21 +237,24 @@ test "broker: stale listener only, 0600, mid-burst disconnect releases lane, par
         let path = std.path.join(dir.path(), "seat.sock")
         std.sys.Fs.write(path, std.bytes.of_str("not a socket"))?
         match move (try listen_broker(path)) {
-            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+            .Ok(fd) => { close_listener(move fd); assert false }
             .Err(_) => assert std.sys.Fs.read_text(path)? == "not a socket"
         }
         std.sys.Fs.remove(path)?
-        std.sys.Net.close_quiet(move listen_broker(path)?)
+        close_listener(move listen_broker(path)?)
         let listener = listen_broker(path)?
-        defer std.sys.Net.close_quiet(move listener)
+        let BrokerListener { fd: listener_fd, socket_inode, entry_inode } = move listener
+        defer std.sys.Net.close_quiet(move listener_fd)
         let info = std.sys.Fs.stat(path)?
         assert (info.mode & 0o777) == 0o600
         match move (try listen_broker(path)) {
-            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+            .Ok(fd) => { close_listener(move fd); assert false }
             .Err(_) => assert std.sys.Fs.stat(path)?.inode == info.inode
         }
         let log = std.sync.Shared.new_mutex(TestSeat {})
         defer log.release_mutex()
+        let control = RunControl.new()
+        defer control.close()
         let stop = std.sync.WaitFlag.new()
         defer stop.close()
         let idle = std.sys.Unix.connect(path)?
@@ -244,7 +264,9 @@ test "broker: stale listener only, 0600, mid-burst disconnect releases lane, par
         defer started.release()
         provide { BrokerFixture(physical_caps(), started, log) } {
             scope {
-                let server = fork { serve_broker(path, listener, stop)? }
+                let signal = control.state.share()
+                defer signal.release_atomic()
+                let server = fork { serve_broker(path, listener_fd, socket_inode, entry_inode, stop, signal)? }
                 let result = try {
                     let peer = std.sys.Unix.connect(path) catch { e => fail broker_io(e) }
                     std.sys.Net.send(peer, "${std.json.encode(key_burst("a", "first", .None))}\n") catch { e => {
@@ -290,6 +312,189 @@ test "broker: Argos idle wait has its own peer and does not occupy the frame tra
                 assert served.is_some()
                 assert waiting.join()?.seq == 5
             }
+        }
+    }
+}
+
+test "broker: unsealed frames are rejected and sealed ones pass" {
+    provide { std.sys.Host, bwl.ScmSys } {
+        let open = bwl.memfd_from_bytes(c"open", [1,2,3,4], false)?
+        defer std.sys.Net.close_quiet(move open)
+        let sealed = bwl.memfd_from_bytes(c"sealed", [1,2,3,4], true)?
+        defer std.sys.Net.close_quiet(move sealed)
+        assert !broker_sealed(open, 4)? && broker_sealed(sealed, 4)?
+    }
+}
+
+test "broker: old listener cannot unlink a live replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "swap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "s")
+        let old = listen_broker(path)?
+        defer close_listener(move old)
+        std.sys.Fs.remove(path)?
+        let replacement = listen_broker(path)?
+        defer close_listener(move replacement)
+        remove_listener(path, old.fd, old.socket_inode, old.entry_inode)?
+        std.sys.Net.close_quiet(move std.sys.Unix.connect(path)?)
+        assert std.sys.Fs.stat(path)?.inode == replacement.entry_inode
+    }
+}
+
+priv fn session_case(kind: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Threads, std.tasks.Tasks, bwl.SocketIo, bwl.ScmSys }
+    fails { std.sys.IoError, DesktopError }
+{
+    let dir = std.r#test.TempDir.new_in("/tmp", "owner")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(dir.path(), "s")
+    let BrokerListener { fd, socket_inode, entry_inode } = move listen_broker(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    let control = RunControl.new()
+    defer control.close()
+    let gen = control.begin_run()
+    let signal = control.state.share()
+    defer signal.release_atomic()
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    let stroke = kind == "path" || kind == "drag"
+    let log = std.sync.Shared.new_mutex(TestSeat { track: true, pause_hold: stroke })
+    defer log.release_mutex()
+    let started = std.sync.Channel.new<bool>(1)
+    defer started.release()
+    let a = TargetId { value: "a" }
+    let b = TargetId { value: "b" }
+    let basis = stamped("a", 0, tok("same:token"))
+    let event: DesktopEvent = if kind == "path" { .Path { points: [Pt { x: 0.0, y: 0.0 }, Pt { x: 1.0, y: 1.0 }] } }
+        else { .Drag { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, steps: 1 } }
+    provide { BrokerFixture(physical_caps(), started, log) } {
+        scope {
+            let server = fork { serve_broker(path, fd, socket_inode, entry_inode, stop, signal)? }
+            let result = try { try {
+                if stroke {
+                    let owner = fork { provide { Desktop.Broker(path), ControlledDesktop(signal, gen) } { try Desktop.act(a, basis, [event.clone()], .None) } }
+                    assert started.recv_timeout(3_000_000_000) is .Ok(true)
+                    let other = burst_thread(path, key_burst("b", "other", .None)) catch { e => {
+                        log.with_mutex { mut state => state.resume = true }
+                        let _ = owner.join_ok()
+                        fail e
+                    } }
+                    let pending = try status_at(path, 1)
+                    log.with_mutex { mut state => state.resume = true }
+                    assert other.join() is .Ok(.Applied { .. })
+                    assert owner.join_ok() is .Ok(.Applied { .. }) && pending is .Ok(_)
+                    assert log.with_mutex({ mut state => state.keys.clone() }) == ["a:down left","a:move","a:up left","b:other","b:Enter"]
+                } else {
+                    let competitor = fork {
+                        let _ = started.recv_timeout(3_000_000_000)
+                        provide { Desktop.Broker(path) } {
+                            try {
+                                if kind == "capture" { let _ = Desktop.capture(b, true)? }
+                                else if kind == "settle" { let _ = Desktop.settle(b, stamped("b",0,tok("same:token")), 0, 0, [])? }
+                                else { let _ = Desktop.act(b, stamped("b",0,tok("same:token")), [.Key { key: "other" }], .None)? }
+                            }
+                        }
+                    }
+                    let owner_result: Option<()> = try { provide { Desktop.Broker(path) } {
+                        let down: Vec<DesktopEvent> = [.Hold { key: .Some("Ctrl") }, .Hold { button: .Some("left") }]
+                        assert Desktop.act(a, basis, down, .None)? is .Applied { applied: 2, .. }
+                        {
+                        let dead = std.sys.Unix.connect(path)?
+                        errdefer std.sys.Net.close_quiet(move dead)
+                        let request = std.json.encode(key_burst("a", "forbidden", .None))
+                        std.sys.Net.send(dead, "$request\n")?
+                        assert status_at(path, 1)?.seat_busy
+                        std.sys.Net.close_quiet(move dead)
+                        }
+                        let _ = started.send(true)
+                        assert status_at(path, 2)?.seat_busy
+                        assert log.with_mutex({ mut state => state.keys.clone() }) == ["a:down Ctrl","a:down left"]
+                        if kind != "death" {
+                            let up: Vec<DesktopEvent> = [.Release { button: .Some("left") }, .Release { key: .Some("Ctrl") }]
+                            assert Desktop.act(a, basis, [.Move { x: 1.0, y: 1.0 }], .None)? is .Applied { .. }
+                            assert Desktop.act(a, basis, up, .None)? is .Applied { .. }
+                        }
+                    } }
+                    competitor.join_ok()?
+                    assert owner_result.is_some()
+                    let expected: Vec<str> = ["a:down Ctrl","a:down left"]
+                    if kind != "death" { expected.push("a:move") }
+expected.push("a:up left")
+                    expected.push("a:up Ctrl")
+                    expected.push(match kind { "capture" => "b:capture", "settle" => "settle", _ => "b:other" })
+                    assert log.with_mutex({ mut state => state.keys.clone() }) == expected
+                }
+            } catch { std.sys.IoError { kind: cause, .. } => fail DesktopError.Io { detail: cause.message() }, _ => ? } }
+            stop.notify_all()
+            server.join()?
+            result?
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "broker: EOF unwinds a held button then key, skips dead queued input and frees the seat" {
+    provide { std.sys.Host, std.sys.Threads.Live, bwl.ScmSys, bwl.SocketIo.Live, std.tasks.PoolTasks } { session_case("death")? }
+}
+
+@timeout(ms: 15000)
+test "broker: multi-RPC move and release exclude OutputCrop capture and settle" {
+    provide { std.sys.Host, std.sys.Threads.Live, bwl.ScmSys, bwl.SocketIo.Live, std.tasks.PoolTasks } {
+        session_case("capture")?
+        session_case("settle")?
+    }
+}
+
+@timeout(ms: 15000)
+test "broker: ControlledDesktop split Path and Drag retain seat until release" {
+    provide { std.sys.Host, std.sys.Threads.Live, bwl.ScmSys, bwl.SocketIo.Live, std.tasks.PoolTasks } {
+        session_case("path")?
+        session_case("drag")?
+    }
+}
+
+@timeout(ms: 5000)
+test "broker: shutdown cancels Bleed settle even with a silent partial reply" {
+    provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "drain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "s")
+        let remote = std.path.join(dir.path(), "bleed")
+        let listener = std.sys.Unix.listen(remote, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let BrokerListener { fd, socket_inode, entry_inode } = move listen_broker(path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let requests = std.sync.Channel.unbounded<BleedRequest>()
+        defer requests.close_drain({ move item => discard_bleed_request(move item) })
+        let control = RunControl.new()
+        defer control.close()
+        let gen = control.begin_run()
+        let signal = control.state.share()
+        defer signal.release_atomic()
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let req = BrokerRequest { method: "settle", target: TargetId { value: "7" }, basis: stamped("7", 0, bleed_token(7, 1, 2, 1)), quiet_ms: 10, timeout_ms: 60000 }
+        scope {
+            let worker = fork { serve_bleed_requests(requests, signal) }
+            let server = fork { provide { BleedTransportLive(requests), Desktop.Bleed(remote), ControlledDesktop(signal, gen) } {
+                serve_broker(path, fd, socket_inode, entry_inode, stop, signal)?
+            } }
+            let client = fork { try broker_call(path, req) }
+            let partial: Option<()> = try {
+                let peer = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let buf = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(peer, mut buf, 4096)? > 0 && buf.to_str()?.contains("wait")
+                std.sys.Net.send(peer, "{")?
+                stop.notify_all()
+                assert std.sys.Net.recv_upto(peer, mut buf, 4096)? == 0
+            }
+            stop.notify_all()
+            let result = server.join()
+            let reply = client.join_ok()
+            requests.close()
+            worker.join_ok()
+            assert partial.is_some() && control.is_cancelled(gen) && result.is_ok() && reply is .Err(.Cancelled { .. })
         }
     }
 }
