@@ -8,6 +8,20 @@ priv struct McpTargetsArgs {}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct McpReplayArgs {
+    target: str
+    plan: CompiledPlan
+    slots: Map<str, str> = Map.new()
+    allow_d1: bool = false
+}
+
+priv const REPLAY_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string"},"plan":{"type":"object","description":"Compiled plan from skybleed plan compile"},
+"slots":{"type":"object","additionalProperties":{"type":"string"}},"allow_d1":{"type":"boolean","default":false}
+},"required":["target","plan"],"additionalProperties":false}"#
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct McpAsk {
     name: str
     kind: str
@@ -21,6 +35,10 @@ priv struct McpAsk {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct McpLookArgs {
+    roi: Option<Rect> = .None
+    zoom: Option<f64> = .None
+    max_size: Option<u32> = .None
+    since_token: Option<str> = .None
     redact_rects: Vec<Rect> = []
     target: str
     ask: Vec<McpAsk> = []
@@ -112,6 +130,8 @@ priv const TARGETS_SCHEMA: str = r#"{"type":"object","properties":{},"additional
 priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
 "redact_rects":{"type":"array","description":"Black out these pixel rectangles before encoding.","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}},
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
+"roi":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false},
+"zoom":{"type":"number"},"max_size":{"type":"integer","minimum":1},"since_token":{"type":"string"},
 "ask":{"type":"array","description":"Questions about what is visible, all answered in one fast decision.","items":{"type":"object","properties":{
 "name":{"type":"string","description":"Your name for the answer."},
 "kind":{"type":"string","enum":["noul","choice","box","boxes","text","spans"],"description":"noul: probability that the answer is yes. choice: one of options. box: where one thing is. boxes: where all such things are. text: read a text."},
@@ -198,9 +218,10 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     )
     let run_tool = mcp.Tool.new(
         "desktop_run",
-        "Take planned steps in a window at full speed. Steps up to the next one with expect, repeat or at go out in one burst: all their referents are found before the first step and must not move meanwhile, such as the fields of a form. A referent that only shows up after an earlier step is looked for again then. Stops at the first step that does not work, with a status (Done, TargetNotFound, LowConfidence, NoEffect, LoopDetected, StaleExhausted, BudgetExhausted, TargetLost, Locked). An interrupted run sets stop_reason to Cancelled. Any held inputs still down at exit are released in reverse order and listed in released_holds. The steps before completed_steps are complete; input_committed tells whether the input at stopped_at was applied (None, Partial, All), so go on from there and do not repeat applied input.",
+        "Take planned steps in a window at full speed. Steps up to the next one with expect, repeat or at go out in one burst: all their referents are found before the first step and must not move meanwhile, such as the fields of a form. A referent that only shows up after an earlier step is looked for again then. Stops at the first step that does not work, with a status (Done, TargetNotFound, LowConfidence, NoEffect, LoopDetected, StaleExhausted, BudgetExhausted, TargetLost, Locked, Cancelled). An interrupted run sets stop_reason to Cancelled. Any held inputs still down at exit are released in reverse order and listed in released_holds. The steps before completed_steps are complete; input_committed tells whether the input at stopped_at was applied (None, Partial, All), so go on from there and do not repeat applied input.",
         mcp.Schema.parse(RUN_SCHEMA)?,
     )
+    let replay_tool = mcp.Tool.new("desktop_replay", "Replay a compiled plan with current frame guards. Only allow_d1 permits re-grounding on failure.", mcp.Schema.parse(REPLAY_SCHEMA)?)
     let eval_tool = mcp.Tool.new(
         "desktop_eval",
         "Run TypeScript with desktop, d1 and args. Only d1 uses a model. Check ok and events_applied before retrying. Types: skybleed://types/skybleed.d.ts or skybleed types.",
@@ -214,6 +235,7 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         targets_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
         look_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
         run_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        replay_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         eval_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         stop_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         handoff_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
@@ -238,7 +260,8 @@ priv fn answer_mcp_event(setup: McpSetup, mut session: mcp.Session, move event: 
             let _ = session.reply_resource_contents(read.id, [.Text { uri: read.uri.clone(), mime_type: .Some(TYPES_MIME), text: skybleed_dts() }])
         }
         .CallTool(call) => {
-            let result = run_mcp_tool(setup, call.name, call.arguments_raw, { _, _, _ => () })
+            let cache = GroundingCache {}
+            let result = run_mcp_tool(mut cache, setup, call.name, call.arguments_raw, { _, _, _ => () })
             let _ = session.reply_tool(call.id, move result)
         }
         _ => ()
@@ -246,7 +269,7 @@ priv fn answer_mcp_event(setup: McpSetup, mut session: mcp.Session, move event: 
 }
 
 /// Runs one tool. Every failure is a result the model can read, never a protocol error.
-priv fn run_mcp_tool(setup: McpSetup, name: str, args: str, progress: (u64, u64, str) -> ()) -> mcp.Tool.Result
+priv fn run_mcp_tool(mut cache: GroundingCache, setup: McpSetup, name: str, args: str, progress: (u64, u64, str) -> ()) -> mcp.Tool.Result
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     try {
@@ -255,8 +278,17 @@ priv fn run_mcp_tool(setup: McpSetup, name: str, args: str, progress: (u64, u64,
                 let _: McpTargetsArgs = decode_args(args)?
                 mcp.Tool.Result.structured(desktop_targets()?)?
             }
-            "desktop_look" => mcp_look(setup, decode_args(args)?)?
-            "desktop_run" => mcp_run(setup, decode_args(args)?, progress)?
+            "desktop_look" => mcp_look(mut cache, setup, decode_args(args)?)?
+            "desktop_run" => mcp_run(mut cache, setup, decode_args(args)?, progress)?
+            "desktop_replay" => {
+                let a: McpReplayArgs = decode_args(args)?
+                let result = desktop_replay(DesktopReplayRequest {
+                    target: TargetId { value: a.target.clone() }, plan: a.plan.clone(), slots: a.slots.clone(),
+                    allow_d1: a.allow_d1, journal_path: setup.journal.clone(), model: setup.model,
+                }, setup.secrets)?
+                let png = std.mem.replace(mut result.last_frame_png_base64, .None)
+                with_image(mcp.Tool.Result.structured(result)?, png)
+            }
             "desktop_eval" => mcp_eval(setup, decode_args(args)?)?
             "desktop_handoff" => {
                 let a: McpHandoffArgs = decode_args(args)?
@@ -270,7 +302,7 @@ priv fn run_mcp_tool(setup: McpSetup, name: str, args: str, progress: (u64, u64,
     }
 }
 
-priv fn mcp_look(setup: McpSetup, a: McpLookArgs) -> mcp.Tool.Result
+priv fn mcp_look(mut cache: GroundingCache, setup: McpSetup, a: McpLookArgs) -> mcp.Tool.Result
     needs { Desktop, Decider, std.sys.Clock }
     fails { ReflexError, mcp.Error }
 {
@@ -283,15 +315,17 @@ priv fn mcp_look(setup: McpSetup, a: McpLookArgs) -> mcp.Tool.Result
             target: TargetId { value: a.target.clone() },
             ask,
             include_image: a.include_image,
+            roi: a.roi, zoom: a.zoom, max_size: a.max_size, since_token: a.since_token.clone(),
             include_popups: a.include_popups,
             model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
         })?
     }
+    grounding_damage(mut cache, result.target, result.changed_rects)
     let png = std.mem.replace(mut result.image_png_base64, .None)
     with_image(mcp.Tool.Result.structured(result)?, png)
 }
 
-priv fn mcp_run(setup: McpSetup, a: McpRunArgs, progress: (u64, u64, str) -> ()) -> mcp.Tool.Result
+priv fn mcp_run(mut cache: GroundingCache, setup: McpSetup, a: McpRunArgs, progress: (u64, u64, str) -> ()) -> mcp.Tool.Result
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError, mcp.Error }
 {
@@ -304,7 +338,7 @@ priv fn mcp_run(setup: McpSetup, a: McpRunArgs, progress: (u64, u64, str) -> ())
     }
     let result = provide { MaskedDesktop(a.redact_rects) } {
         check_steps(steps)?
-        run_to_halt(DesktopRunRequest {
+        run_to_halt(mut cache, DesktopRunRequest {
             target: TargetId { value: a.target.clone() },
             steps,
             budget: a.budget,
@@ -470,7 +504,7 @@ priv fn accept_line(mut conn: McpConnection, control: RunControl, line: [u8]) ->
                 }
                 let _ = conn.session.reply_tool(call.id, move result)
             } else {
-                if call.name is "desktop_run" | "desktop_eval" && conn.active.is_none() {
+                if call.name is "desktop_run" | "desktop_eval" | "desktop_replay" && conn.active.is_none() {
                     conn.active = .Some(call.id)
                     let _ = control.begin_run()
                 }
@@ -513,23 +547,23 @@ priv fn read_calls(reader: McpReader) needs { std.sys.Stdio } fails { mcp.stdio.
 }
 
 
-priv fn serve_call(setup: McpSetup, shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, control: RunControl, call: mcp.Tool.Call)
+priv fn serve_call(mut cache: GroundingCache, setup: McpSetup, shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, control: RunControl, call: mcp.Tool.Call)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
 {
     let gen = shared.with_mutex { mut c =>
         if !c.queued.contains(call.id) { return 0u64 }
         let _ = c.queued.try_remove(0)
-        if !(call.name is "desktop_run" | "desktop_eval") { return 0u64 }
+        if !(call.name is "desktop_run" | "desktop_eval" | "desktop_replay") { return 0u64 }
         if c.active == .Some(call.id) { return control.generation() }
         c.active = .Some(call.id)
         control.begin_run()
     }
     let result = if gen == 0 {
-        if call.name is "desktop_run" | "desktop_eval" { return }
-        run_mcp_tool(setup, call.name, call.arguments_raw, { _, _, _ => () })
+        if call.name is "desktop_run" | "desktop_eval" | "desktop_replay" { return }
+        run_mcp_tool(mut cache, setup, call.name, call.arguments_raw, { _, _, _ => () })
     } else {
         provide { ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
-            run_mcp_tool(setup, call.name, call.arguments_raw, { index, total, message =>
+            run_mcp_tool(mut cache, setup, call.name, call.arguments_raw, { index, total, message =>
                 if control.is_cancelled(gen) { return }
                 shared.with_mutex { mut c =>
                     if c.session.notify_progress(call.id, mcp.Progress {
@@ -569,6 +603,7 @@ pub fn run_mcp_stdio(setup: McpSetup, control: RunControl)
             fail mcp.stdio.Error { kind: .Io, message: error.kind.message() }
         }
     }
-    while (try calls.recv()) is .Ok(call) { serve_call(setup, shared, control, call) }
+    let cache = GroundingCache {}
+    while (try calls.recv()) is .Ok(call) { serve_call(mut cache, setup, shared, control, call) }
     thread.join()?
 }

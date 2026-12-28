@@ -345,7 +345,7 @@ priv fn FramePlace.parts(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u
                 let px = (x ?? 0.0) + left
                 let py = (y ?? 0.0) + top
                 if key is .Some(k) {
-                    batch.push(key_edge(k, pressed, expect_seq))
+                    batch.push(.Key { key: k.clone(), action: .Some(if pressed { "down" } else { "up" }), expect_seq })
                 } else if button is .Some(b) {
                     if pressed { batch.push(.Down { x: px, y: py, button: b.clone(), expect_seq }) }
                     else { batch.push(.Up { x: px, y: py, button: b.clone(), expect_seq }) }

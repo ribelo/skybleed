@@ -32,7 +32,7 @@ pub fn main() -> u8
         }
     }
     let (backend, access) = match command {
-        .Look { backend, access, .. } | .Run { backend, access, .. } | .Do { backend, access, .. }
+        .Replay { backend, access, .. } | .Look { backend, access, .. } | .Run { backend, access, .. } | .Do { backend, access, .. }
         | .Eval { backend, access, .. } | .Mcp { backend, access, .. } => {
             (backend.clone(), access.clone())
         }
@@ -48,6 +48,7 @@ pub fn main() -> u8
             let text = connect_client(client, backend, path, dry_run) catch { e => return report_failure(e) }
             return print_out(text, 0)
         }
+        .Compile { .. } | .Report { .. } => return print_out(offline_output(command) catch { e => return report_failure(e) }, 0)
         .Journal { path } => return print_journal(path)
         .Types => return print_out(skybleed_dts(), 0)
     }
@@ -86,9 +87,12 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
     try {
         match command {
             .Targets { .. } => print_json(desktop_targets()?, 0)
-            .Look { target, image, ask_json, model, .. } => {
+            .Replay { target, path, slots, journal, allow_d1, model, .. } => print_run(desktop_replay(DesktopReplayRequest {
+                target: pick_target(target)?, plan: load_json<CompiledPlan>(path)?, slots: slots.clone(), journal_path: journal.clone(), allow_d1, model,
+            }, secrets)?),
+            .Look { target, image, ask_json, model, roi, zoom, max_size, since_token, .. } => {
                 let ask: Vec<NamedQuestion> = if ask_json is .Some(path) { load_json(path)? } else { [] }
-                print_json(desktop_look(DesktopLookRequest { target: pick_target(target)?, ask, include_image: image, model })?, 0)
+                print_json(desktop_look(DesktopLookRequest { target: pick_target(target)?, ask, include_image: image, model, roi, zoom, max_size, since_token: since_token.clone() })?, 0)
             }
             .Run { target, steps, budget, journal, model, escalate, return_frame, .. } => {
                 let picked = pick_target(target)?
@@ -147,7 +151,7 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                 run_mcp_stdio(McpSetup { secrets: secrets.clone(), ..setup.clone() }, control)?
                 0
             }
-            .Doctor { .. } | .Connect { .. } => EXIT_USAGE
+            .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } => EXIT_USAGE
             .Journal { path } => print_journal(path)
             .Types => print_out(skybleed_dts(), 0)
         }

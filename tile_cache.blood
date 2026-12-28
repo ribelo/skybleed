@@ -1,0 +1,74 @@
+/// FIFO per execution session. Damage can disprove a hit immediately, but never
+/// proves one: observations, masks, and even entire frames can be skipped.
+namespace skybleed
+
+priv struct GroundingCache {
+    entries: Vec<Grounding> = []
+}
+
+priv struct Grounding {
+    target: TargetId
+    width: u32
+    height: u32
+    referent: str
+    answer: JournalBox
+    neighborhood: Rect
+    tile_hashes: Vec<(u32, str)>
+}
+
+priv fn grounding_damage(mut cache: GroundingCache, target: TargetId, rects: Vec<Rect>) {
+    if rects.is_empty() { return }
+    let i = cache.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = cache.entries[i]
+        if e.target == target && rects.any(|r| rects_meet(r, e.neighborhood)) { let _ = cache.entries.try_remove(i) }
+    }
+}
+
+priv fn grounding_lookup(mut cache: GroundingCache, target: TargetId, f: DesktopFrame, referent: str) -> Option<JournalBox> {
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if e.target != target || e.referent != referent || e.width != f.width || e.height != f.height { continue }
+        if tile_fingerprints(f, e.neighborhood) == e.tile_hashes { return .Some(e.answer.clone()) }
+        let _ = cache.entries.try_remove(i)
+        break
+    }
+    .None
+}
+
+priv fn grounding_remember(mut cache: GroundingCache, target: TargetId, f: DesktopFrame, referent: str, answer: JournalBox) {
+    let .Some(b) = answer.rect else { return }
+    let a = aim_at(b, f.width, f.height).area
+    let x = a.x.to_u32() / TILE * TILE
+    let y = a.y.to_u32() / TILE * TILE
+    let right = std.num.min(f.width, (a.x.to_u32() + a.width + TILE - 1) / TILE * TILE)
+    let bottom = std.num.min(f.height, (a.y.to_u32() + a.height + TILE - 1) / TILE * TILE)
+    if right <= x || bottom <= y || (right - x).to_u64() * (bottom - y).to_u64() > 1048576 { return }
+    let neighborhood = Rect { x: x.to_i32(), y: y.to_i32(), width: right - x, height: bottom - y }
+    if cache.entries.len() == 64 { let _ = cache.entries.try_remove(0) }
+    cache.entries.push(Grounding {
+        target: target.clone(), width: f.width, height: f.height, referent: referent.clone(), answer: answer.clone(),
+        neighborhood, tile_hashes: tile_fingerprints(f, neighborhood),
+    })
+}
+
+priv fn tile_fingerprints(f: DesktopFrame, r: Rect) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let tile = std.bytes.Bytes.new()
+    let hash = std.bytes.Bytes.new()
+    let columns = (f.width + TILE - 1) / TILE
+    let y = r.y.to_u32()
+    while y < r.y.to_u32() + r.height {
+        let x = r.x.to_u32()
+        while x < r.x.to_u32() + r.width {
+            let place = Rect { x: x.to_i32(), y: y.to_i32(), width: std.num.min(TILE, f.width - x), height: std.num.min(TILE, f.height - y) }
+            hash.clear()
+            digest_tile(f, place, [], mut tile, mut hash)
+            out.push((y / TILE * columns + x / TILE, std.enc.hex_str(hash.view_of())))
+            x += TILE
+        }
+        y += TILE
+    }
+    out
+}

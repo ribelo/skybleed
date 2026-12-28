@@ -62,7 +62,7 @@ pub enum BatchInput {
     Move { x: f64, y: f64, expect_seq: Option<u64> = .None }
     Scroll { x: f64, y: f64, dx: f64, dy: f64, expect_seq: Option<u64> = .None }
     Type { text: str, redact: bool = false, expect_seq: Option<u64> = .None }
-    Key { key: str, mods: Vec<str> = [], expect_seq: Option<u64> = .None }
+    Key { key: str, mods: Vec<str> = [], action: Option<str> = .None, expect_seq: Option<u64> = .None }
 }
 
 /// Result of `ArgosTransport.input_batch`.

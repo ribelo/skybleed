@@ -379,14 +379,7 @@ priv fn ArgosClient.wire_event(c: ArgosClient, win_id: u64, event: BatchInput) -
         .Type { text, redact, expect_seq } => WireBatchEvent {
             kind: "type", expect_seq, text: .Some(text.clone()), redact: .Some(redact),
         }
-        .Key { key, mods, expect_seq } => {
-            let edge = mods == [ARGOS_DOWN] || mods == [ARGOS_UP]
-            let action = if mods == [ARGOS_DOWN] { "down" } else if edge { "up" } else { "tap" }
-            WireBatchEvent {
-                kind: "key", expect_seq, key: .Some(key.clone()),
-                mods: .Some(if edge { [] } else { mods.clone() }), action: .Some(action),
-            }
-        }
+        .Key { key, mods, action, expect_seq } => wire_batch_key(key, mods, action, expect_seq)
     }
 }
 
@@ -650,11 +643,8 @@ priv fn monotonic_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000
 }
 
-// BatchInput carries physical key names and a list of modifiers. Use the
-// reserved non-key tags only inside the transport, never on the wire.
-priv const ARGOS_DOWN: str = "\x00down"
-priv const ARGOS_UP: str = "\x00up"
-
-priv fn key_edge(key: str, pressed: bool, expect_seq: Option<u64>) -> BatchInput {
-    .Key { key: key.clone(), mods: [if pressed { ARGOS_DOWN } else { ARGOS_UP }], expect_seq }
+priv fn wire_batch_key(key: str, mods: Vec<str>, action: Option<str>, expect_seq: Option<u64>) -> WireBatchEvent {
+    WireBatchEvent {
+        kind: "key", expect_seq, key: .Some(key.clone()), mods: .Some(mods.clone()), action: .Some(action.clone() ?? "tap"),
+    }
 }

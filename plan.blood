@@ -1,0 +1,230 @@
+/// A trace contains concrete inputs, never the source of a script or model prompts.
+namespace skybleed
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlanStep {
+    pub action: Action
+    pub referent: str = ""
+    pub rect: Option<NormBox> = .None
+    pub to: Option<NormBox> = .None
+    pub expect: Option<str> = .None
+    pub ignore_rects: Vec<Rect> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub step_id: str = ""
+    /// A successful verification's masked visual witness, when available.
+    pub after_hash: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompiledPlan {
+    pub version: u32 = 1
+    pub slots: Vec<str> = []
+    pub steps: Vec<PlanStep> = []
+}
+
+priv fn point_box(x: f64, y: f64, w: u32, h: u32) -> NormBox {
+    let left = x / w.to_f64()
+    let top = y / h.to_f64()
+    NormBox { left, top, right: left, bottom: top }
+}
+
+priv fn plan_aim(rect: NormBox, w: u32, h: u32) -> Aim {
+    if rect.left == rect.right && rect.top == rect.bottom { return aim_point(rect.left * w.to_f64(), rect.top * h.to_f64()) }
+    aim_at(rect, w, h)
+}
+
+priv fn record_step(step: ReflexStep, aim: Option<Aim>, to: Option<Aim>, w: u32, h: u32) -> PlanStep {
+    let action: Action = match step.action {
+        .Type { redact: true, .. } => .Type { text: "", redact: true }
+        _ => step.action.clone()
+    }
+    PlanStep {
+        action, step_id: step.step_id.clone(), referent: step.referent.clone(), expect: step.expect.clone(),
+        ignore_rects: step.ignore_rects.clone(), width: w, height: h,
+        rect: if aim is .Some(a) { .Some(if a.source.right > a.source.left { a.source } else { point_box(a.x, a.y, w, h) }) } else { .None },
+        to: if to is .Some(a) { .Some(if a.source.right > a.source.left { a.source } else { point_box(a.x, a.y, w, h) }) } else { .None },
+    }
+}
+
+priv fn event_step(e: DesktopEvent, w: u32, h: u32, ignore: Vec<Rect>) -> PlanStep {
+    let aim: Option<Aim> = .None
+    let to: Option<Aim> = .None
+    let action: Action = match e {
+        .Click { x, y, button, clicks } => { aim = .Some(aim_point(x, y)); .Click { button: button.clone(), clicks } }
+        .Move { x, y } => { aim = .Some(aim_point(x, y)); .Move }
+        .Scroll { x, y, dx, dy } => { aim = .Some(aim_point(x, y)); .Scroll { dx, dy } }
+        .Drag { x1, y1, x2, y2, button, steps } => {
+            aim = .Some(aim_point(x1, y1))
+            to = .Some(aim_point(x2, y2))
+            .Drag { button: button.clone(), steps }
+        }
+        .Path { points, button, duration_ms } => .Path { points: points.clone(), button: button.clone(), duration_ms }
+        .Type { text, redact } => .Type { text: text.clone(), redact }
+        .Key { key, mods } => .Key { key: key.clone(), mods: mods.clone() }
+        .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+            if x is .Some(px) && y is .Some(py) { aim = .Some(aim_point(px, py)) }
+            if e is .Hold { .. } { .Hold { key: key.clone(), button: button.clone() } }
+            else { .Release { key: key.clone(), button: button.clone() } }
+        }
+    }
+    record_step(ReflexStep { action, ignore_rects: ignore.clone() }, aim, to, w, h)
+}
+
+priv fn plan_bindings(specs: Vec<str>) -> Map<str, str> fails { ReflexError } {
+    let out: Map<str, str> = Map.new()
+    for spec in specs {
+        let at = spec.find("=") catch { _ => fail invalid("slot needs name=value") }
+        let name = spec[0..at].clone()
+        if name.is_empty() || name.contains("{") || name.contains("}") || out.contains(name) { fail invalid("invalid or duplicate slot '$name'") }
+        out.insert(name, spec[at + 1..spec.len()].clone())
+    }
+    out
+}
+
+/// Bind all matches against the original text, never recursively inside a value.
+priv fn slot_text(text: str, values: Map<str, str>, compile: bool) -> str {
+    let result = ""
+    let start: u64 = 0
+    while start < text.len() {
+        let next = text.len()
+        let length: u64 = 0
+        let replacement = ""
+        for (k, v) in values.entries() {
+            let tag = "{{$k}}"
+            let needle = if compile { v.clone() } else { tag.clone() }
+            if needle.is_empty() { continue }
+            let where = text.find_from(needle, start) catch { std.NotFound {} => continue }
+            if where < next || (where == next && needle.len() > length) {
+                next = where
+                length = needle.len()
+                replacement = if compile { tag } else { v.clone() }
+            }
+        }
+        result.push(text[start..next])
+        result.push(replacement)
+        start = next + length
+    }
+    result
+}
+
+priv fn bind_step(step: PlanStep, values: Map<str, str>, compile: bool) -> PlanStep {
+    let bound = step.clone()
+    bound.referent = slot_text(step.referent, values, compile)
+    if step.expect is .Some(s) { bound.expect = .Some(slot_text(s, values, compile)) }
+    if step.action is .Type { text, redact } {
+        bound.action = .Type { text: slot_text(text, values, compile), redact }
+    }
+    if step.action is .Drag { to_referent, to_x, to_y, button, steps } {
+        bound.action = .Drag { to_referent: slot_text(to_referent, values, compile), to_x, to_y, button: button.clone(), steps }
+    }
+    if bound != step { bound.after_hash = .None }
+    bound
+}
+
+pub fn compile_plan(records: Vec<JournalRecord>, bindings: Map<str, str>) -> CompiledPlan fails { ReflexError } {
+    let plan = CompiledPlan {}
+    for (name, value) in bindings.entries() {
+        if value.is_empty() { fail invalid("slot '$name' has no literal to replace") }
+        plan.slots.push(name.clone())
+    }
+    for r in records {
+        if r.event is .RunStopped { steps, .. } | .ScriptEnded { steps, .. } {
+            for step in steps {
+                if step.action is .Type { redact: true, .. } { fail invalid("cannot replay redacted input") }
+                plan.steps.push(bind_step(step, bindings, true))
+            }
+        }
+    }
+    if plan.steps.is_empty() { fail invalid("journal contains no recorded actions") }
+    plan
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopReplayRequest {
+    pub target: TargetId
+    pub plan: CompiledPlan
+    pub slots: Map<str, str> = Map.new()
+    pub allow_d1: bool = false
+    pub journal_path: Option<str> = .None
+    pub model: ModelTier = .Small
+}
+
+priv fn check_box(b: NormBox) fails { ReflexError } {
+    if !(0.0 <= b.left && b.left <= b.right && b.right <= 1.0 && 0.0 <= b.top && b.top <= b.bottom && b.bottom <= 1.0) {
+        fail invalid("plan box is not normalized")
+    }
+}
+
+pub fn desktop_replay(a: DesktopReplayRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+{
+    if a.plan.version != 1 || a.plan.steps.is_empty() { fail invalid("expected a nonempty version 1 plan") }
+    for key in a.plan.slots {
+        if !a.slots.contains(key) { fail invalid("missing required slot '$key'") }
+    }
+    let steps: Vec<ReflexStep> = []
+    let bound: Vec<PlanStep> = []
+    for step in a.plan.steps {
+        let p = bind_step(step, a.slots, false)
+        if p.rect is .Some(b) { check_box(b)? }
+        if p.to is .Some(b) { check_box(b)? }
+        if p.action is .Script { .. } { fail invalid("plans require concrete inputs, not scripts") }
+        if p.action is .Drag { .. } && p.to.is_none() { fail invalid("missing drag destination") }
+        let action: Action = match p.action {
+            .WaitReady { timeout_ms, quiet_ms, .. } => .WaitReady { timeout_ms, quiet_ms }
+            .Drag { button, steps: count, .. } => .Drag { button: button.clone(), steps: count, to_x: .Some(0.0), to_y: .Some(0.0) }
+            _ => p.action.clone()
+        }
+        // Validation only. Run.aim always uses the current capture, not this placeholder.
+        let at: Option<DirectPoint> = if p.rect.is_some() { .Some(DirectPoint { x: 0.0, y: 0.0, token: FrameToken { opaque: "project" } }) } else { .None }
+        steps.push(ReflexStep { step_id: p.step_id.clone(), action, at, ignore_rects: p.ignore_rects.clone() })
+        bound.push(move p)
+    }
+    check_steps(steps)?
+    let budget = ReflexBudget { max_steps: steps.len().to_u32(), max_decider_calls: if a.allow_d1 { 24 } else { 0 } }
+    let req = DesktopRunRequest {
+        target: a.target.clone(), steps, budget, default_model: a.model, escalate_model: .None, journal_path: a.journal_path.clone(),
+    }
+    let cache = GroundingCache {}
+    run_to_halt(mut cache, req, .None, secrets, { _, _, _ => () }, bound)?
+}
+
+/// Build TypeScript expressions by JSON quoting literals and keys separately.
+priv fn script_text(text: str, slots: Vec<str>) -> str {
+    let expr = std.json.encode(text)
+    for key in slots {
+        let tag = "{{$key}}"
+        let q = std.json.encode(key)
+        let escaped = std.json.encode(tag)
+        expr = expr.replace(escaped[1..escaped.len() - 1], "\" + args[$q] + \"")
+    }
+    expr
+}
+
+pub fn plan_script(plan: CompiledPlan) -> str fails { ReflexError } {
+    let source = ""
+    for key in plan.slots {
+        source.push("if (args[${std.json.encode(key)}] == null) throw new Error('missing slot');\n")
+    }
+    for s in plan.steps {
+        let (w, h) = (s.width, s.height)
+        let aimed: Option<Aim> = if s.rect is .Some(b) { .Some(plan_aim(b, w, h)) } else { .None }
+        let to: Option<Aim> = if s.to is .Some(b) { .Some(plan_aim(b, w, h)) } else { .None }
+        let events: Vec<DesktopEvent> = []
+        if !(s.action is .Wait { .. } | .WaitReady { .. }) {
+            push_events(mut events, s.action, aimed, to, (w.to_f64() / 2.0, h.to_f64() / 2.0))?
+        }
+        for e in events {
+            match e {
+                .Type { text, .. } => source.push("desktop.type(${script_text(text, plan.slots)});\n")
+                .Key { key, mods } => source.push("desktop.key(${std.json.encode(key)}, ${std.json.encode(mods)});\n")
+                .Click { x, y, button, clicks } => source.push("desktop.click($x, $y, {button: ${std.json.encode(button)}, clicks: $clicks});\n")
+                _ => source.push("desktop.act([${std.json.encode(e)}]);\n")
+            }
+        }
+        let timeout = match s.action { .Wait { timeout_ms } | .WaitReady { timeout_ms, .. } => timeout_ms, _ => 2500 }
+        source.push("desktop.settle({timeout_ms: $timeout, ignore: ${std.json.encode(s.ignore_rects)}});\n")
+    }
+    source
+}

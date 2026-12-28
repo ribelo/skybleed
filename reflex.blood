@@ -181,6 +181,10 @@ priv struct LoopKey {
 
 /// What a run used and saw so far.
 priv struct Run {
+    recorded: Vec<PlanStep> = []
+    projected: Option<PlanStep> = .None
+    cache: GroundingCache = GroundingCache {}
+    cache_hits: u32 = 0
     holds: Holds = Holds {}
     run_id: str
     journal_path: Option<str>
@@ -212,6 +216,8 @@ priv struct Run {
 /// Where to aim, in pixels of the frame.
 @derive(Copy)
 priv struct Aim {
+    /// Empty for a direct pixel point.
+    source: NormBox = NormBox { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
     x: f64
     y: f64
     area: Rect
@@ -316,13 +322,33 @@ pub fn desktop_look(req: DesktopLookRequest) -> DesktopLookResult
     fails { ReflexError }
 {
     let started_ms = monotonic_ms()
-    let frame = capture_frame(req.target, req.include_popups)?
+    let changed_rects: Vec<Rect> = []
+    let unchanged = false
+    if req.since_token is .Some(token) {
+        let delta = Desktop.settle(req.target, FrameToken { opaque: token.clone() }, 0, 0, []) catch { e => fail .Desktop { err: e } }
+        // Polling desktops mint a fresh token even for byte-identical frames.
+        unchanged = delta.changed_rects.is_empty() && !delta.damage_overflow && (delta.token.opaque == token || Desktop.caps().damage == .Polling)
+        changed_rects = delta.changed_rects.clone()
+        if unchanged && req.ask.is_empty() {
+            let targets = Desktop.targets() catch { e => fail .Desktop { err: e } }
+            for t in targets {
+                if t.id != req.target { continue }
+                let (_, w, h) = look_geometry(t.width, t.height, req)?
+                return DesktopLookResult {
+                    target: req.target.clone(), token: delta.token.clone(), width: w, height: h, unchanged: true,
+                    tile_hash: "", latency_ms: monotonic_ms().saturating_sub(started_ms),
+                }
+            }
+            fail .Desktop { err: .NotFound { detail: "target disappeared" } }
+        }
+    }
+    let frame = look_pixels(capture_frame(req.target, req.include_popups)?, req)?
     let result = DesktopLookResult {
         target: req.target.clone(),
         token: frame.token.clone(),
         width: frame.width,
         height: frame.height,
-        tile_hash: masked_tile_hash(frame, []),
+        tile_hash: masked_tile_hash(frame, []), unchanged, changed_rects,
     }
     if req.include_image || !req.ask.is_empty() {
         let png = png_of(frame)?
@@ -368,7 +394,8 @@ pub fn desktop_run(req: DesktopRunRequest, secrets: Option<Vec<str>> = .None) ->
     fails { ReflexError }
 {
     check_steps(req.steps)?
-    run_to_halt(req, .None, secrets, { _, _, _ => () })?
+    let cache = GroundingCache {}
+    run_to_halt(mut cache, req, .None, secrets, { _, _, _ => () })?
 }
 
 /// Goes for `req.goal` one step at a time. It first takes the goal apart into its requirements, unless the budget is too small
@@ -397,16 +424,17 @@ pub fn desktop_do(req: DesktopDoRequest, secrets: Option<Vec<str>> = .None) -> D
         escalate_model: req.escalate_model, quiet_ms: req.quiet_ms, idle_timeout_ms: req.idle_timeout_ms,
         include_popups: req.include_popups, return_frame: req.return_frame, journal_path: req.journal_path.clone(),
     }
-    run_to_halt(terms, .Some(req.clone()), secrets, { _, _, _ => () })?
+    let cache = GroundingCache {}
+    run_to_halt(mut cache, terms, .Some(req.clone()), secrets, { _, _, _ => () })?
 }
 
 /// Takes the steps of `req`, or those that lead to the goal of `sprint`, until something ends the run.
-priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>, progress: (u64, u64, str) -> ()) -> DesktopRunResult
+priv fn run_to_halt(mut cache: GroundingCache, req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>, progress: (u64, u64, str) -> (), replay: Vec<PlanStep> = []) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
-    let run = Run { secrets: secrets.clone(), run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
+    let run = Run { cache: std.mem.replace(mut cache, GroundingCache {}), secrets: secrets.clone(), run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
     errdefer { let _ = try release_holds(mut run.holds) }
     run.note(.RunStarted {
         run_id: run.run_id.clone(), target_id: req.target.value.clone(), caps: Desktop.caps(), timestamp_ms: wall_ms(),
@@ -415,7 +443,7 @@ priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, se
         if sprint is .Some(s) {
             run.pursue(req, s.goal, s.ignore_rects)?
         } else {
-            run.take_steps(req, progress)?
+            if replay.is_empty() { run.take_steps(req, progress)? } else { run.play(req, replay)? }
             Halt { status: .Done, reason: "all ${req.steps.len()} steps are done" }
         }
     } catch {
@@ -423,13 +451,14 @@ priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, se
         ReflexError.Desktop { err: .Cancelled { released } } => {
             for name in released { run.holds.released.push(name.clone()) }
             if !released.is_empty() { run.committed = .Partial; run.events_applied += 1 }
-            cancelled_halt()
+            Halt { status: .Cancelled, reason: "Cancelled" }
         }
-        ReflexError.Decider { err: .InvalidRequest { detail: "Cancelled" } } => cancelled_halt()
+        ReflexError.Decider { err: .InvalidRequest { detail: "Cancelled" } } => Halt { status: .Cancelled, reason: "Cancelled" }
         ReflexError.Desktop { err: .NotFound { detail } } => Halt { status: .TargetLost, reason: detail.clone() }
         e => fail run.explain(e)
     }
     release_holds(mut run.holds) catch { e => fail .Desktop { err: e } }
+    cache = std.mem.replace(mut run.cache, GroundingCache {})
     let total = if sprint is .Some(_) { run.summaries.len() } else { req.steps.len() }
     run.finish(req, total, halt) catch { e => fail run.explain(e) }
 }
@@ -626,7 +655,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     }
     let usual = ScriptLimits {}
     let kept_calls: u32 = if checked { 1 } else { 0 }
-    let ended = journaled_script(run.secrets, run.run_id, DesktopEvalRequest {
+    let ended = journaled_script(mut run.recorded, run.secrets, run.run_id, DesktopEvalRequest {
         target: .Some(req.target.clone()),
         name: if path is .Some(p) && name == "<step>" { p.clone() } else { name },
         code: if path is .Some(p) && code.is_empty() { read_script(p)? } else { code },
@@ -657,7 +686,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     run.credit_step(run.at, step.step_id, result.events_applied, describe_step(step))
     run.clock_steps(run.at)
     if result.events_applied > 0 { run.current = false }
-    if result.stop_reason.is_some() { fail cancelled_halt() }
+    if result.stop_reason.is_some() { fail Halt { status: .Cancelled, reason: "Cancelled" } }
     if !result.ok {
         fail Halt { status: ended.status, reason: "the script failed: ${result.error ?? ""}" }
     }
@@ -698,6 +727,10 @@ priv fn Run.take_wait(mut run: Run, req: DesktopRunRequest, timeout_ms: u64)
     let basis = frame.token.clone()
     let longest_ms = std.num.min(timeout_ms, run.left_ms(req))
     let (old, before_png) = run.observe(req, basis, req.quiet_ms, longest_ms, step.ignore_rects)?
+    if run.journal_path.is_some() {
+        let (w, h) = run.frame_size()?
+        run.recorded.push(record_step(step, .None, .None, w, h))
+    }
     run.credit_step(run.at, step.step_id, 0, what)
     run.clock_steps(run.at)
     if !checked {
@@ -771,6 +804,7 @@ priv fn Run.observe(
     fails { ReflexError }
 {
     let settled = run.settle(req, now, quiet_ms, timeout_ms, ignore)?
+    grounding_damage(mut run.cache, req.target, settled.changed_rects)
     run.changed_rects = settled.changed_rects.clone()
     run.overflowed = settled.damage_overflow
 
@@ -821,9 +855,20 @@ priv fn Run.send(mut run: Run, req: DesktopRunRequest, end: u64, round: u32, ign
         }
         let rects = [a.area for a in burst.placed()]
         // Keys and text for whatever has the focus miss nothing when the target changes.
-        let guard: InputGuard = if rects.is_empty() { .None } else { .Region { rects, ignore: ignore.clone() } }
+        let guard: InputGuard = if rects.is_empty() && run.projected.is_some() { .WholeTarget } else if rects.is_empty() { .None } else { .Region { rects, ignore: ignore.clone() } }
         let outcome = run.apply(req, burst.basis, events, guard)?
         let whole = run.credit(req, burst, applied_of(outcome))
+        if run.journal_path.is_some() {
+            let (w, h) = run.frame_size()?
+            // Keep the entire batch private when a form mixes ordinary and secret text.
+            let private_form = events.any(|e| e is .Type { redact: true, .. })
+            for i in burst.start..whole {
+                let traced = record_step(req.steps[i], burst.aims[i - burst.start], burst.to, w, h)
+                if private_form && traced.action is .Type { .. } { traced.action = .Type { text: "", redact: true } }
+                if run.projected is .Some(p) { traced.referent = p.referent.clone(); traced.expect = p.expect.clone() }
+                run.recorded.push(move traced)
+            }
+        }
         if halted_by(outcome, events.len()) is .Some(halt) {
             run.at = whole
             fail Halt { status: halt.status, reason: halt.reason.clone() }
@@ -831,7 +876,7 @@ priv fn Run.send(mut run: Run, req: DesktopRunRequest, end: u64, round: u32, ign
         if outcome is .Applied { now, .. } {
             return (move burst, now.clone())
         }
-        if point_token(req.steps[burst.start], round) is .Some(_) {
+        if run.projected.is_some() || point_token(req.steps[burst.start], round) is .Some(_) {
             fail Halt { status: .StaleExhausted, reason: "the target changed around the point since its frame" }
         }
         run.check_retries(req, retries)?
@@ -968,6 +1013,11 @@ priv fn Run.verify(
     if matches is .Some(p) && p < least {
         fail Halt { status: .NoEffect, reason: "the field does not show the text: $p" }
     }
+    if step.expect.is_some() && !run.recorded.is_empty() && !(step.action is .Script { .. }) {
+        let last = run.recorded.len() - 1
+        let hash = run.tile_hash(step.ignore_rects)?
+        run.recorded[last].after_hash = .Some(hash)
+    }
     run.at = burst.end
 }
 
@@ -1017,6 +1067,14 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
             let guard: InputGuard = if step.aim is .Some(a) { .Region { rects: [a.area], ignore: ignore.clone() } } else { .None }
             let outcome = run.apply(req, since, events, guard)?
             let applied = applied_of(outcome)
+            if run.journal_path.is_some() {
+                let (w, h) = run.frame_size()?
+                for i in 0..applied {
+                    let traced = event_step(events[i], w, h, ignore)
+                    if i == 0 && step.aim is .Some(a) && a.source.right > a.source.left && events[i] is .Click { .. } { traced.rect = .Some(a.source) }
+                    run.recorded.push(move traced)
+                }
+            }
             if applied > 0 { run.credit_sprint(step, seen.goal_done, applied, what) }
             if halted_by(outcome, events.len()) is .Some(halt) {
                 fail Halt { status: halt.status, reason: halt.reason.clone() }
@@ -1552,7 +1610,7 @@ priv fn Run.finish(mut run: Run, req: DesktopRunRequest, total: u64, halt: Halt)
     fails { ReflexError }
 {
     let done = halt.status is .Done
-    let wants_frame = halt.reason != "Cancelled" && (req.return_frame is .Always || (req.return_frame is .OnStop && !done))
+    let wants_frame = halt.status != .Cancelled && (req.return_frame is .Always || (req.return_frame is .OnStop && !done))
     if wants_frame && !run.current && halt.status != .TargetLost {
         // The caller decides on what there is to see now. Without that it still gets the frame before.
         if (try capture_frame(req.target, req.include_popups)) is .Ok(frame) {
@@ -1562,6 +1620,7 @@ priv fn Run.finish(mut run: Run, req: DesktopRunRequest, total: u64, halt: Halt)
     let elapsed_ms = monotonic_ms().saturating_sub(run.started_ms)
     let stopped_at: Option<u32> = if done { .None } else { .Some(run.at.to_u32()) }
     run.note(.RunStopped {
+        steps: run.recorded.clone(), step_ms: [s.elapsed_ms for s in run.summaries],
         run_id: run.run_id.clone(), status: halt.status, stopped_at_step: stopped_at, input_committed: run.committed,
         events_applied: run.events_applied, reason: halt.reason.clone(), total_decider_calls: run.decider_calls,
         total_cost_usd: run.cost_usd, elapsed_ms, timestamp_ms: wall_ms(),
@@ -1569,11 +1628,12 @@ priv fn Run.finish(mut run: Run, req: DesktopRunRequest, total: u64, halt: Halt)
     DesktopRunResult {
         run_id: run.run_id.clone(),
         status: halt.status,
+        cache_hits: run.cache_hits,
         completed_steps: run.at.to_u32(),
         total_steps: total.to_u32(),
         stopped_at,
         input_committed: run.committed,
-        stop_reason: if halt.reason == "Cancelled" { .Some(.Cancelled) } else { .None },
+        stop_reason: if halt.status == .Cancelled { .Some(.Cancelled) } else { .None },
         released_holds: run.holds.released.clone(),
         events_applied: run.events_applied,
         reason: halt.reason.clone(),
@@ -1720,6 +1780,11 @@ priv fn Run.aim(mut run: Run, req: DesktopRunRequest, end: u64, round: u32) -> B
 {
     let start = run.at
     let .Some(frame) = run.frame else { fail .Encode { detail: "no frame to aim at" } }
+    if run.projected is .Some(p) {
+        let aim: Option<Aim> = if p.rect is .Some(b) { .Some(plan_aim(b, frame.width, frame.height)) } else { .None }
+        let to: Option<Aim> = if p.to is .Some(b) { .Some(plan_aim(b, frame.width, frame.height)) } else { .None }
+        return Burst { start, end, basis: frame.token.clone(), aims: [aim], to }
+    }
     let basis = point_token(req.steps[start], round) ?? frame.token.clone()
     let boxes = run.seek(req, sought_of(req.steps, start, end), start, end)?
     let aims: Vec<Option<Aim>> = []
@@ -1773,7 +1838,19 @@ priv fn Run.seek(mut run: Run, req: DesktopRunRequest, sought: Vec<Sought>, star
     if sought.is_empty() {
         return Map.new()
     }
-    let boxes = run.find_boxes(req, req.default_model, sought, start, end)?
+    let boxes: Map<str, JournalBox> = Map.new()
+    let missing: Vec<Sought> = []
+    let .Some(snapshot) = run.frame else { fail invalid("cannot ground without a frame") }
+    for q in sought {
+        if grounding_lookup(mut run.cache, req.target, snapshot, q.referent) is .Some(hit) && doubt(hit, req.thresholds).is_none() {
+            boxes.insert(q.name.clone(), hit.clone())
+            run.cache_hits += 1
+        } else { missing.push(q.clone()) }
+    }
+    if missing.is_empty() { return boxes }
+    for (name, b) in run.find_boxes(req, req.default_model, missing, start, end)?.entries() {
+        boxes.insert(name.clone(), b.clone())
+    }
     let limits = req.thresholds
     if req.escalate_model is .Some(stronger) && stronger != req.default_model {
         let doubtful: Vec<Sought> = []
@@ -1789,6 +1866,11 @@ priv fn Run.seek(mut run: Run, req: DesktopRunRequest, sought: Vec<Sought>, star
             for (name, better) in run.find_boxes(req, stronger, doubtful, start, end)?.entries() {
                 boxes.insert(name.clone(), better.clone())
             }
+        }
+    }
+    if run.frame is .Some(f) {
+        for q in missing {
+            if boxes.get_view(q.name) is .Some(b) && doubt(b, limits).is_none() { grounding_remember(mut run.cache, req.target, f, q.referent, b) }
         }
     }
     boxes
@@ -1848,6 +1930,7 @@ priv fn aim_at(b: NormBox, width: u32, height: u32) -> Aim {
     let (w, h) = (width.to_f64(), height.to_f64())
     let (left, top) = (std.f64.floor(b.left * w), std.f64.floor(b.top * h))
     Aim {
+        source: b,
         x: (b.left + b.right) * 0.5 * w,
         y: (b.top + b.bottom) * 0.5 * h,
         area: Rect {
@@ -2318,7 +2401,6 @@ priv fn tile_digests(frame: DesktopFrame, ignore_rects: Vec<Rect>) -> std.bytes.
     let digests = std.bytes.Bytes.new()
     digests.push_u32_le(frame.width)
     digests.push_u32_le(frame.height)
-    let stride = frame.width.to_u64() * 4
     let tile = std.bytes.Bytes.new()
     let top: u32 = 0
     while top < frame.height {
@@ -2327,23 +2409,7 @@ priv fn tile_digests(frame: DesktopFrame, ignore_rects: Vec<Rect>) -> std.bytes.
         while left < frame.width {
             let width = std.num.min(TILE, frame.width - left)
             let place = Rect { x: left.to_i32(), y: top.to_i32(), width, height }
-            let masks = [r for r in ignore_rects if rects_meet(r, place)]
-            tile.clear()
-            for row in 0..height {
-                let start = (top + row).to_u64() * stride + left.to_u64() * 4
-                if masks.is_empty() {
-                    tile.push_bytes(frame.rgba[start..start + width.to_u64() * 4])
-                    continue
-                }
-                for column in 0..width {
-                    let pixel = Rect { x: (left + column).to_i32(), y: (top + row).to_i32(), width: 1, height: 1 }
-                    if !masks.any(|m| rects_meet(m, pixel)) {
-                        let at = start + column.to_u64() * 4
-                        tile.push_bytes(frame.rgba[at..at + 4])
-                    }
-                }
-            }
-            digests.push_bytes(std.hash.blake3(tile))
+            digest_tile(frame, place, ignore_rects, mut tile, mut digests)
             left += width
         }
         top += height
@@ -2425,6 +2491,7 @@ priv fn Run.wait_ready(mut run: Run, req: DesktopRunRequest, timeout_ms: u64, qu
             spinner.still += slice
             spinner.age += slice
         }
+        grounding_damage(mut run.cache, req.target, settled.changed_rects)
         run.changed_rects = settled.changed_rects.clone()
         run.overflowed = settled.damage_overflow
         token = frame.token.clone()
@@ -2434,9 +2501,132 @@ priv fn Run.wait_ready(mut run: Run, req: DesktopRunRequest, timeout_ms: u64, qu
         previous = move current
     }
     let what = describe_step(step)
+    if run.journal_path.is_some() {
+        let (w, h) = run.frame_size()?
+        run.recorded.push(record_step(step, .None, .None, w, h))
+    }
     run.credit_step(run.at, step.step_id, 0, what)
     run.clock_steps(run.at)
     if !verify { run.at += 1; return }
     let burst = Burst { start: run.at, end: run.at + 1, aims: [.None], basis }
     run.verify(req, burst, step, .None, png_of(first)?, what)?
+}
+
+/// Clip in target pixels; compute the final size once to avoid an intermediate enlarged frame.
+priv fn look_geometry(w: u32, h: u32, req: DesktopLookRequest) -> (Rect, u32, u32) fails { ReflexError } {
+    let r = req.roi ?? Rect { x: 0, y: 0, width: w, height: h }
+    let x = std.num.max(0, r.x)
+    let y = std.num.max(0, r.y)
+    let right = std.num.min(w.to_i64(), r.x.to_i64() + r.width.to_i64())
+    let bottom = std.num.min(h.to_i64(), r.y.to_i64() + r.height.to_i64())
+    if right <= x.to_i64() || bottom <= y.to_i64() { fail invalid("empty look ROI") }
+    let area = Rect { x, y, width: (right - x.to_i64()).to_u32(), height: (bottom - y.to_i64()).to_u32() }
+    let scale = req.zoom ?? 1.0
+    if !(scale > 0.0) || req.max_size == .Some(0) { fail invalid("zoom and max_size must be positive") }
+    if req.max_size is .Some(n) { scale = std.num.min(scale, n.to_f64() / std.num.max(area.width, area.height).to_f64()) }
+    let width = std.num.max(1.0, std.f64.floor(area.width.to_f64() * scale + 0.5))
+    let height = std.num.max(1.0, std.f64.floor(area.height.to_f64() * scale + 0.5))
+    if width * height > 67108864.0 { fail invalid("look exceeds 64 megapixels, set max_size") }
+    (area, width.to_u32(), height.to_u32())
+}
+
+priv fn sample_axis(i: u32, length: u32, output: u32) -> (u64, u64, f64) {
+    let p = std.num.clamp((i.to_f64() + 0.5) * length.to_f64() / output.to_f64() - 0.5, 0.0, length.to_f64() - 1.0)
+    let lo = std.f64.floor(p).to_u64()
+    (lo, std.num.min(lo + 1, length.to_u64() - 1), p - lo.to_f64())
+}
+
+priv fn look_pixels(move frame: DesktopFrame, req: DesktopLookRequest) -> DesktopFrame fails { ReflexError } {
+    if req.roi.is_none() && req.zoom.is_none() && req.max_size.is_none() { return move frame }
+    let (a, width, height) = look_geometry(frame.width, frame.height, req)?
+    let stride = frame.width.to_u64()
+    let rgba = std.bytes.Bytes.with_capacity(4 * width.to_u64() * height.to_u64())
+    for y in 0..height {
+        let (y0, y1, v) = sample_axis(y, a.height, height)
+        let top = (a.y.to_u64() + y0) * stride + a.x.to_u64()
+        let bottom = (a.y.to_u64() + y1) * stride + a.x.to_u64()
+        if width == a.width && height == a.height {
+            rgba.push_bytes(frame.rgba[top * 4..(top + width.to_u64()) * 4])
+            continue
+        }
+        for x in 0..width {
+            let (x0, x1, u) = sample_axis(x, a.width, width)
+            for c in 0..4 {
+                let b = frame.rgba[4 * (top + x0) + c].to_f64() * (1.0 - u) + frame.rgba[4 * (top + x1) + c].to_f64() * u
+                let d = frame.rgba[4 * (bottom + x0) + c].to_f64() * (1.0 - u) + frame.rgba[4 * (bottom + x1) + c].to_f64() * u
+                rgba.push_byte((b * (1.0 - v) + d * v + 0.5).to_u8())
+            }
+        }
+    }
+    DesktopFrame { token: frame.token.clone(), width, height, rgba: std.bytes.Bytes.into_vec(move rgba) }
+}
+
+priv fn digest_tile(frame: DesktopFrame, place: Rect, ignore_rects: Vec<Rect>, mut tile: std.bytes.Bytes, mut digests: std.bytes.Bytes) {
+    let (left, top, width, height) = (place.x.to_u32(), place.y.to_u32(), place.width, place.height)
+    let stride = frame.width.to_u64() * 4
+    let masks = [r for r in ignore_rects if rects_meet(r, place)]
+    tile.clear()
+    for row in 0..height {
+        let start = (top + row).to_u64() * stride + left.to_u64() * 4
+        if masks.is_empty() {
+            tile.push_bytes(frame.rgba[start..start + width.to_u64() * 4])
+            continue
+        }
+        for column in 0..width {
+            let pixel = Rect { x: (left + column).to_i32(), y: (top + row).to_i32(), width: 1, height: 1 }
+            if !masks.any(|m| rects_meet(m, pixel)) {
+                let at = start + column.to_u64() * 4
+                tile.push_bytes(frame.rgba[at..at + 4])
+            }
+        }
+    }
+    digests.push_bytes(std.hash.blake3(tile))
+}
+
+/// Replay uses the same apply, settlement, hold cleanup and handback as live runs.
+/// No natural-language check is sent on the fast path. Compare a verified trace's
+/// post-frame locally instead; a parameterized step can only require visible change.
+priv fn Run.play(mut run: Run, req: DesktopRunRequest, replay: Vec<PlanStep>)
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { Halt, ReflexError }
+{
+    let live = req.clone()
+    for i in 0..replay.len() {
+        let p = replay[i]
+        run.at_ms = monotonic_ms()
+        run.projected = .Some(p.clone())
+        if !run.current { run.capture(req, p.ignore_rects)? }
+        let (w, h) = run.frame_size()?
+        if p.width != 0 && p.height != 0 && (w, h) != (p.width, p.height) {
+            let sx = w.to_f64() / p.width.to_f64()
+            let sy = h.to_f64() / p.height.to_f64()
+            if p.action is .Path { points, button, duration_ms } {
+                live.steps[i].action = .Path { points: [Pt { x: pt.x * sx, y: pt.y * sy } for pt in points], button: button.clone(), duration_ms }
+            }
+            live.steps[i].ignore_rects = [Rect {
+                x: (r.x.to_f64() * sx).to_i32(), y: (r.y.to_f64() * sy).to_i32(),
+                width: (r.width.to_f64() * sx).to_u32(), height: (r.height.to_f64() * sy).to_u32(),
+            } for r in p.ignore_rects]
+        }
+        try {
+            run.take_burst(live, i + 1, 0)?
+            if p.expect.is_some() && p.after_hash is .Some(expected) && (p.width, p.height) == (w, h) && run.tile_hash(p.ignore_rects)? != expected {
+                run.at = i
+                fail Halt { status: .NoEffect, reason: "verified frame differs from the plan" }
+            }
+        } catch {
+            Halt { status, reason } => {
+                if req.budget.max_decider_calls == 0 || p.referent.is_empty() || !(status is .NoEffect | .StaleExhausted) || run.committed == .Partial {
+                    fail Halt { status, reason: reason.clone() }
+                }
+                run.projected = .None
+                run.cache = GroundingCache {}
+                live.steps[i].referent = p.referent.clone()
+                live.steps[i].at = .None
+                live.steps[i].expect = p.expect.clone()
+                if p.action is .Drag { to_referent, .. } && !to_referent.is_empty() { live.steps[i].action = p.action.clone() }
+                run.take_burst(live, i + 1, 0)?
+            }
+            e => fail e
+        }
+    }
 }

@@ -29,9 +29,9 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     for (options, backend) in cases {
         for command in commands {
             let got: Option<BackendChoice> = match parse_cli_args(args_of(command, options))? {
-                .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
+                .Replay { backend, .. } | .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
                 | .Handoff { backend, .. } | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
-                .Doctor { .. } | .Connect { .. } | .Journal { .. } | .Types => .None
+                .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } | .Journal { .. } | .Types => .None
             }
             assert got == .Some(backend.clone())
         }

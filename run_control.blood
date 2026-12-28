@@ -103,8 +103,6 @@ priv fn release_holds(mut h: Holds) needs { Desktop } fails { DesktopError } {
     if !missed.is_empty() { fail .Io { detail: "could not release: $missed" } }
 }
 
-priv fn cancelled_halt() -> Halt { Halt { status: .BudgetExhausted, reason: "Cancelled" } }
-
 /// Wrap the two existing boundaries, including calls made by the script VM.
 /// Releases are the only inputs permitted to finish after a cancellation.
 priv layer ControlledDesktop(state: std.sync.Shared<std.sync.Atomic<u64>>, gen: u64): Desktop needs { Desktop, std.sys.Clock } {

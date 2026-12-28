@@ -9,7 +9,7 @@ pub fn cli_usage() -> str {
       doctor [--json]
       connect claude-code|codex|opencode|cursor|antigravity [SESSION] [--config-path FILE] [--dry-run]
       targets [SESSION]
-      look [SESSION] [--target ID] [--image] [--ask-json FILE] [MODELS]
+      look [SESSION] [--target ID] [--image] [--roi x,y,w,h] [--zoom N] [--max-size N] [--since-token TOKEN] [--ask-json FILE] [MODELS]
       run [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] STEP... | --steps-json FILE | --stream
       do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
@@ -19,6 +19,9 @@ pub fn cli_usage() -> str {
       types
       handoff [SESSION] [--target ID] --reason TEXT
       conformance [SESSION] [--target ID]
+      plan compile --journal FILE [--slot name=value]... [--format json|ts] [--out FILE]
+      replay [SESSION] --plan FILE [--slot name=value]... [--target ID] [--allow-d1] [--journal FILE]
+      report --journal FILE [--json]
       journal --path FILE
       mcp [SESSION] [--journal PATH] [MODELS] [--escalate small|ultra|none]
 
@@ -130,7 +133,11 @@ pub enum CliCommand {
     Doctor { json: bool }
     Connect { client: str, backend: BackendChoice, path: Option<str>, dry_run: bool }
     Targets { backend: BackendChoice }
-    Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier }
+    Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier,
+        roi: Option<Rect> = .None, zoom: Option<f64> = .None, max_size: Option<u32> = .None, since_token: Option<str> = .None }
+    Compile { journal: str, slots: Map<str, str>, format: str, out: Option<str> }
+    Replay { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, path: str, slots: Map<str, str>, allow_d1: bool, journal: Option<str>, model: ModelTier }
+    Report { journal: str, json: bool }
     Run {
         backend: BackendChoice
         access: ModelAccess
@@ -181,11 +188,11 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
     let (options, operands) = scan_args(args)?
     let .Some(name) = operands.get_cloned(0) else { fail invalid("missing command") }
     let words = operands.slice(1, operands.len())
-    if !words.is_empty() && !(name is "run" | "do" | "connect") {
+    if !words.is_empty() && !(name is "run" | "do" | "connect" | "plan") {
         fail invalid("unexpected argument '${words[0]}'")
     }
     // Taken only where they apply, so that they are refused elsewhere.
-    let (access, model) = if name is "look" | "run" | "do" | "eval" | "mcp" {
+    let (access, model) = if name is "look" | "replay" | "run" | "do" | "eval" | "mcp" {
         take_models(mut options, if name == "do" { .Ultra } else { .Small })?
     } else { (ModelAccess {}, ModelTier.Small) }
     let escalate: Option<ModelTier> = if name is "run" | "do" | "eval" | "mcp" {
@@ -204,7 +211,30 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             }
         }
         "targets" => .Targets { backend: take_backend(mut options)? }
+        "plan" => {
+            if words != ["compile"] { fail invalid("expected plan compile") }
+            let format = options.remove("--format") ?? "json"
+            if !(format is "json" | "ts") { fail invalid("--format must be json or ts") }
+            .Compile { journal: required(mut options, "--journal")?, format, out: options.remove("--out"), slots: take_slots(mut options)? }
+        }
+        "report" => .Report { journal: required(mut options, "--journal")?, json: options.remove("--json").is_some() }
+        "replay" => .Replay {
+            backend: take_backend(mut options)?, access, target: take_target(mut options), model, path: required(mut options, "--plan")?,
+            slots: take_slots(mut options)?, allow_d1: options.remove("--allow-d1").is_some(), journal: options.remove("--journal"),
+        }
         "look" => .Look {
+            roi: if options.remove("--roi") is .Some(r) { .Some(parse_mask(r) catch { _ => fail invalid("--roi needs x,y,width,height") }) } else { .None },
+            zoom: if options.remove("--zoom") is .Some(z) {
+                let zoom = std.num.parse_f64(z) catch { _ => fail invalid("invalid --zoom") }
+                if !(zoom > 0.0 && zoom.is_finite()) { fail invalid("--zoom must be positive") }
+                .Some(zoom)
+            } else { .None },
+            max_size: if options.remove("--max-size") is .Some(n) {
+                let size = std.num.parse_u64(n) catch { _ => fail invalid("invalid --max-size") }
+                if size == 0 || size > 4294967295 { fail invalid("invalid --max-size") }
+                .Some(size.to_u32())
+            } else { .None },
+            since_token: options.remove("--since-token"),
             backend: take_backend(mut options)?,
             access,
             target: take_target(mut options),
@@ -350,13 +380,14 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 i += 1
                 "auto"
             }
-            "--stream" | "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
+            "--allow-d1" | "--stream" | "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
                 if given is .Some(_) {
                     fail invalid("option '$name' takes no value")
                 }
                 ""
             }
-            "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
+            "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
+            | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
             | "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
             | "--bleed-socket" | "--wayland-display" => match given {
@@ -370,6 +401,11 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 }
             }
             _ => fail invalid("unknown option '$name'")
+        }
+        if name == "--slot" {
+            let prev: Vec<str> = if options.remove(name) is .Some(v) { std.json.decode<Vec<str>>(v) catch { _ => fail invalid("invalid slot") } } else { [] }
+            prev.push(value.clone())
+            value = std.json.encode(prev)
         }
         if name == "--redact-rect" {
             let previous = options.remove(name)
@@ -806,5 +842,31 @@ pub fn error_text(e: ReflexError) -> str {
         .Journal { err: .Io { detail } } => detail.clone()
         .Journal { err: .Decode { line, detail } } => "line $line of the journal: $detail"
         .Encode { detail } => "cannot encode $detail"
+    }
+}
+
+priv fn take_slots(mut options: Map<str, str>) -> Map<str, str> fails { ReflexError } {
+    let .Some(s) = options.remove("--slot") else { return Map.new() }
+    plan_bindings(std.json.decode<Vec<str>>(s) catch { _ => fail invalid("invalid slots") })?
+}
+
+priv fn offline_output(command: CliCommand) -> str needs { std.sys.Fs } fails { ReflexError } {
+    match command {
+        .Report { journal, json } => {
+            let records = read_journal(journal) catch { e => fail .Journal { err: e } }
+            let r = journal_report(records)
+            if json { "${std.json.encode(r)}\n" } else { report_text(r) }
+        }
+        .Compile { journal, slots, format, out } => {
+            let records = read_journal(journal) catch { e => fail .Journal { err: e } }
+            let plan = compile_plan(records, slots)?
+            let text = if format == "ts" { plan_script(plan)? } else { "${std.json.encode(plan)}\n" }
+            if out is .Some(path) {
+                std.sys.write_text(path, text) catch { e => fail invalid("cannot write '$path': ${e.kind.message()}") }
+                return ""
+            }
+            text
+        }
+        _ => fail invalid("not an offline command")
     }
 }

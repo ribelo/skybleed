@@ -1,0 +1,31 @@
+namespace skybleed
+
+test "speed: same session reuses grounded tiles with zero decisions, damage and pixels both evict" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let cache = GroundingCache {}
+        let req = run_of([click_on("Save")])
+        let damage = Rect { x: 8, y: 1, width: 1, height: 1 }
+        for i in 0..4 {
+            let shade: u8 = if i == 3 { 50 } else { 0 }
+            let script = scene([shade, 200])
+            if i == 1 { script.settles.push(SettleScript { token: tok("f1"), changed_rects: [damage] }) }
+            provide { DesktopReplay(script), ScriptedModel([[found(0, 0.95)]]) } {
+                let r = run_to_halt(mut cache, req, .None, .None, { _, _, _ => () })?
+                assert r.status == .Done
+                if i == 1 { assert r.cache_hits == 1 && r.decider_calls == 0 && ModelSpy.asked().is_empty() }
+                else { assert r.cache_hits == 0 && r.decider_calls == 1 }
+            }
+        }
+    }
+}
+
+test "speed: tile cache checks the edge pixel but ignores a change in another tile" {
+    let f = DesktopFrame { width: 1280, height: 800, token: tok("f"), rgba: Vec.filled<u8>(4096000, 5) }
+    let cache = GroundingCache {}
+    let b = JournalBox { label: "a", rect: .Some(NormBox { left: 0.25, top: 0.25, right: 0.5, bottom: 0.5 }), found: 1.0, confidence: 1.0 }
+    grounding_remember(mut cache, editor(), f, "r", b)
+    f.rgba[0] = 4
+    assert grounding_lookup(mut cache, editor(), f, "r") == .Some(b)
+    f.rgba[(399 * 1280 + 639) * 4] = 4
+    assert grounding_lookup(mut cache, editor(), f, "r").is_none() && cache.entries.is_empty()
+}

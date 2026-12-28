@@ -575,8 +575,16 @@ test "M2 Argos dispatches ordered key and button edges in local coordinates" {
             .Release { button: .Some("right"), x: .Some(11.0), y: .Some(21.0) }, .Release { key: .Some("Ctrl") },
         ]
         assert Desktop.act(win7(), basis, events, .None)? is .Applied { applied: 4, .. }
-        let sent: Vec<BatchInput> = [key_edge("Ctrl", true, .None), .Down { x: 6.0, y: 18.0, button: "right" },
-            .Up { x: 7.0, y: 19.0, button: "right" }, key_edge("Ctrl", false, .None)]
+        let sent: Vec<BatchInput> = [.Key { key: "Ctrl", action: .Some("down") }, .Down { x: 6.0, y: 18.0, button: "right" },
+            .Up { x: 7.0, y: 19.0, button: "right" }, .Key { key: "Ctrl", action: .Some("up") }]
         assert ArgosSpy.take_calls() == ["frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
     }
+}
+
+test "speed: Argos key wire format carries action separately from modifiers" {
+    for edge in ["down", "up"] {
+        let encoded = std.json.encode(wire_batch_key("Ctrl", [], .Some(edge.clone()), .Some(8)))
+        assert encoded.contains("\"action\":\"$edge\"") && encoded.contains(r#""mods":[]"#) && encoded.contains(r#""expect_seq":8"#)
+    }
+    assert std.json.encode(wire_batch_key("a", ["Ctrl"], .None, .None)).contains(r#""action":"tap""#)
 }

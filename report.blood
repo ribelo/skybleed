@@ -1,0 +1,108 @@
+/// Nearest-rank decision latencies, or step latencies for model-free traces.
+namespace skybleed
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ModelTotals {
+    pub decisions: u64 = 0
+    pub total_tokens: u64 = 0
+    pub total_cost_usd: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct JournalReport {
+    pub runs: u64 = 0
+    pub steps: u64 = 0
+    pub decisions: u64 = 0
+    pub local_decisions: u64 = 0
+    pub hosted_decisions: u64 = 0
+    pub local_cascade_share: f64 = 0.0
+    pub latency_p50_ms: u64 = 0
+    pub latency_p95_ms: u64 = 0
+    pub total_tokens: u64 = 0
+    pub total_cost_usd: f64 = 0.0
+    pub models: Map<str, ModelTotals> = Map.new()
+    pub stop_reasons: Map<str, u64> = Map.new()
+}
+
+priv fn count_stop(mut out: JournalReport, key: str) {
+    let n = out.stop_reasons.lookup(key) ?? 0
+    out.stop_reasons.insert(key.clone(), n + 1)
+}
+
+pub fn journal_report(records: Vec<JournalRecord>) -> JournalReport {
+    let out = JournalReport {}
+    let times: Vec<u64> = []
+    let step_times: Vec<u64> = []
+    let active: Map<str, u64> = Map.new()
+    for r in records {
+        match r.event {
+            .RunStarted { run_id, .. } => { out.runs += 1; active.insert(run_id.clone(), 0) }
+            .DecisionMade { model, input_tokens, cost_usd, latency_ms, .. } => {
+                count_decision(mut out, model, input_tokens, cost_usd)
+                times.push(latency_ms)
+            }
+            .InputAttempted { run_id, step_index, outcome, .. } => {
+                if applied_of(outcome) > 0 {
+                    let prev = active.lookup(run_id) ?? 0
+                    active.insert(run_id.clone(), std.num.max(prev, step_index.to_u64() + 1))
+                }
+            }
+            .RunStopped { run_id, status, step_ms, steps, .. } => {
+                let n = active.remove(run_id) ?? 0
+                out.steps += if !step_ms.is_empty() { step_ms.len() } else { std.num.max(n, steps.len()) }
+                step_times.append_copy(step_ms)
+                count_stop(mut out, std.text.show(status).replace("RunStopStatus.", ""))
+            }
+            .ScriptEnded { run_id, steps, decisions, decider_calls, cost_usd, elapsed_ms, ok, .. } => {
+                if !active.contains(run_id) {
+                    out.runs += 1
+                    out.steps += steps.len()
+                    step_times.push(elapsed_ms)
+                    count_stop(mut out, if ok { "Done" } else { "ScriptError" })
+                }
+                for d in decisions {
+                    count_decision(mut out, d.model, d.input_tokens, d.cost_usd)
+                    times.push(d.latency_ms)
+                }
+                if decisions.is_empty() && decider_calls != 0 {
+                    out.decisions += decider_calls.to_u64()
+                    out.total_cost_usd += cost_usd
+                    let m = out.models.lookup("script") ?? ModelTotals {}
+                    m.decisions += decider_calls.to_u64()
+                    m.total_cost_usd += cost_usd
+                    out.models.insert("script", m)
+                }
+            }
+            _ => ()
+        }
+    }
+    if out.decisions > 0 { out.local_cascade_share = out.local_decisions.to_f64() / out.decisions.to_f64() }
+    if times.is_empty() { times = move step_times }
+    if !times.is_empty() {
+        times.sort()
+        out.latency_p50_ms = times[(times.len() - 1) / 2]
+        out.latency_p95_ms = times[(95 * times.len() - 1) / 100]
+    }
+    out
+}
+
+priv fn report_text(r: JournalReport) -> str {
+    let s = "${r.runs} runs, ${r.steps} steps, ${r.decisions} decisions (local ${r.local_decisions}, hosted ${r.hosted_decisions}, share ${r.local_cascade_share})\n"
+    s.push("Latency p50 ${r.latency_p50_ms} ms, p95 ${r.latency_p95_ms} ms. ${r.total_tokens} tokens, USD ${r.total_cost_usd}\n")
+    for (model, m) in r.models.entries() { s.push("$model: ${m.decisions} decisions, ${m.total_tokens} tokens, USD ${m.total_cost_usd}\n") }
+    s.push("Stops: ${std.json.encode(r.stop_reasons)}\n")
+    s
+}
+
+priv fn count_decision(mut out: JournalReport, model: str, input_tokens: u64, cost_usd: f64) {
+    out.decisions += 1
+    if model == "local" || ascii_lower(model).ends_with("d1-2b") { out.local_decisions += 1 }
+    else { out.hosted_decisions += 1 }
+    out.total_tokens += input_tokens
+    out.total_cost_usd += cost_usd
+    let m = out.models.lookup(model) ?? ModelTotals {}
+    m.decisions += 1
+    m.total_tokens += input_tokens
+    m.total_cost_usd += cost_usd
+    out.models.insert(model.clone(), m)
+}

@@ -99,7 +99,7 @@ priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } 
         i += 1
         if i < line.len() && line.byte(i) == ':' {
             let key: view str = line[start + 1..i - 1]
-            payload = key is "run_id" | "target_id" | "opaque" | "tile_hash" | "model" | "label" | "action" | "why" | "reason" | "name" | "error"
+            payload = key is "run_id" | "target_id" | "opaque" | "tile_hash" | "model" | "label" | "action" | "why" | "reason" | "name" | "error" | "referent" | "to_referent" | "text" | "expect" | "step_id" | "key" | "check"
             continue
         }
         if !payload { continue }
@@ -115,18 +115,32 @@ priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } 
 
 /// Script logging normally belongs to the VM host. With redaction, keep its
 /// records in memory until scrubbed, including failures and pinned scripts.
-priv fn journaled_script(secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
+priv fn journaled_script(mut recorded: Vec<PlanStep>, secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
     let .Some(path) = req.journal_path else { return run_script(id, req, seen)? }
-    if secrets.is_none() { return run_script(id, req, seen)? }
+    let trace = std.sync.Shared.new_mutex(ScriptTrace {})
+    defer trace.release_mutex()
+    if seen is .Some(f) { trace.with_mutex { mut t => t.width = f.width; t.height = f.height } }
     let (ended, records) = provide { std.sys.MemFs } {
-        let outcome = run_script(id, DesktopEvalRequest { journal_path: .Some("/events"), ..req.clone() }, seen)?
+        let outcome = provide { TracedDesktop(trace), TracedDecider(trace) } {
+            run_script(id, DesktopEvalRequest { journal_path: .Some("/events"), ..req.clone() }, seen)?
+        }
         let events = read_journal("/events") catch { e => fail ReflexError.Journal { err: e } }
         (outcome, events)
     }
+    let steps = trace.with_mutex(|mut t: ScriptTrace| -> Vec<PlanStep> { std.mem.replace(mut t.steps, []) })
+    // Pinned scripts belong in the parent's ordered RunStopped trace.
+    if seen.is_some() { for step in steps { recorded.push(step.clone()) }; steps.clear() }
     for record in records {
-        let _ = append_journal(path, record.event, secrets) catch { e => fail .Journal { err: e } }
+        let event: JournalEvent = match record.event {
+            .ScriptEnded { run_id, name, ok, host_calls, decider_calls, cost_usd, elapsed_ms, error, timestamp_ms, .. } => .ScriptEnded {
+                run_id: run_id.clone(), name: name.clone(), ok, host_calls, decider_calls, cost_usd, elapsed_ms, error: error.clone(), timestamp_ms,
+                steps: steps.clone(), decisions: trace.with_mutex(|mut t: ScriptTrace| -> Vec<ScriptDecision> { t.decisions.clone() }),
+            }
+            _ => record.event.clone()
+        }
+        let _ = append_journal(path, event, secrets) catch { e => fail .Journal { err: e } }
     }
     ended
 }
@@ -134,8 +148,54 @@ priv fn journaled_script(secrets: Option<Vec<str>>, id: str, req: DesktopEvalReq
 priv fn journaled_eval(secrets: Option<Vec<str>>, req: DesktopEvalRequest) -> DesktopEvalResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
-    if secrets.is_none() || req.journal_path.is_none() { return desktop_eval(req)? }
+    if req.journal_path.is_none() { return desktop_eval(req)? }
     if (try std.json.Value.parse(req.args_json)) is .Err(bad) { fail invalid(bad.format()) }
     let ns = std.num.max(std.sys.Clock.wall().ns, 0)
-    journaled_script(secrets, "eval-$ns", req, .None)?.result.clone()
+    let recorded: Vec<PlanStep> = []
+    journaled_script(mut recorded, secrets, "eval-$ns", req, .None)?.result.clone()
+}
+
+/// Record only committed concrete inputs, never the source of the script.
+priv struct ScriptTrace {
+    width: u32 = 0
+    height: u32 = 0
+    steps: Vec<PlanStep> = []
+    decisions: Vec<ScriptDecision> = []
+}
+
+priv layer TracedDesktop(trace: std.sync.Shared<std.sync.Mutex<ScriptTrace>>): Desktop needs { Desktop } {
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let f = Desktop.capture(target, include_popups)?
+        trace.with_mutex { mut t => t.width = f.width; t.height = f.height }
+        f
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let outcome = Desktop.act(target, basis, events, guard)?
+        let mask: Vec<Rect> = if guard is .Region { ignore, .. } { ignore.clone() } else { [] }
+        trace.with_mutex { mut t =>
+            for i in 0..applied_of(outcome) {
+                let step = event_step(events[i], t.width, t.height, mask)
+                t.steps.push(move step)
+            }
+        }
+        outcome
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }
+}
+
+priv layer TracedDecider(trace: std.sync.Shared<std.sync.Mutex<ScriptTrace>>): Decider needs { Decider } {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
+        let reply = Decider.decide(req)?
+        trace.with_mutex { mut t =>
+            t.decisions.push(ScriptDecision {
+                model: reply.model.clone(), input_tokens: reply.input_tokens, cost_usd: reply.cost_usd, latency_ms: reply.latency_ms,
+            })
+        }
+        reply
+    }
 }

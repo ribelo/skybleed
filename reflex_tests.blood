@@ -1756,3 +1756,30 @@ test "M2 reflex auto releases LIFO on normal and error exits" {
         assert calls.len() == 3 && calls[1].contains("left") && calls[2].contains("Ctrl")
     }
 }
+
+
+test "speed: since_token skips capture and PNG, then returns damage with updated pixels" {
+    let damage = Rect { x: 1, y: 2, width: 3, height: 4 }
+    let script = scene([41])
+    script.settles = [SettleScript { token: tok("x") }, SettleScript { token: tok("y"), changed_rects: [damage] }]
+    provide { std.sys.Clock.Test, DesktopReplay(script), ScriptedModel([]) } {
+        let req = DesktopLookRequest { target: editor(), since_token: .Some("x"), include_image: true }
+        let a = desktop_look(req)?
+        assert a.unchanged && a.changed_rects.is_empty() && a.image_png_base64.is_none() && calls_of("capture").is_empty()
+        let b = desktop_look(req)?
+        assert !b.unchanged && b.changed_rects == [damage] && b.image_png_base64.is_some() && calls_of("capture").len() == 1
+    }
+}
+
+test "speed: clamped ROI, zoom and max_size bilinearly sample exact RGBA colors" {
+    let f = DesktopFrame { width: 3, height: 1, token: tok("a"), rgba: [1, 2, 3, 4, 0, 0, 0, 255, 200, 80, 40, 255] }
+    let req = DesktopLookRequest { target: editor(), roi: .Some(Rect { x: 1, y: -1, width: 8, height: 2 }), zoom: .Some(4.0), max_size: .Some(4) }
+    let p = look_pixels(f.clone(), req)?
+    assert p.width == 4 && p.height == 2 && p.rgba.slice(0, 16) == [0, 0, 0, 255, 50, 20, 10, 255, 150, 60, 30, 255, 200, 80, 40, 255]
+    req.max_size = .Some(1)
+    assert look_pixels(f.clone(), req)?.rgba == [100, 40, 20, 255]
+    req.roi = .Some(Rect { x: 7, y: 0, width: 1, height: 1 })
+    assert (try look_pixels(f, req)) is .Err(.InvalidInput { .. })
+    assert parse_cli_args(["look", "--roi", "1,-1,8,2", "--zoom", "2", "--max-size", "4", "--since-token", "x"])? is .Look {
+        zoom, max_size: .Some(4), since_token: .Some("x"), .. } && zoom == .Some(2.0)
+}

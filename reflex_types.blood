@@ -98,6 +98,10 @@ pub struct DesktopTargetsResult {
 /// Request for `desktop_look`: capture a target and optionally answer typed `d1` questions.
 @derive(std.Json, std.Eq, std.Show)
 pub struct DesktopLookRequest {
+    pub roi: Option<Rect> = .None
+    pub zoom: Option<f64> = .None
+    pub max_size: Option<u32> = .None
+    pub since_token: Option<str> = .None
     pub target: TargetId
     pub ask: Vec<NamedQuestion> = []
     pub include_image: bool = false
@@ -108,6 +112,8 @@ pub struct DesktopLookRequest {
 /// Result of `desktop_look`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct DesktopLookResult {
+    pub unchanged: bool = false
+    pub changed_rects: Vec<Rect> = []
     pub calibrated: bool = true
     pub target: TargetId
     pub token: FrameToken
@@ -172,6 +178,7 @@ pub enum StopReason { Cancelled }
 /// Structured handback returned by `desktop_run` to the calling MCP agent or CLI.
 @derive(std.Json, std.Eq, std.Show)
 pub struct DesktopRunResult {
+    pub cache_hits: u32 = 0
     pub run_id: str
     pub status: RunStopStatus
     pub completed_steps: u32

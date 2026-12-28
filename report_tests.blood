@@ -1,0 +1,38 @@
+namespace skybleed
+
+test "speed: report JSON has exact nearest ranks and cost per model over two runs" {
+    provide { std.sys.MemFs } {
+        for id in ["one", "two"] {
+            let _ = append_journal("/j", .RunStarted { run_id: id.clone(), target_id: "editor", caps: isolated_caps(), timestamp_ms: 0 })?
+            for i in 0..10 {
+                let local = i < 7
+                let _ = append_journal("/j", .DecisionMade {
+                    run_id: id.clone(), step_index: i.to_u32(), model: if local { "d1-2B" } else { "d1.3" }, boxes: [], input_tokens: 100,
+                    cost_usd: if local { 0.0 } else { 0.125 }, latency_ms: i + (if id == "one" { 1 } else { 11 }), timestamp_ms: 0,
+                })?
+            }
+            let _ = append_journal("/j", .RunStopped {
+                run_id: id.clone(), status: .Done, step_ms: [10, 20], input_committed: .All, events_applied: 2, reason: "ok",
+                total_decider_calls: 10, total_cost_usd: 0.375, elapsed_ms: 300, timestamp_ms: 300,
+            })?
+        }
+        let raw = offline_output(parse_cli_args(["report", "--journal", "/j", "--json"])?)?
+        let r = std.json.decode<JournalReport>(raw)?
+        assert r.runs == 2 && r.steps == 4 && r.decisions == 20 && r.local_decisions == 14 && r.hosted_decisions == 6
+        assert r.local_cascade_share == 0.7 && r.latency_p50_ms == 10 && r.latency_p95_ms == 19
+        assert r.total_cost_usd == 0.75 && r.total_tokens == 2000 && r.models.get("d1.3")?.total_cost_usd == 0.75
+        assert r.stop_reasons.lookup("Done") == .Some(2)
+        assert offline_output(parse_cli_args(["report", "--journal", "/j"])?)?.contains("p95 19 ms")
+    }
+}
+
+test "speed: script calls contribute actual decision latency, model and token counts once" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[noul("it", 0.9)]]) } {
+        let eval = journaled_eval(.None, DesktopEvalRequest {
+            target: .Some(editor()), code: "return d1.p('visible?');", journal_path: .Some("/j"), default_model: .Local,
+        })?
+        assert eval.ok
+        let r = journal_report(read_journal("/j")?)
+        assert r.runs == 1 && r.decisions == 1 && r.local_decisions == 1 && r.total_tokens == 1000 && r.latency_p95_ms == 400 && r.total_cost_usd == 0.5
+    }
+}

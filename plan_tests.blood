@@ -1,0 +1,105 @@
+namespace skybleed
+
+test "speed: real journal compiles parameterized JSON and runnable TypeScript; both replay without models" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        provide { DesktopReplay(scene([0, 100])), ScriptedModel([[found(0, 0.99)]]) } {
+            let run = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of([type_into("Ada field", "Hi Ada")]) })?
+            assert run.status == .Done && run.decider_calls == 1
+        }
+        let cmd = parse_cli_args(["plan", "compile", "--journal", "/j", "--slot", "who=Ada", "--slot", "greeting=Hi", "--out", "/p"])?
+        assert offline_output(cmd)?.is_empty()
+        let plan = load_json<CompiledPlan>("/p")?
+        assert plan.slots == ["who", "greeting"] && plan.steps[0].referent == "{{who}} field"
+        assert plan.steps[0].action == .Type { text: "{{greeting}} {{who}}" }
+        assert plan.steps[0].rect is .Some(b) && b.left == 0.25 && b.bottom == 0.75
+        let ts = offline_output(parse_cli_args(["plan", "compile", "--journal", "/j", "--slot", "who=Ada", "--format", "ts"])?)?
+        assert ts.contains("desktop.click(") && ts.contains("desktop.type(") && ts.contains("args[")
+        provide { DesktopReplay(scene([0, 50, 100, 150])), ScriptedModel([]) } {
+            let result = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code: ts, args_json: r#"{"who":"Mia"}"# })?
+            assert result.ok && result.decider_calls == 0 && result.events_applied == 2
+            assert calls_of("act")[1].contains("Hi Mia")
+        }
+        let command = parse_cli_args(["replay", "--plan", "/p", "--slot", "who=Max", "--slot", "greeting=Hello", "--target", "editor"])?
+        let .Replay { slots, allow_d1, .. } = command else { fail invalid("not replay") }
+        let request = DesktopReplayRequest { target: editor(), plan: plan.clone() }
+        provide { DesktopReplay(scene([0, 150])), ScriptedModel([]) } {
+            assert (try desktop_replay(request)) is .Err(.InvalidInput { .. }) && calls_of("act").is_empty()
+            let result = desktop_replay(DesktopReplayRequest { slots: slots.clone(), allow_d1, ..request })?
+            assert result.status == .Done && result.decider_calls == 0 && result.total_cost_usd == 0.0 && ModelSpy.asked().is_empty()
+            assert calls_of("act")[0] == act_call("f0", [middle_click(), .Type { text: "Hello Max" }], .Region { rects: [MIDDLE] })
+        }
+        provide { DesktopReplay(scene([0, 150])), ScriptedModel([]) } {
+            let args = "{\"target\":\"editor\",\"plan\":${std.json.encode(plan)},\"slots\":${std.json.encode(slots)}}"
+            let answer = call_tool(McpSetup {}, "desktop_replay", args)?
+            assert answer.contains(r#""decider_calls":0"#) && answer.contains(r#""status":"Done""#)
+            assert ModelSpy.asked().is_empty() && calls_of("act")[0].contains("Hello Max")
+        }
+    }
+}
+
+test "speed: replay only re-grounds shifted inputs with explicit permission" {
+    let step = PlanStep { action: .Click {}, referent: "Save", rect: .Some(NormBox { left: 0.0, top: 0.0, right: 0.25, bottom: 0.5 }) }
+    let req = DesktopReplayRequest { target: editor(), plan: CompiledPlan { steps: [step] } }
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        provide { DesktopReplay(scene([0, 0])), ScriptedModel([]) } {
+            let r = desktop_replay(req)?
+            assert r.status == .NoEffect && r.decider_calls == 0 && ModelSpy.asked().is_empty()
+        }
+        req.allow_d1 = true
+        provide { DesktopReplay(scene([0, 200])), ScriptedModel([]) } {
+            assert desktop_replay(req)?.status == .Done && ModelSpy.asked().is_empty()
+        }
+        provide { DesktopReplay(scene([0, 0, 200])), ScriptedModel([[found(0, 0.98)]]) } {
+            let r = desktop_replay(req)?
+            assert r.status == .Done && r.decider_calls == 1 && calls_of("act").len() == 2
+            assert calls_of("act")[1] == act_call("f1", [middle_click()], .Region { rects: [MIDDLE] })
+        }
+    }
+}
+
+test "speed: eval trace keeps concrete inputs rather than executable source" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let r = journaled_eval(.None, DesktopEvalRequest { target: .Some(editor()), journal_path: .Some("/j"), code: "desktop.click(8,4);" })?
+        assert r.ok
+        let plan = compile_plan(read_journal("/j")?, Map.new())?
+        assert plan.steps.len() == 1 && plan.steps[0].rect == .Some(point_box(8.0, 4.0, 32, 16))
+    }
+}
+
+test "speed: expect compares a known post-frame without d1 and re-grounds mismatched frames only on request" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let mask = Rect { x: 1, y: 1, width: 1, height: 1 }
+        let step = ReflexStep { expect: .Some("saved"), ignore_rects: [mask], ..click_on("Save") }
+        provide { DesktopReplay(scene([0, 100])), ScriptedModel([[found(0, 0.99)], [noul("postcond", 0.95)]]) } {
+            assert desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of([step]) })?.status == .Done
+        }
+        let plan = compile_plan(read_journal("/j")?, Map.new())?
+        assert plan.steps[0].after_hash.is_some() && plan.steps[0].ignore_rects == [mask] && plan.steps[0].expect == .Some("saved")
+        let req = DesktopReplayRequest { target: editor(), plan }
+        provide { DesktopReplay(scene([0, 100])), NoKey } {
+            let r = desktop_replay(req)?
+            assert r.status == .Done && r.decider_calls == 0
+        }
+        provide { DesktopReplay(scene([0, 120])), NoKey } {
+            let r = desktop_replay(req)?
+            assert r.status == .NoEffect && r.decider_calls == 0
+        }
+        req.allow_d1 = true
+        provide { DesktopReplay(scene([0, 120, 100])), ScriptedModel([[found(0, 0.99)], [noul("postcond", 0.95)]]) } {
+            let r = desktop_replay(req)?
+            assert r.status == .Done && r.decider_calls == 2 && r.events_applied == 2
+        }
+    }
+}
+
+test "speed: replay scales normalized coordinates and guards to the current target" {
+    let script = scene([0, 100])
+    for f in mut script.frames { f.width = 64; f.height = 32 }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(script), NoKey } {
+        let step = PlanStep { width: 32, height: 16, rect: .Some(NormBox { left: 0.25, top: 0.25, right: 0.75, bottom: 0.75 }), action: .Click {} }
+        let r = desktop_replay(DesktopReplayRequest { target: editor(), plan: CompiledPlan { steps: [step] } })?
+        assert r.status == .Done && r.decider_calls == 0
+        let guard = Rect { x: 16, y: 8, width: 32, height: 16 }
+        assert calls_of("act") == [act_call("f0", [.Click { x: 32.0, y: 16.0 }], .Region { rects: [guard] })]
+    }
+}

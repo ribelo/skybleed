@@ -18,6 +18,7 @@ pub enum RunStopStatus {
     LoopDetected
     StaleExhausted
     BudgetExhausted
+Cancelled
     TargetLost
     Locked
 }
@@ -97,6 +98,8 @@ pub enum JournalEvent {
         timestamp_ms: u64
     }
     ScriptEnded {
+        decisions: Vec<ScriptDecision> = []
+        steps: Vec<PlanStep> = []
         run_id: str
         name: str
         ok: bool
@@ -108,6 +111,8 @@ pub enum JournalEvent {
         timestamp_ms: u64
     }
     RunStopped {
+        steps: Vec<PlanStep> = []
+        step_ms: Vec<u64> = []
         run_id: str
         status: RunStopStatus
         stopped_at_step: Option<u32> = .None
@@ -134,4 +139,13 @@ pub struct JournalRecord {
 pub enum JournalError {
     Io { detail: str }
     Decode { line: u64, detail: str }
+}
+
+/// Per-call measurement from a script. No prompts, inputs or answers are persisted.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScriptDecision {
+    pub model: str
+    pub input_tokens: u64
+    pub cost_usd: f64
+    pub latency_ms: u64
 }
