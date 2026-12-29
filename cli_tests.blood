@@ -32,7 +32,7 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     for (options, backend) in cases {
         for command in commands {
             let got: Option<BackendChoice> = match parse_cli_args(args_of(command, options))? {
-                .Serve { backend, .. } | .Replay { backend, .. } | .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
+                .Grid { backend, .. } | .Serve { backend, .. } | .Replay { backend, .. } | .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
                 | .Handoff { backend, .. } | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
                 .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } | .Journal { .. } | .Types => .None
             }
@@ -141,7 +141,7 @@ test "cli: run takes plain steps, do takes a goal, and neither needs a target" {
     let more = parse_cli_args(["run", "--socket", "/s", "--max-steps", "25", "click One way"])?
     assert more is .Run { budget: ReflexBudget { max_steps: 25, max_decider_calls: 52, max_wall_ms: 93_750, max_stale_retries: 2 }, .. }
     assert parse_cli_args(["run", "--socket", "/s", "click One way"])? is .Run { budget: ReflexBudget { max_steps: 12, max_decider_calls: 24, .. }, .. }
-    assert cli_usage().contains("run [SESSION] [--target ID] [--max-steps N]")
+    assert cli_usage().contains("run [SESSION] [--annotate] [--target ID] [--max-steps N]")
     // Fewer steps leave the rest of the budget as it is.
     assert sprint_budget("3")? == ReflexBudget { max_steps: 3 }
     assert parse_cli_args(["conformance", "--socket", "/s"])? == .Conformance { backend: argos_at("/s"), target: .None }
@@ -405,7 +405,7 @@ test "M2 CLI parses controls and streams NDJSON steps including final unterminat
         let one = std.json.encode(ReflexStep { action: .Hold { key: .Some("Shift") } })
         let two = std.json.encode(wait_for(10))
         std.sys.Stdio.Capture.feed_text("$one\n$two")
-        assert stream_steps(run_of([]), .None) == 0
+        provide { Annotate.Off } { assert stream_steps(run_of([]), .None) == 0 }
         let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
         assert lines.len() == 2
         assert std.json.decode<DesktopRunResult>(lines[0])?.released_holds == ["Shift"]

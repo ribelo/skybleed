@@ -53,6 +53,7 @@ const desktop = Object.freeze({
   settle(opts) {
     return JSON.parse(__settle(JSON.stringify(opts ?? {})));
   },
+  mark(mark) { __mark(JSON.stringify(mark)); },
   pixel(x, y) {
     return JSON.parse(__pixel(x, y));
   },
@@ -170,6 +171,8 @@ declare const desktop: {
   act(events: DesktopEvent[], guard?: InputGuard): InputOutcome;
   /** Waits until the target stands still. */
   settle(opts?: { quiet_ms?: number; timeout_ms?: number; ignore?: Rect[] }): Settled;
+  mark(mark: { x: number; y: number; w?: number; h?: number; to_x?: number; to_y?: number;
+    kind?: 'Box' | 'Crosshair' | 'Ripple' | 'Trail' | 'Chip' | 'Grid'; label?: string; ttl_ms?: number; step?: number }): void;
   pixel(x: number, y: number): Pixel;
   targets(): { caps: DesktopCaps; targets: TargetInfo[] };
   /** Goes on with another target, such as "win:2". */
@@ -338,6 +341,12 @@ pub fn desktop_eval(req: DesktopEvalRequest) -> DesktopEvalResult
 priv fn run_script(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
     needs { Desktop, Decider, std.sys.Clock }
 {
+    provide { Annotate.Off } { run_script_live(run_id, req, seen) }
+}
+
+priv fn run_script_live(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
+    needs { Annotate, Desktop, Decider, std.sys.Clock }
+{
     let started_ms = monotonic_ms()
     let start = ScriptRun { req: req.clone(), target: req.target.clone() }
     if seen is .Some(frame) { start.show(frame.clone()) }
@@ -395,7 +404,7 @@ priv fn ScriptRun.outcome(mut s: ScriptRun, run_id: str, ended: ps.Outcome) -> S
 /// The limits and the globals of the VM.
 priv fn script_spec(req: DesktopEvalRequest) -> ps.RunSpec {
     let globals: Vec<ps.Global> = [.Value { name: "__args_json", value: ps.str(req.args_json) }]
-    for name in ["__act", "__settle", "__ask", "__targets", "__use", "__pixel"] { globals.push(.HostFn { name: name.clone() }) }
+    for name in ["__act", "__settle", "__ask", "__targets", "__use", "__pixel", "__mark"] { globals.push(.HostFn { name: name.clone() }) }
     ps.RunSpec {
         globals,
         typescript: true,
@@ -430,7 +439,7 @@ priv fn status_kind(status: RunStopStatus) -> str {
 }
 
 /// The host functions of the script whose state is `held`.
-priv layer ScriptHost(held: std.sync.Shared<std.sync.Mutex<ScriptRun>>): ps.Host needs { Desktop, Decider } {
+priv layer ScriptHost(held: std.sync.Shared<std.sync.Mutex<ScriptRun>>): ps.Host needs { Desktop, Decider, Annotate } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         held.with_mutex(|mut s: ScriptRun| -> ps.Return {
             match (try s.serve(name, args)) {
@@ -450,7 +459,7 @@ priv layer ScriptHost(held: std.sync.Shared<std.sync.Mutex<ScriptRun>>): ps.Host
 }
 
 /// Answers the host function `name` in JSON.
-priv fn ScriptRun.serve(mut s: ScriptRun, name: str, args: Vec<ps.Value>) -> str needs { Desktop, Decider } fails { ps.Failure } {
+priv fn ScriptRun.serve(mut s: ScriptRun, name: str, args: Vec<ps.Value>) -> str needs { Annotate, Desktop, Decider } fails { ps.Failure } {
     if s.host_calls >= s.req.limits.max_host_calls {
         fail ps.failure("BudgetExhausted", "all ${s.req.limits.max_host_calls} calls of desktop and d1 are used")
     }
@@ -461,6 +470,15 @@ priv fn ScriptRun.serve(mut s: ScriptRun, name: str, args: Vec<ps.Value>) -> str
         "__ask" => s.ask(json_arg(args, 0, "the questions")?, json_arg(args, 1, "the options of d1")?, flag_arg(args, 2))?
         "__targets" => std.json.encode(desktop_targets() catch { e => fail script_failure(e) })
         "__use" => s.switch_to(text_arg(args, 0)?)?
+        "__mark" => {
+            let mark: AnnotateMark = json_arg(args, 0, "mark")?
+            check_mark(mark) catch { e => fail script_failure(e) }
+            if Annotate.backend() != "off" {
+                let target = s.active() catch { ps.Failure { .. } => return "null" }
+                let _ = Annotate.show(target, [mark], false)
+            }
+            "null"
+        }
         "__pixel" => s.pixel(number_arg(args, 0)?, number_arg(args, 1)?)?
         _ => fail ps.failure("NotFound", "there is no function '$name'")
     }
@@ -778,4 +796,47 @@ priv fn ScriptRun.last_frame(mut s: ScriptRun, ok: bool) -> Option<str> needs { 
         return .Some(std.enc.base64_str(png.bytes, .Standard))
     }
     .None
+}
+
+// Keep the journal around the entire VM run, including failed script calls. The host
+// needs Annotate while the VM runs, not after the script has returned.
+priv fn sight_script(mut recorded: Vec<PlanStep>, secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+{
+    if req.code.trim().is_empty() {
+        fail .InvalidInput { detail: "the script is empty" }
+    }
+    if req.code.len() > req.limits.max_source_bytes {
+        fail .InvalidInput { detail: "the script has ${req.code.len()} bytes, more than ${req.limits.max_source_bytes}" }
+    }
+    let .Some(path) = req.journal_path else { return run_script_live(id, req, seen) }
+    let _ = append_journal(path, .ScriptStarted {
+        run_id: id.clone(), name: req.name.clone(), target_id: if req.target is .Some(t) { t.value.clone() } else { "" },
+        code_bytes: req.code.len(), timestamp_ms: wall_ms(),
+    }, secrets) catch { e => fail .Journal { err: e } }
+    let trace = std.sync.Shared.new_mutex(ScriptTrace {})
+    defer trace.release_mutex()
+    if seen is .Some(f) { trace.with_mutex { mut t => t.width = f.width; t.height = f.height } }
+    let ended = provide { TracedDesktop(trace), TracedDecider(trace) } {
+        run_script_live(id, req, seen)
+    }
+    let steps = trace.with_mutex(|mut t: ScriptTrace| -> Vec<PlanStep> { std.mem.replace(mut t.steps, []) })
+    // Pinned scripts belong in the parent's ordered RunStopped trace.
+    if seen.is_some() { for step in steps { recorded.push(step.clone()) }; steps.clear() }
+    let _ = append_journal(path, .ScriptEnded {
+        run_id: id.clone(), name: req.name.clone(), ok: ended.result.ok, host_calls: ended.result.host_calls,
+        decider_calls: ended.result.decider_calls, cost_usd: ended.result.total_cost_usd, elapsed_ms: ended.result.elapsed_ms,
+        error: ended.result.error.clone(), timestamp_ms: wall_ms(),
+        steps, decisions: trace.with_mutex(|mut t: ScriptTrace| -> Vec<ScriptDecision> { std.mem.take(mut t.decisions) }),
+    }, secrets) catch { e => fail .Journal { err: e } }
+    ended
+}
+
+priv fn sight_eval(secrets: Option<Vec<str>>, req: DesktopEvalRequest) -> DesktopEvalResult
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+{
+    if (try std.json.Value.parse(req.args_json)) is .Err(bad) { fail invalid(bad.format()) }
+    let ns = std.num.max(std.sys.Clock.wall().ns, 0)
+    let recorded: Vec<PlanStep> = []
+    sight_script(mut recorded, secrets, "eval-$ns", req, .None)?.result.clone()
 }

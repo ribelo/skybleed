@@ -36,7 +36,7 @@ pub fn main() -> u8
         | .Eval { backend, access, .. } | .Mcp { backend, access, .. } => {
             (backend.clone(), access.clone())
         }
-        .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
+        .Grid { backend, .. } | .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
         .Serve { socket, backend } => {
             let signals = std.sys.Signals.open([.Int, .Term]) catch { e => return report_failure(.Desktop { err: broker_io(e) }) }
             defer { std.sys.Signals.close(move signals) ?? () }
@@ -98,11 +98,26 @@ pub fn main() -> u8
     }
 }
 
-priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: RunControl) -> u8
-    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
+priv fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control: RunControl) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider, Annotate }
 {
     try {
         match command {
+            .Grid { target, step, ttl_ms, out, .. } => {
+                let picked = pick_target(target)?
+                let grid = AnnotateMark { kind: .Grid, x: 0, y: 0, step, ttl_ms: std.num.max(1, ttl_ms) }
+                if out is .Some(path) {
+                    let frame = capture_frame(picked, true)?
+                    paint_marks(mut frame, [grid.clone()])
+                    let png = png_of(frame)?
+                    std.sys.Fs.write(path, png.bytes) catch { e => fail invalid("cannot write '$path': ${e.kind.message()}") }
+                }
+                if ttl_ms > 0 && Annotate.backend() != "off" {
+                    let _ = Annotate.show(picked, [grid], true)
+                    std.sys.Clock.sleep(std.time.Duration { ns: ttl_ms.to_i64() * 1_000_000 })
+                }
+                0
+            }
             .Targets { .. } => print_json(desktop_targets()?, 0)
             .Replay { target, path, slots, journal, allow_d1, model, .. } => print_run(desktop_replay(DesktopReplayRequest {
                 target: pick_target(target)?, plan: load_json<CompiledPlan>(path)?, slots: slots.clone(), journal_path: journal.clone(), allow_d1, model,
@@ -111,7 +126,7 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                 let ask: Vec<NamedQuestion> = if ask_json is .Some(path) { load_json(path)? } else { [] }
                 print_json(desktop_look(DesktopLookRequest { target: pick_target(target)?, ask, include_image: image, model, roi, zoom, max_size, since_token: since_token.clone() })?, 0)
             }
-            .Run { target, steps, budget, journal, model, escalate, return_frame, .. } => {
+            .Run { annotate, target, steps, budget, journal, model, escalate, return_frame, .. } => {
                 let picked = pick_target(target)?
                 let planned: Vec<ReflexStep> = match steps {
                     .Stream => return stream_steps(DesktopRunRequest {
@@ -121,7 +136,7 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                     .File { path } => load_json(path)?
                     .Given { steps } => steps.clone()
                 }
-                print_run(desktop_run(DesktopRunRequest {
+                let request = DesktopRunRequest {
                     target: picked,
                     steps: planned,
                     budget,
@@ -129,7 +144,8 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                     escalate_model: escalate,
                     return_frame,
                     journal_path: journal.clone(),
-                }, secrets)?)
+                }
+                print_run(if annotate { sight_run(request, secrets)? } else { desktop_run(request, secrets)? })
             }
             .Do { target, goal, budget, journal, model, escalate, return_frame, .. } => print_run(desktop_do(DesktopDoRequest {
                 target: pick_target(target)?,
@@ -140,9 +156,9 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                 return_frame,
                 journal_path: journal.clone(),
             }, secrets)?)
-            .Eval { target, script, args_json, journal, model, escalate, return_frame, .. } => {
+            .Eval { annotate, target, script, args_json, journal, model, escalate, return_frame, .. } => {
                 let (name, code) = load_script(script)?
-                let result = journaled_eval(secrets, DesktopEvalRequest {
+                let request = DesktopEvalRequest {
                     target: target.clone(),
                     name,
                     code,
@@ -151,7 +167,8 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
                     escalate_model: escalate,
                     return_frame,
                     journal_path: journal.clone(),
-                })?
+                }
+                let result = if annotate { sight_eval(secrets, request)? } else { journaled_eval(secrets, request)? }
                 std.sys.Stdio.eprintln(eval_summary(result))
                 print_json(result, if result.ok { 0 } else { EXIT_FAILURE })
             }
@@ -215,7 +232,7 @@ priv fn print_out(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn run_bleed_command(path: str, command: CliCommand, rects: Vec<Rect>, secrets: Option<Vec<str>>, control: RunControl) -> u8
-    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Unix, bwl.ScmSys, Decider, std.tasks.Tasks }
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Env, bwl.ScmSys, Decider, std.tasks.Tasks }
 {
     let requests = std.sync.Channel.new<BleedRequest>(1)
     defer requests.close_drain({ move item => discard_bleed_request(move item) })
@@ -233,7 +250,7 @@ priv fn run_bleed_command(path: str, command: CliCommand, rects: Vec<Rect>, secr
 /// Read no further than the next line before dispatch. Each line is a complete
 /// run (including hold cleanup), so a producer may wait for its result.
 priv fn stream_steps(req: DesktopRunRequest, secrets: Option<Vec<str>>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
+    needs { Annotate, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
 {
     let input = line_input(16_777_216) catch { e => return report_failure(invalid(e.message)) }
     let status: u8 = 0
@@ -242,7 +259,7 @@ priv fn stream_steps(req: DesktopRunRequest, secrets: Option<Vec<str>>) -> u8
         let .Some(raw) = move line else { return status }
         let result = try {
             let step = std.json.decode_bytes<ReflexStep>(raw) catch { e => fail invalid(e.format()) }
-            desktop_run(DesktopRunRequest { steps: [step], ..req.clone() }, secrets)?
+            sight_run(DesktopRunRequest { steps: [step], ..req.clone() }, secrets)?
         }
         match result {
             .Ok(done) => {
@@ -294,5 +311,35 @@ priv fn read_line(mut input: LineInput) -> Option<std.bytes.Bytes>
             .TooLong { consumed } => { input.offset += consumed; return .Some(std.bytes.Bytes.new()) }
             .Line { consumed } => { input.offset += consumed; return .Some(move out) }
         }
+    }
+}
+
+priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: RunControl) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.tasks.Tasks }
+{
+    let backend = match command {
+        .Grid { backend, ttl_ms, .. } if ttl_ms > 0 && !(backend is .Broker { .. }) => backend.clone()
+        .Run { backend, annotate: true, .. } | .Replay { backend, annotate: true, .. } | .Mcp { backend, annotate: true, .. } | .Eval { backend, annotate: true, .. } if !(backend is .Broker { .. }) => backend.clone()
+        _ => return provide { Annotate.Off } { execute_command(command, secrets, control) }
+    }
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let cursor = std.sync.Shared.new_mutex(SightCursor {})
+    defer cursor.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    let env = std.sys.Env.snapshot()
+    defer wake.close_drain({ move _ => () })
+    scope {
+        let route = backend.clone()
+        let worker = provide { std.sys.Env.Fixed(env) } { fork { sight_worker(route, state, wake) } }
+        let status = match backend {
+            .Argos { .. } => provide { Annotate.Argos(state, wake), SightDesktop(cursor) } { execute_command(command, secrets, control) }
+            .Bleed { .. } => provide { Annotate.Bleed(state, wake), SightDesktop(cursor) } { execute_command(command, secrets, control) }
+            .Broker { .. } => provide { Annotate.Off } { execute_command(command, secrets, control) }
+            _ => provide { Annotate.Wayland(state, wake), SightDesktop(cursor) } { execute_command(command, secrets, control) }
+        }
+        wake.close()
+        worker.join_ok()
+        status
     }
 }

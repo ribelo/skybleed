@@ -1,0 +1,30 @@
+/// Optional visual feedback. Every point is in the target frame, never in desktop logical units.
+namespace skybleed
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum MarkKind { Box, Crosshair, Ripple, Trail, Chip, Grid }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AnnotateMark {
+    pub x: i32
+    pub y: i32
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub to_x: Option<i32> = .None
+    pub to_y: Option<i32> = .None
+    pub kind: MarkKind = .Box
+    pub label: Option<str> = .None
+    pub ttl_ms: u64 = 800
+    pub step: u32 = 100
+}
+
+/// The return count describes the accepted marks, not a compositor acknowledgement.
+pub service Annotate default Annotate.Off {
+    fn backend() -> str
+    fn show(target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64
+}
+
+pub layer Annotate.Off: Annotate {
+    fn backend() -> str { "off" }
+    fn show(_target: TargetId, _marks: Vec<AnnotateMark>, _clear: bool) -> u64 { 0 }
+}

@@ -427,6 +427,21 @@ priv fn run_to_halt(mut cache: GroundingCache, req: DesktopRunRequest, sprint: O
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
+    provide { Annotate.Off } { run_with_sight(mut cache, req, sprint, secrets, progress, replay)? }
+}
+
+priv fn sight_run(req: DesktopRunRequest, secrets: Option<Vec<str>>) -> DesktopRunResult
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+{
+    check_steps(req.steps)?
+    let cache = GroundingCache {}
+    run_with_sight(mut cache, req, .None, secrets, { _, _, _ => () })?
+}
+
+priv fn run_with_sight(mut cache: GroundingCache, req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>, progress: (u64, u64, str) -> (), replay: Vec<PlanStep> = []) -> DesktopRunResult
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
     let run = Run { cache: std.mem.replace(mut cache, GroundingCache {}), secrets: secrets.clone(), run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
     errdefer { let _ = try release_holds(mut run.holds) }
@@ -520,7 +535,7 @@ priv fn is_point(x: f64, y: f64) -> bool {
 
 /// Takes all steps, or fails with what stopped it.
 priv fn Run.take_steps(mut run: Run, req: DesktopRunRequest, progress: (u64, u64, str) -> ())
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
     while run.at < req.steps.len() {
@@ -544,7 +559,7 @@ priv fn Run.take_steps(mut run: Run, req: DesktopRunRequest, progress: (u64, u64
 
 /// Takes the step at hand until its condition holds.
 priv fn Run.take_repeated(mut run: Run, req: DesktopRunRequest, repeat: RepeatSpec)
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
     let step = run.at
@@ -581,7 +596,7 @@ priv fn burst_end(steps: Vec<ReflexStep>, start: u64, limit: u64) -> u64 {
 /// Takes the steps from the one at hand to `end` as one input, and moves on to the first that is not complete. A step
 /// that is repeated is complete once its condition holds, and `round` counts how often it was taken before.
 priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u32)
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
     if req.steps[run.at].action is .Script { .. } {
@@ -639,7 +654,7 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
 /// Runs the script of the step at hand on the target. It may do without any input, but what it did is given the time to show
 /// before the next step.
 priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
     let step = req.steps[run.at].clone()
@@ -656,7 +671,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     }
     let usual = ScriptLimits {}
     let kept_calls: u32 = if checked { 1 } else { 0 }
-    let ended = journaled_script(mut run.recorded, run.secrets, run.run_id, DesktopEvalRequest {
+    let ended = sight_script(mut run.recorded, run.secrets, run.run_id, DesktopEvalRequest {
         target: .Some(req.target.clone()),
         name: if path is .Some(p) && name == "<step>" { p.clone() } else { name },
         code: if path is .Some(p) && code.is_empty() { read_script(p)? } else { code },
@@ -2631,7 +2646,7 @@ priv fn digest_tile(frame: DesktopFrame, place: Rect, ignore_rects: Vec<Rect>, m
 /// A matching post-frame is a local witness. A missing or mismatched one
 /// requires explicit model permission, never a second input.
 priv fn Run.play(mut run: Run, req: DesktopRunRequest, replay: Vec<PlanStep>)
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { Halt, ReflexError }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { Halt, ReflexError }
 {
     let live = req.clone()
     for i in 0..replay.len() {
@@ -2699,4 +2714,70 @@ priv fn Run.play(mut run: Run, req: DesktopRunRequest, replay: Vec<PlanStep>)
             run.recorded[last].after_hash = .Some(hash)
         }
     }
+}
+
+// Installed only on the opt-in path, below journal and cancellation layers. Applies equally
+// to replay and direct PsychoScript actions. Never display typed content or key values.
+priv struct SightCursor {
+    target: str = ""
+    previous: Option<(i32, i32)> = .None
+    count: u64 = 0
+}
+
+priv fn sight_coord(n: f64) -> i32 {
+    if n.is_finite() { std.num.clamp(n, -1000000.0, 1000000.0).to_i32() } else { 0 }
+}
+
+priv fn sight_marks(mut cursor: SightCursor, target: TargetId, events: Vec<DesktopEvent>) -> Vec<AnnotateMark> {
+    if cursor.target != target.value { cursor = SightCursor { target: target.value.clone() } }
+    let marks: Vec<AnnotateMark> = []
+    for e in events {
+        let (x, y, label) = match e {
+            .Click { x, y, .. } => (sight_coord(x), sight_coord(y), "Click")
+            .Scroll { x, y, .. } => (sight_coord(x), sight_coord(y), "Scroll")
+            .Move { x, y } => (sight_coord(x), sight_coord(y), "Move")
+            .Drag { x1, y1, x2, y2, .. } => {
+                cursor.previous = .Some((sight_coord(x1), sight_coord(y1)))
+                (sight_coord(x2), sight_coord(y2), "Drag")
+            }
+            .Path { points, .. } if !points.is_empty() => {
+                cursor.previous = .Some((sight_coord(points[0].x), sight_coord(points[0].y)))
+                let end = points[points.len() - 1]
+                (sight_coord(end.x), sight_coord(end.y), "Path")
+            }
+            .Hold { x: .Some(x), y: .Some(y), .. } | .Release { x: .Some(x), y: .Some(y), .. } => (sight_coord(x), sight_coord(y), "Button")
+            .Type { .. } | .Key { .. } => {
+                let (x, y) = cursor.previous ?? (12, 56)
+                (x, y, if e is .Type { .. } { "Type" } else { "Key" })
+            }
+            _ => continue
+        }
+        cursor.count += 1
+        if !(e is .Type { .. } | .Key { .. }) {
+            if cursor.previous is .Some((px, py)) && (px != x || py != y) {
+                marks.push(AnnotateMark { kind: .Trail, x: px, y: py, to_x: .Some(x), to_y: .Some(y) })
+            }
+            cursor.previous = .Some((x, y))
+            marks.push(AnnotateMark { x: x - 24, y: y - 18, w: 49, h: 37 })
+            marks.push(AnnotateMark { kind: .Crosshair, x, y })
+            if e is .Click { .. } { marks.push(AnnotateMark { kind: .Ripple, x, y }) }
+        }
+        marks.push(AnnotateMark { kind: .Chip, x: x + 32, y: y - 48, label: .Some("${cursor.count}  $label") })
+    }
+    marks
+}
+
+priv layer SightDesktop(cursor: std.sync.Shared<std.sync.Mutex<SightCursor>>): Desktop needs { Desktop, Annotate } {
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } { Desktop.capture(target, include_popups)? }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let marks = cursor.with_mutex(|mut c: SightCursor| -> Vec<AnnotateMark> { sight_marks(mut c, target, events) })
+        let _ = Annotate.show(target, marks, false)
+        Desktop.act(target, basis, events, guard)?
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }
 }

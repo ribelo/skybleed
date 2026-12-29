@@ -1,0 +1,664 @@
+/// Reflex sight. Rasterize directly in the destination format, including on translucent frames.
+namespace skybleed
+
+priv struct Canvas {
+    width: i64
+    height: i64
+    pixels: Vec<u8>
+    shm: bool
+}
+
+priv const INK: u32 = 0x121921df
+priv const MINT: u32 = 0x9de0caff
+priv const PAPER: u32 = 0xf2f6f7ff
+priv const OCHRE: u32 = 0xf4bf83ff
+
+priv fn canvas_len(w: u32, h: u32) -> u64 {
+    let area = w.to_u64() * h.to_u64()
+    if w > 32768 || h > 32768 || area > 33_554_432 { return 0 }
+    area * 4
+}
+
+priv fn Canvas.dot(mut c: Canvas, x: i64, y: i64, color: u32) {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height { return }
+    let i = (4 * (y * c.width + x)).to_u64()
+    let a = color & 255
+    let old = c.pixels[i + 3].to_u32() * (255 - a)
+    let total = a * 255 + old
+    if total == 0 { return }
+    for k in 0..3 {
+        let src = (color >> (24 - 8 * k.to_u32())) & 255
+        let j = if c.shm { i + 2 - k } else { i + k }
+        let dst = c.pixels[j].to_u32()
+        let value = if c.shm { (src * a + dst * (255 - a) + 127) / 255 } else { (src * a * 255 + dst * old + total / 2) / total }
+        c.pixels[j] = value.to_u8()
+    }
+    c.pixels[i + 3] = ((total + 127) / 255).to_u8()
+}
+
+priv fn Canvas.fill(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, color: u32) {
+    let end_x = std.num.min(c.width, x + w)
+    let end_y = std.num.min(c.height, y + h)
+    let row = std.num.max(y, 0)
+    while row < end_y {
+        let col = std.num.max(x, 0)
+        while col < end_x { c.dot(col, row, color); col += 1 }
+        row += 1
+    }
+}
+
+// Five columns, low bit at the top. Fold lowercase to small caps.
+priv fn glyph(code: u32) -> u64 {
+    let key = if code >= 97 && code <= 122 { code - 32 } else { code }
+    match key {
+        32 => 0
+        33 => 0x00005f0000
+        34 => 0x0007000700
+        35 => 0x147f147f14
+        36 => 0x242a7f2a12
+        37 => 0x2313086462
+        38 => 0x3649552250
+        39 => 0x0003000000
+        40 => 0x001c224100
+        41 => 0x0041221c00
+        42 => 0x14083e0814
+        43 => 0x08083e0808
+        44 => 0x0050300000
+        45 => 0x0808080808
+        46 => 0x0060600000
+        47 => 0x2010080402
+        48 => 0x3e5149453e
+        49 => 0x00427f4000
+        50 => 0x4261514946
+        51 => 0x2141454b31
+        52 => 0x1814127f10
+        53 => 0x2745454539
+        54 => 0x3c4a494930
+        55 => 0x0171090503
+        56 => 0x3649494936
+        57 => 0x064949291e
+        58 => 0x0036360000
+        59 => 0x0056360000
+        60 => 0x0814224100
+        61 => 0x1414141414
+        62 => 0x0041221408
+        64 => 0x3e415d551e
+        65 => 0x7e0909097e
+        66 => 0x7f49494936
+        67 => 0x3e41414122
+        68 => 0x7f4141221c
+        69 => 0x7f49494941
+        70 => 0x7f09090901
+        71 => 0x3e4149497a
+        72 => 0x7f0808087f
+        73 => 0x00417f4100
+        74 => 0x2040413f01
+        75 => 0x7f08142241
+        76 => 0x7f40404040
+        77 => 0x7f020c027f
+        78 => 0x7f0408107f
+        79 => 0x3e4141413e
+        80 => 0x7f09090906
+        81 => 0x3e4151215e
+        82 => 0x7f09192946
+        83 => 0x2649494932
+        84 => 0x01017f0101
+        85 => 0x3f4040403f
+        86 => 0x1f2040201f
+        87 => 0x7f2018207f
+        88 => 0x6314081463
+        89 => 0x0304780403
+        90 => 0x6151494543
+        91 => 0x007f414100
+        92 => 0x0204081020
+        93 => 0x0041417f00
+        94 => 0x0402010204
+        95 => 0x4040404040
+        96 => 0x0001020000
+        123 => 0x0008364100
+        124 => 0x00007f0000
+        125 => 0x0041360800
+        126 => 0x0804081008
+        _ => 0x0201510906
+    }
+}
+
+priv fn Canvas.caption(mut c: Canvas, x: i64, y: i64, s: str, scale: i64) {
+    let n = std.num.min(s.len(), 48).to_i64()
+    let width = (6 * n + 7) * scale
+    let height = 13 * scale
+    let left = std.num.clamp(x, 0, std.num.max(0, c.width - width))
+    let top = std.num.clamp(y, 0, std.num.max(0, c.height - height))
+    let row: i64 = 0
+    while row < height {
+        let cut = std.num.max(0, 3 * scale - std.num.min(row, height - row - 1))
+        c.fill(left + cut, top + row, width - cut * 2, 1, INK)
+        row += 1
+    }
+    for i in 0..n.to_u64() {
+        let bits = glyph(s.byte(i).to_u32())
+        for col in 0..5 {
+            for r in 0..7 {
+                if (bits >> (32 - 8 * col + r)) & 1 == 1 {
+                    c.fill(left + (4 + 6 * i + col).to_i64() * scale, top + (3 + r).to_i64() * scale, scale, scale, PAPER)
+                }
+            }
+        }
+    }
+}
+
+priv fn Canvas.grid(mut c: Canvas, step: i64, scale: i64 = 120) {
+    if step < 8 || scale < 1 { return }
+    let width = (120 * c.width + scale - 1) / scale
+    let height = (120 * c.height + scale - 1) / scale
+    let x: i64 = 0
+    while x < width {
+        c.fill(x * scale / 120, 0, 1, c.height, 0x152634aa)
+        c.fill(x * scale / 120 + 1, 0, 1, c.height, 0xb9e8e077)
+        x += step
+    }
+    let y: i64 = 0
+    while y < height {
+        c.fill(0, y * scale / 120, c.width, 1, 0x152634aa)
+        c.fill(0, y * scale / 120 + 1, c.width, 1, 0xb9e8e077)
+        y += step
+    }
+    let pitch = step * ((63 + step) / step)
+    y = 0
+    while y < height {
+        x = 0
+        while x < width {
+            if x == 0 || y == 0 || (x % (pitch * 2) == 0 && y % (pitch * 2) == 0) {
+                let text = if x == 0 { "$y" } else if y == 0 { "$x" } else { "$x,$y" }
+                c.caption(x * scale / 120 + 4, y * scale / 120 + 4, text, 1)
+            }
+            x += pitch
+        }
+        y += pitch
+    }
+}
+
+priv fn Canvas.trail(mut c: Canvas, x: i64, y: i64, dx: i64, dy: i64) {
+    let span = std.num.max(std.num.max(dx, -dx), std.num.max(dy, -dy))
+    let bend = std.num.min(100, span / 5)
+    let steps = std.num.clamp(span * 2, 1, 65536)
+    let i: i64 = 0
+    while i <= steps {
+        let px = x + dx * i / steps
+        let py = y + dy * i / steps - 4 * bend * i * (steps - i) / (steps * steps)
+        c.fill(px - 1, py - 1, 3, 3, 0x18323f55)
+        c.dot(px, py, MINT)
+        i += 1
+    }
+}
+
+priv fn Canvas.draw(mut c: Canvas, m: AnnotateMark, elapsed: u64) {
+    let (x, y) = (m.x.to_i64(), m.y.to_i64())
+    let (w, h) = (m.w.to_i64(), m.h.to_i64())
+    match m.kind {
+        .Grid => c.grid(m.step.to_i64())
+        .Box => {
+            if w <= 0 || h <= 0 { return }
+            for pad in 0..2 {
+                let p = 1 - pad.to_i64()
+                let color = if p == 1 { INK } else { MINT }
+                for edge in [x, x + w - 1] { c.fill(edge - p, y - p, 1 + p * 2, h + p * 2, color) }
+                for edge in [y, y + h - 1] { c.fill(x - p, edge - p, w + p * 2, 1 + p * 2, color) }
+            }
+        }
+        .Crosshair => {
+            for pad in 0..2 {
+                let p = 1 - pad.to_i64()
+                let color = if p == 1 { INK } else { PAPER }
+                c.fill(x - 11, y - p, 23, 1 + p * 2, color)
+                c.fill(x - p, y - 11, 1 + p * 2, 23, color)
+            }
+            c.fill(x - 1, y - 1, 3, 3, OCHRE)
+        }
+        .Ripple => {
+            let radius = 12 + (std.num.min(elapsed, 600) / 16).to_i64()
+            let dy = -radius - 2
+            while dy <= radius + 2 {
+                let dx = -radius - 2
+                while dx <= radius + 2 {
+                    let d = dx * dx + dy * dy - radius * radius
+                    if d >= -4 * radius && d <= 4 * radius {
+                        c.dot(x + dx, y + dy, if d >= -2 * radius && d <= 2 * radius { OCHRE } else { INK })
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+        }
+        .Trail => if m.to_x is .Some(tx) && m.to_y is .Some(ty) { c.trail(x, y, tx.to_i64() - x, ty.to_i64() - y) }
+        .Chip => if m.label is .Some(text) { c.caption(x, y, text, 2) }
+    }
+}
+
+pub fn paint_marks(mut frame: DesktopFrame, marks: Vec<AnnotateMark>, elapsed_ms: u64 = 0) {
+    let len = canvas_len(frame.width, frame.height)
+    if len == 0 || frame.rgba.len() != len { return }
+    let c = Canvas { width: frame.width.to_i64(), height: frame.height.to_i64(), shm: false, pixels: std.mem.replace(mut frame.rgba, []) }
+    for m in marks { if elapsed_ms < m.ttl_ms { c.draw(m, elapsed_ms) } }
+    frame.rgba = std.mem.replace(mut c.pixels, [])
+}
+
+// A dedicated connection: no virtual devices, focus requests or screencopy objects.
+@derive(Copy)
+priv struct Overlay {
+    compositor: u32 = 0
+    compositor_version: u32 = 0
+    shell: u32 = 0
+    scales: u32 = 0
+    viewporter: u32 = 0
+    viewport: u32 = 0
+    fractional: u32 = 0
+    surface: u32 = 0
+    role: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    scale: u32 = 120
+    changed: bool = false
+}
+
+priv fn Overlay.event(mut o: Overlay, mut l: SightWire, h: bwl.WireHeader) fails { WlClientError, bwl.WireError } {
+    let id = h.object_id
+    if id == o.role && id != 0 {
+        let data = l.rx.rx_bytes_view()
+        let reader = bwl.WireReader.begin(data, 0, 0)?
+        match bwl.proto.wlr_layer_shell_v1.decode_zwlr_layer_surface_v1_event(h.opcode, mut reader, data, [])? {
+            .Some(.Configure { serial, width, height }) => {
+                o.width = width
+                o.height = height
+                o.changed = true
+                bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_ack_configure(mut l.tx, id, serial)?
+            }
+            .Some(.Closed) => fail WlClientError.Io { detail: "layer closed" }
+            .None => ()
+        }
+        return
+    }
+    if id == o.fractional && id != 0 {
+        let data = l.rx.rx_bytes_view()
+        let reader = bwl.WireReader.begin(data, 0, 0)?
+        let e = bwl.proto.fractional_scale_v1.decode_wp_fractional_scale_v1_event(h.opcode, mut reader, data, [])?
+        if e is .Some(.PreferredScale { scale }) && scale >= 60 && scale <= 1920 {
+            o.scale = scale
+            o.changed = true
+        }
+        return
+    }
+    let data = l.rx.rx_bytes_view()
+    let r = bwl.WireReader.begin(data, 0, 0)?
+    if id == REGISTRY_ID {
+        let .Some(.Global { name, interface, version }) = bwl.proto.wayland.decode_wl_registry_event(h.opcode, mut r, data, [])? else { return }
+        match interface {
+            "wl_compositor" => {
+                o.compositor_version = std.num.min(version, 4)
+                o.compositor = l.bind(name, interface, o.compositor_version)?
+            }
+            "zwlr_layer_shell_v1" => o.shell = l.bind(name, interface, 1)?
+            "wp_fractional_scale_manager_v1" => o.scales = l.bind(name, interface, 1)?
+            "wp_viewporter" => o.viewporter = l.bind(name, interface, 1)?
+            "wl_shm" => l.shm = l.bind(name, interface, 1)?
+            "wl_output" => {
+                let obj = l.bind(name, interface, std.num.min(version, OUTPUT_VERSION))?
+                l.outputs.push(LinkedOutput { global: name, obj, mode: (0, 0), origin: (0, 0) })
+            }
+            _ => ()
+        }
+    } else if id == bwl.WL_DISPLAY_ID {
+        match bwl.proto.wayland.decode_wl_display_event(h.opcode, mut r, data, [])? {
+            .Some(.DeleteId(gone)) => l.free_ids.push(gone)
+            .Some(.Error { message, .. }) => fail WlClientError.Protocol { detail: message.clone() }
+            .None => ()
+        }
+    } else if id == l.sync_id { l.sync_id = 0 } else {
+        for out in mut l.outputs {
+            if id != out.obj { continue }
+            match bwl.proto.wayland.decode_wl_output_event(h.opcode, mut r, data, [])? {
+                .Some(.Name(name)) => out.name = name.clone()
+                .Some(.Scale(factor)) if factor >= 1 && factor <= 16 => out.scale = factor.to_u32()
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn Overlay.receive(mut o: Overlay, mut l: SightWire) needs { std.sys.Net } fails { WlClientError } {
+    l.chunk.clear()
+    match (try std.sys.Net.recv_upto(l.sock, mut l.chunk, READ_CHUNK)) {
+        .Ok(0) => fail .Io { detail: "layer disconnected" }
+        .Ok(_) => l.rx.push_rx(l.chunk.view_of(), [])
+        .Err(e) if e.kind is .WouldBlock => return
+        .Err(e) => fail socket_io("layer events", e)
+    }
+    try {
+        loop {
+            let .Some(h) = l.rx.peek_frame()? else { break }
+            o.event(mut l, h)?
+            l.rx.consume_rx(h.size.to_u64(), 0)
+        }
+    } catch {
+        bwl.WireError.Incomplete | bwl.WireError.InvalidHeaderSize { .. } | bwl.WireError.UnexpectedEof | bwl.WireError.InvalidString | bwl.WireError.UnexpectedNull | bwl.WireError.MissingFd | bwl.WireError.TrailingBytes { .. } | bwl.WireError.MessageTooLarge { .. } | bwl.WireError.InteriorNul => fail WlClientError.Protocol { detail: "invalid layer event" }
+        e => fail e
+    }
+}
+
+priv fn Overlay.sync(mut o: Overlay, mut l: SightWire, configure: bool)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { WlClientError }
+{
+    if !configure {
+        let id = SightWire.new_id(mut l)
+        l.sync_id = id
+        SightWire.put(mut l) { mut w => try bwl.proto.wayland.encode_wl_display_sync(mut w, bwl.WL_DISPLAY_ID, id) }?
+    }
+    l.flush()?
+    let deadline = monotonic_ms() + 150
+    while l.sync_id != 0 || (configure && o.width == 0) {
+        if !wait_readable(mut l.poller, deadline)? { fail .Io { detail: "layer timeout" } }
+        o.receive(mut l)?
+    }
+}
+
+priv fn Overlay.start(mut o: Overlay, mut l: SightWire, output_name: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { WlClientError }
+{
+    SightWire.put(mut l) { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, bwl.WL_DISPLAY_ID, REGISTRY_ID) }?
+    o.sync(mut l, false)?
+    if o.shell == 0 || o.compositor == 0 || l.shm == 0 { fail .MissingGlobal { interface: "layer shell, compositor or shm" } }
+    o.sync(mut l, false)?
+    let chosen: Option<u32> = .None
+    for out in l.outputs {
+        if output_name == out.name || (output_name.is_empty() && l.outputs.len() == 1) {
+            chosen = .Some(out.obj)
+            if o.compositor_version >= 3 { o.scale = 120 * std.num.clamp(out.scale, 1, 16) }
+            break
+        }
+    }
+    if !output_name.is_empty() && chosen.is_none() { fail .Io { detail: "output disappeared" } }
+    o.surface = SightWire.new_id(mut l)
+    o.role = SightWire.new_id(mut l)
+    let empty = SightWire.new_id(mut l)
+    if o.scales != 0 && o.viewporter != 0 {
+        o.fractional = SightWire.new_id(mut l)
+        o.viewport = SightWire.new_id(mut l)
+    }
+    SightWire.put(mut l) { mut w => try {
+        bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, o.compositor, o.surface)?
+        bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_shell_v1_get_layer_surface(mut w, o.shell, o.role, o.surface, chosen, 3, "skybleed-annotate")?
+        bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_set_anchor(mut w, o.role, 15)?
+        bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_set_exclusive_zone(mut w, o.role, -1)?
+        bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_set_keyboard_interactivity(mut w, o.role, 0)?
+        bwl.proto.wayland.encode_wl_compositor_create_region(mut w, o.compositor, empty)?
+        bwl.proto.wayland.encode_wl_surface_set_input_region(mut w, o.surface, .Some(empty))?
+        bwl.proto.wayland.encode_wl_region_destroy(mut w, empty)?
+        if o.viewport != 0 {
+            bwl.proto.fractional_scale_v1.encode_wp_fractional_scale_manager_v1_get_fractional_scale(mut w, o.scales, o.fractional, o.surface)?
+            bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, o.viewporter, o.viewport, o.surface)?
+        }
+        bwl.proto.wayland.encode_wl_surface_commit(mut w, o.surface)?
+    } }?
+    o.sync(mut l, true)?
+}
+
+priv struct TimedMark { mark: AnnotateMark, at: u64 }
+
+priv fn Overlay.present(mut o: Overlay, mut l: SightWire, marks: Vec<TimedMark>, now: u64, logical: bool)
+    needs { std.sys.Net, bwl.ScmSys } fails { WlClientError }
+{
+    let w = (o.width.to_u64() * o.scale.to_u64() + 60) / 120
+    let h = (o.height.to_u64() * o.scale.to_u64() + 60) / 120
+    if w > 32768 || h > 32768 || canvas_len(w.to_u32(), h.to_u32()) == 0 { fail .Io { detail: "invalid overlay dimensions" } }
+    let canvas = Canvas { width: w.to_i64(), height: h.to_i64(), pixels: Vec.filled<u8>(w * h * 4, 0), shm: true }
+    for t in marks {
+        let age = now.saturating_sub(t.at)
+        if age >= t.mark.ttl_ms { continue }
+        if logical && t.mark.kind is .Grid { canvas.grid(t.mark.step.to_i64(), o.scale.to_i64()) }
+        else { canvas.draw(buffer_mark(t.mark, if logical { o.scale } else { 120 }), age) }
+    }
+    // Never repaint into storage owned by the compositor. The pool and client proxy can
+    // both die immediately after commit; the compositor retains its own fd and mapping.
+    let fd = bwl.memfd_from_bytes(c"skybleed-sight", canvas.pixels, false) catch {
+        std.os.Errno { code } => fail socket_io("layer memfd", std.sys.io_of(code, ""))
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let (pool, buffer, raw, shm) = (SightWire.new_id(mut l), SightWire.new_id(mut l), fd.borrow().raw_fd(), l.shm)
+    SightWire.put(mut l) { mut writer => try {
+        bwl.proto.wayland.encode_wl_shm_create_pool(mut writer, shm, pool, raw, (w * h * 4).to_i32())?
+        bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut writer, pool, buffer, 0, w.to_i32(), h.to_i32(), (w * 4).to_i32(), ARGB8888)?
+        bwl.proto.wayland.encode_wl_shm_pool_destroy(mut writer, pool)?
+        if o.viewport != 0 {
+            bwl.proto.viewporter.encode_wp_viewport_set_destination(mut writer, o.viewport, o.width.to_i32(), o.height.to_i32())?
+        } else if o.compositor_version >= 3 {
+            bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut writer, o.surface, std.num.max(1, (o.scale / 120).to_i32()))?
+        }
+        bwl.proto.wayland.encode_wl_surface_attach(mut writer, o.surface, .Some(buffer), 0, 0)?
+        bwl.proto.wayland.encode_wl_surface_damage(mut writer, o.surface, 0, 0, o.width.to_i32(), o.height.to_i32())?
+        bwl.proto.wayland.encode_wl_surface_commit(mut writer, o.surface)?
+        bwl.proto.wayland.encode_wl_buffer_destroy(mut writer, buffer)?
+    } }?
+    let sent = bwl.scm_send_raw(l.sock.borrow().raw_fd(), l.tx.bytes.view_of(), l.tx.fds.view_of()) catch {
+        std.os.Errno { code } => fail socket_io("layer commit", std.sys.io_of(code, ""))
+    }
+    if sent != l.tx.bytes.len() { fail .Io { detail: "short layer commit" } }
+    l.tx.clear()
+    o.changed = false
+}
+
+priv linear struct SightWire {
+    sock: std.os.Fd
+    poller: std.sys.Poller
+    tx: bwl.WireWriter
+    rx: bwl.ConnBuf
+    chunk: std.bytes.Bytes
+    outputs: Vec<LinkedOutput> = []
+    free_ids: Vec<u32> = []
+    next_id: u32 = 3
+    sync_id: u32 = 0
+    shm: u32 = 0
+}
+
+priv fn SightWire.new_id(mut l: SightWire) -> u32 {
+    if l.free_ids.try_pop() is .Some(id) { return id }
+    l.next_id += 1
+    l.next_id - 1
+}
+
+priv fn SightWire.bind(mut l: SightWire, name: u32, interface: str, version: u32) -> u32 fails { bwl.WireError } {
+    let id = l.new_id()
+    bwl.proto.wayland.encode_wl_registry_bind(mut l.tx, REGISTRY_ID, name, bwl.UntypedNewId { interface: interface.clone(), version, id })?
+    id
+}
+
+priv fn SightWire.put(mut l: SightWire, encode: (mut bwl.WireWriter) -> Result<(), bwl.WireError>) fails { WlClientError } {
+    if encode(mut l.tx) is .Err(e) { fail .Protocol { detail: "layer request: $e" } }
+}
+
+priv fn SightWire.flush(mut l: SightWire) needs { std.sys.Net } fails { WlClientError } {
+    let n = std.sys.Net.send_from(l.sock, l.tx.bytes, 0) catch { e => fail socket_io("layer request", e) }
+    if n != l.tx.bytes.len() { fail .Io { detail: "short layer request" } }
+    l.tx.clear()
+}
+
+priv struct SightState {
+    target: TargetId = TargetId { value: "" }
+    marks: Vec<TimedMark> = []
+}
+
+priv fn update_sight(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 needs { std.sys.Clock } {
+    let now = monotonic_ms()
+    let count = state.with_mutex(|mut s: SightState| -> u64 {
+        if clear || target != s.target { s.marks.clear() }
+        s.target = target.clone()
+        s.marks.retain { t => now.saturating_sub(t.at) < t.mark.ttl_ms }
+        for mark in marks {
+            if mark.ttl_ms == 0 { continue }
+            if s.marks.len() == 128 { s.marks = s.marks.slice(1, 128) }
+            s.marks.push(TimedMark { mark: mark.clone(), at: now })
+        }
+        s.marks.len()
+    })
+    let _ = wake.try_send(true)
+    count
+}
+
+pub layer Annotate.Wayland(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>): Annotate needs { std.sys.Clock } {
+    fn backend() -> str { "wayland" }
+    fn show(target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 { update_sight(state, wake, target, marks, clear) }
+}
+
+pub layer Annotate.Argos(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>): Annotate needs { std.sys.Clock } {
+    fn backend() -> str { "argos" }
+    fn show(target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 { update_sight(state, wake, target, marks, clear) }
+}
+
+pub layer Annotate.Bleed(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>): Annotate needs { std.sys.Clock } {
+    fn backend() -> str { "bleed" }
+    fn show(target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 { update_sight(state, wake, target, marks, clear) }
+}
+
+priv fn sight_snapshot(state: std.sync.Shared<std.sync.Mutex<SightState>>) -> SightState needs { std.sys.Clock } {
+    let now = monotonic_ms()
+    state.with_mutex(|mut s: SightState| -> SightState {
+        s.marks.retain { t => now.saturating_sub(t.at) < t.mark.ttl_ms }
+        s.clone()
+    })
+}
+
+@derive(std.Json)
+priv struct SightWorld { world_id: u64, socket_path: str }
+@derive(std.Json)
+priv struct SightWorlds { principal_world_id: u64 = 1, worlds: Vec<SightWorld> }
+@derive(std.Json)
+priv struct SightStatus { win_id: u64, status: Option<str> }
+
+priv fn sight_rpc(path: str, method: str, params: str) -> jsonrpc.Response
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
+{
+    let until = monotonic_ms() + 100
+    bleed_call(path, method, params, { => monotonic_ms() >= until })?
+}
+
+priv fn world_display(backend: BackendChoice) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env } fails { DesktopError }
+{
+    match backend {
+        .Argos { socket } => std.path.join(std.path.parent(socket) ?? ".", "wayland/wayland-0")
+        .Bleed { socket } => {
+            let status: SightWorlds = bleed_result(sight_rpc(bleed_socket(socket)?, "status", "{}")?)?
+            for w in status.worlds { if w.world_id == status.principal_world_id { return w.socket_path.clone() } }
+            fail .NotFound { detail: "no World socket" }
+        }
+        .Niri { wayland_display, .. } | .Hyprland { wayland_display, .. } => {
+            let display = given_or_env(wayland_display, "WAYLAND_DISPLAY") catch { e => fail wl_failed(e) }
+            if display.starts_with("/") { return display }
+            let runtime = given_or_env(.None, "XDG_RUNTIME_DIR") catch { e => fail wl_failed(e) }
+            std.path.join(runtime, display)
+        }
+        .Broker { .. } => fail .Unsupported { detail: "no local display" }
+    }
+}
+
+priv fn native_status(backend: BackendChoice, target: TargetId, label: Option<str>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env } fails { DesktopError }
+{
+    let (path, win_id) = match backend {
+        .Argos { socket } => (socket.clone(), window_of(target)?)
+        .Bleed { socket } => (bleed_socket(socket)?, bleed_id(target)?)
+        _ => return
+    }
+    let _ = sight_rpc(path, "set_window_status", std.json.encode(SightStatus { win_id, status: label.clone() }))?
+}
+
+priv fn close_sight_wire(move l: SightWire) needs { std.sys.Net, std.sys.Poll } {
+    let SightWire { sock, poller, .. } = move l
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move sock)
+}
+
+priv fn open_sight_wire(path: str) -> SightWire needs { std.sys.Net, std.sys.Unix, std.sys.Poll } fails { WlClientError } {
+    if path.is_empty() { fail .Io { detail: "no display socket" } }
+    let (sock, poller) = connect_polled(path)?
+    SightWire { sock: move sock, poller: move poller, tx: bwl.WireWriter.new(), rx: bwl.ConnBuf.new(), chunk: std.bytes.Bytes.new() }
+}
+
+priv fn show_until_empty(backend: BackendChoice, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, first: SightState) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env }
+{
+    let target = first.target.clone()
+    let display = world_display(backend) ?? ""
+    let wire = try open_sight_wire(display)
+    let overlay = Overlay {}
+    let live = false
+    let output = if target.value.starts_with("output:") { target.value[7..target.value.len()].clone() } else { "" }
+    wire = match move wire {
+        .Ok(l) => { live = (try overlay.start(mut l, output)).is_ok(); .Ok(move l) }
+        .Err(e) => .Err(e)
+    }
+    let shown: Option<str> = .None
+    let current = first.clone()
+    let closing = false
+    let redraw = true
+    loop {
+        let label: Option<str> = .None
+        for t in current.marks { if t.mark.label.is_some() { label = t.mark.label.clone() } }
+        if label != shown {
+            let accepted = (try native_status(backend, target, label)).is_ok()
+            shown = if accepted { label.clone() } else { .None }
+        }
+        wire = match move wire {
+            .Ok(l) => {
+                if live { live = (try overlay.receive(mut l)).is_ok() }
+                if live && (redraw || overlay.changed) { live = (try overlay.present(mut l, current.marks, monotonic_ms(), backend is .Niri { .. } | .Hyprland { .. })).is_ok() }
+                .Ok(move l)
+            }
+            .Err(e) => .Err(e)
+        }
+        if current.marks.is_empty() || closing { break }
+        let animated = current.marks.any { t => t.mark.kind is .Ripple }
+        let before = current.marks.len()
+        let signal = wake.recv_timeout(32_000_000)
+        current = sight_snapshot(state)
+        closing = signal is .Err(.Closed)
+        if current.target != target || closing { current.marks.clear() }
+        redraw = animated || signal.is_ok() || current.marks.len() != before
+    }
+    if shown.is_some() { native_status(backend, target, .None) ?? () }
+    match move wire {
+        .Ok(l) => close_sight_wire(move l)
+        .Err(_) => ()
+    }
+    closing
+}
+
+priv fn sight_worker(backend: BackendChoice, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env }
+{
+    loop {
+        if (try wake.recv()).is_err() { return }
+        loop {
+            let first = sight_snapshot(state)
+            if first.marks.is_empty() { break }
+            if show_until_empty(backend, state, wake, first) { return }
+        }
+    }
+}
+
+
+// Physical desktop captures are upright logical pixels. Native agent shots already use
+// physical pixels, so pass scale 120 for those and convert only output-frame marks.
+priv fn buffer_point(v: i32, scale: u32) -> i32 {
+    let n = v.to_i64() * scale.to_i64()
+    std.num.clamp(n / 120, -2147483648, 2147483647).to_i32()
+}
+
+priv fn buffer_mark(m: AnnotateMark, scale: u32) -> AnnotateMark {
+    if scale == 120 { return m.clone() }
+    AnnotateMark {
+        x: buffer_point(m.x, scale), y: buffer_point(m.y, scale), w: buffer_point(m.w, scale), h: buffer_point(m.h, scale),
+        to_x: if m.to_x is .Some(x) { .Some(buffer_point(x, scale)) } else { .None },
+        to_y: if m.to_y is .Some(y) { .Some(buffer_point(y, scale)) } else { .None },
+        ..m.clone()
+    }
+}

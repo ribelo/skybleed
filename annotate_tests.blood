@@ -1,0 +1,212 @@
+namespace skybleed
+
+priv fn sight_sample() -> Vec<AnnotateMark> {
+    let cursor = SightCursor { target: "editor", previous: .Some((270, 472)) }
+    sight_marks(mut cursor, TargetId { value: "editor" }, [.Click { x: 460.0, y: 212.0 }])
+}
+
+test "sight: extremes are clipped before arithmetic, transparent fills preserve premultiplication" {
+    let frame = DesktopFrame { token: tok("a"), width: 8, height: 8, rgba: Vec.filled<u8>(256, 0) }
+    let before = frame.clone()
+    paint_marks(mut frame, [AnnotateMark { x: std.i32.MAX, y: std.i32.MIN, w: std.i32.MAX, h: std.i32.MAX },
+        AnnotateMark { x: 0, y: 0, kind: .Grid, step: 0 }, AnnotateMark { x: 0, y: 0, w: 0, h: -1 }])
+    assert frame == before
+    assert canvas_len(std.u32.MAX, std.u32.MAX) == 0
+    paint_marks(mut frame, [AnnotateMark { kind: .Crosshair, x: 0, y: 0 }])
+    assert frame.rgba[3] == 255
+
+}
+
+test "sight: Reflex Sight composited on DesktopReplay editor capture" {
+    let scenario = scene([0, 0])
+    scenario.targets[0].width = 1280
+    scenario.targets[0].height = 800
+    scenario.frames = [ReplayFrameSpec { width: 1280, height: 800, token: tok("start"), rgba: editor_pixels(true) }]
+    provide { std.sys.Host, DesktopReplay(scenario) } {
+        let frame = Desktop.capture(editor(), true)?
+        let marks = sight_sample()
+        assert marks.len() == 5
+        paint_marks(mut frame, marks, 260)
+        assert frame.rgba[(212 * 1280 + 460) * 4] == 244
+        if std.sys.Env.var("SKY_SIGHT_PROOFS") is .Some(dir) {
+            std.sys.Fs.write(std.path.join(dir, "reflex-sight-proof.png"), png_of(frame)?.bytes)?
+        }
+    }
+}
+
+test "sight: validated grid, annotate flags and MCP mark dispatch" {
+    assert parse_cli_args(["grid"])? is .Grid { step: 100, ttl_ms: 2500, .. }
+    for value in ["0", "7", "-1", "bogus", "4294967296"] { assert (try parse_cli_args(["grid", "--step", value.clone()])).is_err() }
+    assert parse_cli_args(["eval", "--annotate", "--code", "return 1"])? is .Eval { annotate: true, .. }
+    assert parse_cli_args(["mcp"])? is .Mcp { annotate: false, .. }
+    assert parse_cli_args(["replay", "--annotate", "--plan", "x"])? is .Replay { annotate: true, .. }
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    provide { std.sys.Host, DesktopReplay(scene([0])), Annotate.Wayland(state, wake), NoKey } {
+        let args = r#"{"target":"editor","marks":[{"x":10,"y":9,"kind":"Crosshair"}],"grid_step":100}"#
+        let reply = mcp_annotate(decode_args(args)?)?
+        assert reply.active_marks == 2 && reply.backend == "wayland"
+        assert mcp_annotate(McpAnnotateArgs { clear: true })?.active_marks == 0
+        assert (try mcp_annotate(McpAnnotateArgs { grid_step: .Some(0) })).is_err()
+        let script = sight_eval(.None, DesktopEvalRequest { target: .Some(editor()), code: "desktop.mark({x:1,y:2,kind:'Crosshair'}); return 1;" })?
+        assert script.ok && sight_snapshot(state).marks.len() == 1
+        assert !desktop_eval(DesktopEvalRequest { code: "desktop.mark({x:1,y:2,step:0});" })?.ok
+    }
+}
+
+@timeout(ms: 20000)
+test "sight: live click-through overlay respects fractional outputs and expires without another command" {
+    provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sight")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let proofs = std.sys.Env.var("SKY_SIGHT_PROOFS")
+        let scales: Vec<u32> = [120, 150, 180, 240]
+        for scale in scales {
+            let path = std.path.join(dir.path(), "wl-$scale")
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = bwl.Compositor.new(bwl.CompositorConfig { desktop_protocols: true })?
+            defer bwl.Compositor.close(move c, mut poller)
+            c.add_world(mut poller, bwl.WorldConfig {
+                id: bwl.DEFAULT_WORLD, kind: .Human, socket_name: path.clone(), seat_name: "seat-sight",
+                globals: bwl.GlobalScopePolicy.human(), focus_policy: .PerClientSpoofed, hidden_pacing: .HiddenHuman {},
+                initial_outputs: [bwl.OutputDescriptor { id: 1, name: "sight", width: 1280, height: 800, physical_w_mm: 300, physical_h_mm: 200, scale_x120: scale }],
+            })?
+            let state = std.sync.Shared.new_mutex(SightState {})
+            defer state.release_mutex()
+            let wake = std.sync.Channel.new<bool>(1)
+            defer wake.close_drain({ move _ => () })
+            let backend = BackendChoice.Niri { niri_socket: .None, wayland_display: .Some(path.clone()) }
+            let drawn = false
+            let gone = false
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?), Annotate.Wayland(state, wake) } {
+                scope {
+                    let user = fork { try underlay(path) }
+                    defer { assert user.join_ok() is .Ok(true) }
+                    let worker = fork { sight_worker(backend, state, wake) }
+                    defer { wake.close(); worker.join_ok() }
+                    let _ = Annotate.show(editor(), sight_sample(), false)
+                    let seen: Vec<bwl.CompositorEvent> = []
+                    let deadline = monotonic_ms() + 3000
+                    while monotonic_ms() < deadline {
+                        c.step(mut poller, .Some(30_000_000), monotonic_ms().to_u32(), mut seen)?
+                        let layers = c.layer_surfaces(bwl.DEFAULT_WORLD)
+                        if layers.is_empty() {
+                            if drawn { gone = true; break }
+                            if seen.any(|e| e is .ClientDisconnected { .. }) { break }
+                            continue
+                        }
+                        if drawn || c.windows().is_empty() { continue }
+                        let layer = layers[0].clone()
+                        assert layer.name == "skybleed-annotate" && layer.state.level is .Overlay
+                        assert layer.state.keyboard is .None && layer.state.exclusive_zone == -1
+                        let a = layer.state.anchor
+                        assert a.top && a.bottom && a.left && a.right
+                        let surface = layer.state.surface
+                        assert !c.surface_accepts_input(surface, bwl.Fixed { raw: 460 * 256 }, bwl.Fixed { raw: 212 * 256 })
+                        let under = c.windows()[0].surface_id
+                        if c.surface_buffer(under).is_none() { continue }
+                        let (x, y) = (bwl.Fixed { raw: 460 * 256 }, bwl.Fixed { raw: 212 * 256 })
+                        assert c.surface_accepts_input(under, x, y)
+                        c.inject_pointer_move(under, 1, x, y)?
+                        c.inject_pointer_button(under, 2, 272, true, x, y)?
+                        c.inject_pointer_button(under, 3, 272, false, x, y)?
+                        let .Some(.Shm { width, height, .. }) = c.surface_buffer(surface) else { assert false; break }
+                        assert width == (layer.rect.width.to_u32() * scale + 60) / 120
+                        assert height == (layer.rect.height.to_u32() * scale + 60) / 120
+                        let shot = c.capture_surface(surface, false)?
+                        assert shot.canvas.rgba.any { b => b != 0 }
+                        drawn = true
+                        if proofs is .Some(root) && scale == 120 {
+                            let image = DesktopFrame { token: tok("overlay"), width: shot.canvas.width, height: shot.canvas.height, rgba: shot.canvas.rgba.clone() }
+                            std.sys.Fs.write(std.path.join(root, "wayland-overlay-surface.png"), png_of(image)?.bytes)?
+                        }
+                    }
+                }
+            }
+            assert drawn && gone
+        }
+    }
+}
+
+priv fn underlay(path: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Unix, bwl.ScmSys, std.sys.Clock } fails { bwl.ClientError } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let client = bwl.WaylandWindow.connect_path(path, bwl.ClientWindowConfig {}, mut poller, std.sys.Token { raw: 11 })?
+    defer bwl.WaylandWindow.close(move client, mut poller)
+    let (width, height) = client.size()
+    client.present_rgba(bwl.PixelCanvas { width, height, rgba: Vec.filled<u8>(4 * width.to_u64() * height.to_u64(), 255) })?
+    let stop = monotonic_ms() + 2000
+    let events: Vec<bwl.ClientEvent> = []
+    while monotonic_ms() < stop {
+        client.step(mut poller, .Some(50_000_000), mut events)?
+        if events.any(|e| e is .PointerButton { pressed: true, button: 272, .. }) { return true }
+    }
+    false
+}
+
+priv fn hud_calls(listener: std.os.Fd, bleed: bool) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let log: Vec<str> = []
+    let n: u64 = if bleed { 3 } else { 2 }
+    for i in 0..n {
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").ends_with("\n") {
+            if std.sys.Net.recv_upto(peer, mut got, 4096)? == 0 { return log }
+        }
+        log.push(got.to_str() ?? "")
+        let result = if bleed && i == 0 { r#"{"principal_world_id":2,"worlds":[{"world_id":2,"socket_path":"/private/world"}]}"# } else { r#"{"changed":true}"# }
+        std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}\n")?
+    }
+    log
+}
+
+test "sight: native agent HUD status and clear use the selected window and World" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys } {
+        let dir = std.r#test.TempDir.with_prefix("hud")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for bleed in [false, true] {
+            let path = std.path.join(dir.path(), if bleed { "control" } else { "agent.sock" })
+            let listener = std.sys.Unix.listen(path, 8)?
+            defer std.sys.Net.close_quiet(move listener)
+            let backend: BackendChoice = if bleed { .Bleed { socket: .Some(path.clone()) } } else { .Argos { socket: path.clone() } }
+            let target = TargetId { value: if bleed { "7" } else { "win:7" } }
+            scope {
+                let worker = fork { try hud_calls(listener, bleed) }
+                let display = world_display(backend) ?? ""
+                assert display == if bleed { "/private/world" } else { std.path.join(dir.path(), "wayland/wayland-0") }
+                assert (try native_status(backend, target, .Some("Step"))).is_ok()
+                assert (try native_status(backend, target, .None)).is_ok()
+                let log = worker.join_ok()?
+                let set = log[log.len() - 2].clone()
+                assert set.contains("set_window_status") && set.contains("\"win_id\":7") && set.contains("\"status\":\"Step\"")
+                assert log[log.len() - 1].contains("\"status\":null")
+            }
+        }
+    }
+}
+
+priv layer UnexpectedSight: Annotate {
+    fn backend() -> str { assert false; "unexpected" }
+    fn show(_target: TargetId, _marks: Vec<AnnotateMark>, _clear: bool) -> u64 { assert false; 0 }
+}
+
+test "sight: default run and eval cannot reach any overlay operation" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 0])), NoKey, UnexpectedSight } {
+        let result = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code: "desktop.click(1,1); return 42;" })?
+        assert result.ok
+        let _ = desktop_run(run_of([ReflexStep { action: .Type { text: "test" } }]))?
+    }
+}
+
+test "sight: MCP dispatch validates malformed marks and reports disabled backend" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let good = call_tool(McpSetup {}, "desktop_annotate", r#"{"target":"editor","grid_step":100}"#)?
+        assert good.contains("active_marks") && good.contains("off")
+        let bad = call_tool(McpSetup {}, "desktop_annotate", r#"{"marks":[{"x":0,"y":0,"kind":"Trail"}]}"#)?
+        assert bad.contains("isError") && bad.contains("to_x")
+    }
+}

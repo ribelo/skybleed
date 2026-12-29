@@ -10,21 +10,22 @@ pub fn cli_usage() -> str {
       serve [--socket PATH] [SESSION]    default: XDG_RUNTIME_DIR/skybleed.sock; use --argos-socket for argos
       connect claude-code|codex|opencode|cursor|antigravity [SESSION] [--config-path FILE] [--dry-run]
       targets [SESSION]
+      grid [SESSION] [--target ID] [--step N] [--ttl-ms N] [--out FILE]
       look [SESSION] [--target ID] [--image] [--roi x,y,w,h] [--zoom N] [--max-size N] [--since-token TOKEN] [--ask-json FILE] [MODELS]
-      run [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+      run [SESSION] [--annotate] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] STEP... | --steps-json FILE | --stream
       do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] GOAL
-      eval [SESSION] [--target ID] [--args JSON] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+      eval [SESSION] [--annotate] [--target ID] [--args JSON] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] --file FILE | --code CODE
       types
       handoff [SESSION] [--target ID] --reason TEXT
       conformance [SESSION] [--target ID]
       plan compile --journal FILE [--run-id ID] [--slot name=value]... [--format json|ts] [--out FILE]
-      replay [SESSION] --plan FILE [--slot name=value]... [--target ID] [--allow-d1] [--journal FILE]
+      replay [SESSION] [--annotate] --plan FILE [--slot name=value]... [--target ID] [--allow-d1] [--journal FILE]
       report --journal FILE [--json]
       journal --path FILE
-      mcp [SESSION] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+      mcp [SESSION] [--annotate] [--journal PATH] [MODELS] [--escalate small|ultra|none]
 
     SESSION is the desktop to act on. Without any of it, that is the niri session you are in.
       --backend hyprland [--hyprland-socket PATH] [--wayland-display NAME|PATH], instead of HYPRLAND_INSTANCE_SIGNATURE and WAYLAND_DISPLAY
@@ -139,12 +140,13 @@ pub enum CliCommand {
     Doctor { json: bool }
     Connect { client: str, backend: BackendChoice, path: Option<str>, dry_run: bool }
     Targets { backend: BackendChoice }
+    Grid { backend: BackendChoice, target: Option<TargetId>, step: u32, ttl_ms: u64, out: Option<str> }
     Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier,
         roi: Option<Rect> = .None, zoom: Option<f64> = .None, max_size: Option<u32> = .None, since_token: Option<str> = .None }
     Compile { journal: str, run_id: Option<str>, slots: Map<str, str>, format: str, out: Option<str> }
-    Replay { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, path: str, slots: Map<str, str>, allow_d1: bool, journal: Option<str>, model: ModelTier }
+    Replay { annotate: bool = false, backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, path: str, slots: Map<str, str>, allow_d1: bool, journal: Option<str>, model: ModelTier }
     Report { journal: str, json: bool }
-    Run {
+    Run { annotate: bool = false,
         backend: BackendChoice
         access: ModelAccess
         target: Option<TargetId>
@@ -166,7 +168,7 @@ pub enum CliCommand {
         escalate: Option<ModelTier>
         return_frame: ReturnFrameMode
     }
-    Eval {
+    Eval { annotate: bool = false,
         backend: BackendChoice
         access: ModelAccess
         target: Option<TargetId>
@@ -182,7 +184,7 @@ pub enum CliCommand {
     Handoff { backend: BackendChoice, target: Option<TargetId>, reason: str }
     Conformance { backend: BackendChoice, target: Option<TargetId> }
     Journal { path: str }
-    Mcp { backend: BackendChoice, access: ModelAccess, setup: McpSetup }
+    Mcp { annotate: bool = false, backend: BackendChoice, access: ModelAccess, setup: McpSetup }
 }
 
 /// Parses `args`, the arguments after the program name. An unknown, repeated, inapplicable or malformed one fails
@@ -222,6 +224,13 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
                 dry_run: options.remove("--dry-run").is_some(),
             }
         }
+        "grid" => {
+            let step = std.num.parse_u64(options.remove("--step") ?? "100") catch { _ => fail invalid("invalid --step") }
+            let ttl_ms = std.num.parse_u64(options.remove("--ttl-ms") ?? "2500") catch { _ => fail invalid("invalid --ttl-ms") }
+            if step < 8 || step > 4294967295 { fail invalid("--step must be 8..4294967295") }
+            if ttl_ms > 86400000 { fail invalid("--ttl-ms must be at most 86400000") }
+            .Grid { backend: take_backend(mut options)?, target: take_target(mut options), step: step.to_u32(), ttl_ms, out: optional(mut options, "--out")? }
+        }
         "targets" => .Targets { backend: take_backend(mut options)? }
         "plan" => {
             if words != ["compile"] { fail invalid("expected plan compile") }
@@ -230,7 +239,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             .Compile { run_id: options.remove("--run-id"), journal: required(mut options, "--journal")?, format, out: options.remove("--out"), slots: take_slots(mut options)? }
         }
         "report" => .Report { journal: required(mut options, "--journal")?, json: options.remove("--json").is_some() }
-        "replay" => .Replay {
+        "replay" => .Replay { annotate: options.remove("--annotate").is_some(),
             backend: take_backend(mut options)?, access, target: take_target(mut options), model, path: required(mut options, "--plan")?,
             slots: take_slots(mut options)?, allow_d1: options.remove("--allow-d1").is_some(), journal: options.remove("--journal"),
         }
@@ -254,7 +263,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             ask_json: options.remove("--ask-json"),
             model,
         }
-        "run" => .Run {
+        "run" => .Run { annotate: options.remove("--annotate").is_some(),
             backend: take_backend(mut options)?,
             access,
             target: take_target(mut options),
@@ -276,7 +285,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             escalate,
             return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
-        "eval" => .Eval {
+        "eval" => .Eval { annotate: options.remove("--annotate").is_some(),
             backend: take_backend(mut options)?,
             access,
             target: take_target(mut options),
@@ -295,7 +304,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
         }
         "conformance" => .Conformance { backend: take_backend(mut options)?, target: take_target(mut options) }
         "journal" => .Journal { path: required(mut options, "--path")? }
-        "mcp" => .Mcp {
+        "mcp" => .Mcp { annotate: options.remove("--annotate").is_some(),
             backend: take_backend(mut options)?,
             access,
             setup: McpSetup {
@@ -392,13 +401,13 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 i += 1
                 "auto"
             }
-            "--allow-d1" | "--stream" | "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
+            "--annotate" | "--allow-d1" | "--stream" | "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
                 if given is .Some(_) {
                     fail invalid("option '$name' takes no value")
                 }
                 ""
             }
-            "--run-id" | "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
+            "--step" | "--ttl-ms" | "--run-id" | "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
             | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
             | "--socket" | "--broker" | "--argos-socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"

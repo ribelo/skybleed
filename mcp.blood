@@ -232,6 +232,7 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         "desktop_handoff", "Hand a window to a human. Nothing else ever does that.", mcp.Schema.parse(HANDOFF_SCHEMA)?,
     )
     mcp.Catalog.new(tools: [
+        mcp.Tool.new("desktop_annotate", "Transient click-through frame marks. Start mcp with --annotate to display them.", mcp.Schema.parse(ANNOTATE_SCHEMA)?),
         targets_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
         look_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
         run_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
@@ -252,7 +253,7 @@ priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
 
 /// Answers `event` when it is a tool call.
 priv fn answer_mcp_event(setup: McpSetup, mut session: mcp.Session, move event: mcp.Event)
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     match move event {
         .ReadResource(read) => {
@@ -270,10 +271,11 @@ priv fn answer_mcp_event(setup: McpSetup, mut session: mcp.Session, move event: 
 
 /// Runs one tool. Every failure is a result the model can read, never a protocol error.
 priv fn run_mcp_tool(mut cache: GroundingCache, setup: McpSetup, name: str, args: str, progress: (u64, u64, str) -> ()) -> mcp.Tool.Result
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     try {
         match name {
+            "desktop_annotate" => mcp.Tool.Result.structured(mcp_annotate(decode_args(args)?)?)?
             "desktop_targets" => {
                 let _: McpTargetsArgs = decode_args(args)?
                 mcp.Tool.Result.structured(desktop_targets()?)?
@@ -326,7 +328,7 @@ priv fn mcp_look(mut cache: GroundingCache, setup: McpSetup, a: McpLookArgs) -> 
 }
 
 priv fn mcp_run(mut cache: GroundingCache, setup: McpSetup, a: McpRunArgs, progress: (u64, u64, str) -> ()) -> mcp.Tool.Result
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError, mcp.Error }
 {
     let steps: Vec<ReflexStep> = []
@@ -338,7 +340,7 @@ priv fn mcp_run(mut cache: GroundingCache, setup: McpSetup, a: McpRunArgs, progr
     }
     let result = provide { MaskedDesktop(a.redact_rects) } {
         check_steps(steps)?
-        run_to_halt(mut cache, DesktopRunRequest {
+        run_with_sight(mut cache, DesktopRunRequest {
             target: TargetId { value: a.target.clone() },
             steps,
             budget: a.budget,
@@ -357,11 +359,11 @@ priv fn mcp_run(mut cache: GroundingCache, setup: McpSetup, a: McpRunArgs, progr
 }
 
 priv fn mcp_eval(setup: McpSetup, a: McpEvalArgs) -> mcp.Tool.Result
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError, mcp.Error }
 {
     let result = provide { MaskedDesktop(a.redact_rects) } {
-        journaled_eval(setup.secrets, DesktopEvalRequest {
+        sight_eval(setup.secrets, DesktopEvalRequest {
             target: if a.target is .Some(id) { .Some(TargetId { value: id.clone() }) } else { .None },
             name: a.name.clone(),
             code: a.code.clone(),
@@ -561,7 +563,7 @@ priv fn publish_progress(shared: std.sync.Shared<std.sync.Mutex<McpConnection>>,
 }
 
 priv fn serve_call(mut cache: GroundingCache, setup: McpSetup, shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, control: RunControl, call: mcp.Tool.Call)
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
+    needs { Annotate, std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
 {
     let generation: Option<u64> = shared.with_mutex { mut c =>
         if !c.pending.contains(call.id) {
@@ -598,7 +600,7 @@ priv fn serve_call(mut cache: GroundingCache, setup: McpSetup, shared: std.sync.
 /// A dedicated thread owns stdin. The original thread keeps all desktop and
 /// decision services, including their thread-local linear resources.
 pub fn run_mcp_stdio(setup: McpSetup, control: RunControl)
-    needs { std.sys.Threads, std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
+    needs { Annotate, std.sys.Threads, std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
     fails { mcp.Error, mcp.stdio.Error }
 {
     let session = mcp_session()?
@@ -619,4 +621,43 @@ pub fn run_mcp_stdio(setup: McpSetup, control: RunControl)
     let cache = GroundingCache {}
     while (try calls.recv()) is .Ok(call) { serve_call(mut cache, setup, shared, control, call) }
     thread.join()?
+}
+
+priv const ANNOTATE_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string"},"clear":{"type":"boolean"},"grid_step":{"type":"integer","minimum":8},"ttl_ms":{"type":"integer","minimum":1,"maximum":86400000},
+"marks":{"type":"array","maxItems":128,"items":{"type":"object","properties":{
+"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0},
+"to_x":{"type":"integer"},"to_y":{"type":"integer"},"kind":{"enum":["Box","Crosshair","Ripple","Trail","Chip","Grid"]},
+"label":{"type":"string","maxLength":48},"step":{"type":"integer","minimum":8},"ttl_ms":{"type":"integer","minimum":1,"maximum":86400000}
+},"required":["x","y"],"additionalProperties":false}}},"additionalProperties":false}"#
+
+@derive(std.Json)
+priv struct McpAnnotateArgs {
+    target: Option<str> = .None
+    marks: Vec<AnnotateMark> = []
+    grid_step: Option<u32> = .None
+    ttl_ms: Option<u64> = .None
+    clear: bool = false
+}
+
+@derive(std.Json)
+priv struct SightReply { ok: bool = true, active_marks: u64, backend: str }
+
+priv fn check_mark(mark: AnnotateMark) fails { ReflexError } {
+    if mark.step < 8 || mark.ttl_ms == 0 || mark.ttl_ms > 86400000 || mark.w < 0 || mark.h < 0 { fail invalid("invalid step, ttl_ms or mark dimensions") }
+    if mark.label is .Some(text) && text.len() > 48 { fail invalid("label exceeds 48 bytes") }
+    if mark.kind is .Trail && (mark.to_x.is_none() || mark.to_y.is_none()) { fail invalid("Trail needs to_x and to_y") }
+    if mark.kind is .Chip && mark.label.is_none() { fail invalid("Chip needs label") }
+}
+
+priv fn mcp_annotate(a: McpAnnotateArgs) -> SightReply needs { Desktop, Annotate } fails { ReflexError } {
+    let marks = a.marks.clone()
+    if a.grid_step is .Some(step) { marks.push(AnnotateMark { kind: .Grid, x: 0, y: 0, step }) }
+    if marks.len() > 128 || (marks.is_empty() && !a.clear) { fail invalid("supply 1..128 marks, grid_step or clear") }
+    for mark in mut marks {
+        if a.ttl_ms is .Some(ttl) { mark.ttl_ms = ttl }
+        check_mark(mark)?
+    }
+    let target = if a.target is .Some(id) { TargetId { value: id.clone() } } else if a.clear && marks.is_empty() { TargetId { value: "" } } else { pick_target(.None)? }
+    SightReply { active_marks: Annotate.show(target, marks, a.clear), backend: Annotate.backend() }
 }

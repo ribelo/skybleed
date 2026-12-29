@@ -10,7 +10,7 @@ priv fn mcp_exchange(setup: McpSetup, mut session: mcp.Session, line: str) -> st
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     if session.feed(line) is .Some(event) {
-        answer_mcp_event(setup, mut session, move event)
+        provide { Annotate.Off } { answer_mcp_event(setup, mut session, move event) }
     }
     let frames = session.take_outbound()
     if frames.is_empty() {
@@ -31,16 +31,16 @@ priv fn call_tool(setup: McpSetup, name: str, args: str) -> str
     mcp_exchange(setup, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
 }
 
-test "mcp: offers seven tools and no more" {
+test "mcp: offers eight tools and no more" {
     provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
         let session = mcp_session()?
         mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZE)
         mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZED)
         let listed = mcp_exchange(McpSetup {}, mut session, MCP_LIST)
-        for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_stop", "desktop_handoff", "desktop_replay"] {
+        for name in ["desktop_annotate", "desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_stop", "desktop_handoff", "desktop_replay"] {
             assert listed.contains("\"name\":\"$name\"")
         }
-        assert listed.split("\"inputSchema\"").len() == 8 && !listed.contains("declare const desktop")
+        assert listed.split("\"inputSchema\"").len() == 9 && !listed.contains("declare const desktop")
         assert listed.contains(TYPES_URI)
         let index = mcp_exchange(McpSetup {}, mut session, r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
         assert index.contains(TYPES_URI) && index.contains(TYPES_MIME)
@@ -231,7 +231,7 @@ test "M2 MCP reader publishes strictly increasing progress before final result" 
         read_calls(reader)?
         let .Ok(call) = calls.try_recv() else { assert false; return }
         let cache = GroundingCache {}
-        serve_call(mut cache, McpSetup {}, shared, control, call)
+        provide { Annotate.Off } { serve_call(mut cache, McpSetup {}, shared, control, call) }
         let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
         assert lines.len() == 5
         for i in 1..=3 {
@@ -361,8 +361,8 @@ test "speed: consecutive MCP runs share groundings and look reports exact output
     let cache = GroundingCache {}
     provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 100, 0, 100, 0])), ScriptedModel([[found(0, 0.99)]]) } {
         let args = r#"{"target":"editor","steps":[{"action":"click","referent":"Save"}]}"#
-        let _ = run_mcp_tool(mut cache, McpSetup {}, "desktop_run", args, { _, _, _ => () })
-        let _ = run_mcp_tool(mut cache, McpSetup {}, "desktop_run", args, { _, _, _ => () })
+        provide { Annotate.Off } { let _ = run_mcp_tool(mut cache, McpSetup {}, "desktop_run", args, { _, _, _ => () }) }
+        provide { Annotate.Off } { let _ = run_mcp_tool(mut cache, McpSetup {}, "desktop_run", args, { _, _, _ => () }) }
         assert calls_of("act").len() == 2 && ModelSpy.asked().len() == 1
         let look = call_tool(McpSetup {}, "desktop_look", r#"{"target":"editor","roi":{"x":0,"y":0,"width":12,"height":6},"zoom":2,"max_size":16}"#)?
         assert look.contains(r#""width":16,"height":8"#)
@@ -383,7 +383,7 @@ test "R2 cancelled queued work neither executes nor replies and releases its gen
             let shared = std.sync.Shared.new_mutex(move conn)
             defer shared.release_mutex()
             let cache = GroundingCache {}
-            serve_call(mut cache, McpSetup {}, shared, control, call)
+            provide { Annotate.Off } { serve_call(mut cache, McpSetup {}, shared, control, call) }
             assert shared.with_mutex(|mut c| c.active.is_none() && c.pending.is_empty())
             assert control.state.with(|a| a.load(.Acquire)) % 4 == 0
             assert calls_of("capture").is_empty() && calls_of("act").is_empty()
