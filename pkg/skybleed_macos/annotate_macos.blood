@@ -1,0 +1,21 @@
+namespace skybleed
+
+pub layer Annotate.MacOS(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>): Annotate needs { std.sys.Clock } {
+    fn backend() -> str { "macos" }
+    fn show(target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 {
+        provide { Annotate.Live("macos", state, wake) } { Annotate.show(target, marks, clear) }
+    }
+}
+
+/// The window is positioned in logical points. Its backing image covers exactly the captured pixels.
+pub fn mac_draw(sight: SightState) needs { MacWire, std.sys.Clock } fails { DesktopError } {
+    if sight.marks.is_empty() { return MacWire.overlay(MacRectRaw {}, [])? }
+    let p = mac_place(sight.target)?
+    let b = p.bounds
+    let size = p.size()
+    let x = SightAxis { extent: b.width.to_i64(), frame: size.width.to_i64() }
+    let y = SightAxis { extent: b.height.to_i64(), frame: size.height.to_i64() }
+    let pixels = sight_pixels(size.width.to_u64(), size.height.to_u64(), b.scale_x120, x, y, sight.marks, monotonic_ms())
+    if pixels.is_empty() { fail .Protocol { detail: "invalid NSWindow size" } }
+    MacWire.overlay(b, pixels)?
+}

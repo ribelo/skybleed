@@ -1,0 +1,65 @@
+namespace skybleed
+
+priv fn mac_result(status: i32, operation: str) fails { DesktopError } {
+    match status {
+        0 => ()
+        -2 => fail .NotFound { detail: "$operation: target disappeared" }
+        -3 => fail .Io { detail: "$operation: ScreenCaptureKit timed out" }
+        -4 => fail .Io { detail: "$operation: enable Screen Recording in System Settings > Privacy & Security" }
+        -5 => fail .Io { detail: "$operation: enable Accessibility in System Settings > Privacy & Security" }
+        -6 => fail .Io { detail: "$operation: target list exceeds buffer capacity" }
+        _ => fail .Io { detail: "$operation failed ($status)" }
+    }
+}
+
+priv fn mac_places() -> Vec<MacPlace> needs { MacDesktopSys } fails { DesktopError } {
+    let out: Vec<MacPlace> = []
+    let screens = Vec.filled<MacDisplayRaw>(64, MacDisplayRaw {})
+    let count = MacDesktopSys.displays(mut screens)
+    if count < 0 { mac_result(count, "CGGetActiveDisplayList")? }
+    let windows = Vec.filled<MacWindowRaw>(1024, MacWindowRaw {})
+    let text = Vec.filled<u8>(262144, 0)
+    let n = MacDesktopSys.windows(mut windows, mut text)
+    if n < 0 { mac_result(n, "CGWindowListCopyWindowInfo")? }
+    for i in 0..n.to_u64() {
+        let w = windows[i]
+        let mid = w.title.to_u64()
+        let owner = std.text.from_utf8_slice(text[w.start.to_u64()..mid]) ?? ""
+        let title = std.text.from_utf8_slice(text[mid..w.end.to_u64()]) ?? ""
+        out.push(MacPlace { id: w.window_id, pid: w.pid, bounds: w.bounds, app_id: owner, title, focused: w.focused != 0 })
+    }
+    for i in 0..count.to_u64() {
+        let d = screens[i]
+        out.push(MacPlace { id: d.display_id, bounds: d.bounds, title: "Display ${d.display_id}", focused: i == 0 && out.is_empty() })
+    }
+    out
+}
+
+pub layer MacWire.Live: MacWire needs { MacDesktopSys } {
+    fn places() -> Vec<MacPlace> fails { DesktopError } { mac_places()? }
+    fn permissions() -> u32 { MacDesktopSys.permissions() }
+    fn capture(place: MacPlace) -> Vec<u8> fails { DesktopError } {
+        let size = place.size()
+        let n = canvas_len(size.width, size.height)
+        if n == 0 { fail .Protocol { detail: "invalid ScreenCaptureKit frame size" } }
+        let rgba = Vec.filled<u8>(n, 0)
+        mac_result(MacDesktopSys.capture(if place.pid == 0 { 0 } else { 1 }, place.id, size.width, size.height, mut rgba), "ScreenCaptureKit")?
+        rgba
+    }
+    fn focus(place: MacPlace) fails { DesktopError } {
+        if place.pid != 0 { mac_result(MacDesktopSys.focus(place.id, place.pid, place.bounds), "raise window")? }
+    }
+    fn post(event: MacInput) fails { DesktopError } {
+        let status = match event {
+            .Move { at } => MacDesktopSys.input(0, 0, 0, at.x, at.y, 0.0, 0.0, [])
+            .Button { code, down, clicks } => MacDesktopSys.input(if down { 1 } else { 2 }, code, clicks, 0.0, 0.0, 0.0, 0.0, [])
+            .Scroll { dx, dy } => MacDesktopSys.input(3, 0, 0, 0.0, 0.0, dx, dy, [])
+            .Key { code, down } => MacDesktopSys.input(if down { 4 } else { 5 }, code, 0, 0.0, 0.0, 0.0, 0.0, [])
+            .Text { units } => MacDesktopSys.input(6, 0, 0, 0.0, 0.0, 0.0, 0.0, units)
+        }
+        mac_result(status, "CGEvent")?
+    }
+    fn overlay(bounds: MacRectRaw, bgra: [u8]) fails { DesktopError } {
+        mac_result(MacDesktopSys.overlay(bounds, bgra), "NSWindow")?
+    }
+}

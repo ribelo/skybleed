@@ -1,0 +1,25 @@
+/// Apple Silicon backend. ScreenCaptureKit screenshot API requires macOS 14+.
+Package {
+    name: "skybleed_macos"
+    entry: "skybleed.macos.main"
+    src: "."
+    deps: [
+        Dep { name: "skybleed_core", source: .Path { path: "../skybleed_core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["sky_mac_*"]
+        macos: Link {
+            c_sources: ["c/mac_desktop.m"]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "ScreenCaptureKit"]
+        }
+    }
+}

@@ -1,0 +1,148 @@
+namespace skybleed
+
+// Apple virtual key codes (ANSI physical layout); text bypasses the layout entirely.
+priv fn mac_key(raw: str) -> u32 fails { DesktopError } {
+    let name = std.text.ascii_lower_str(raw)
+    match name {
+        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9,
+        "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15, "y" => 16, "t" => 17,
+        "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22, "5" => 23, "=" => 24, "9" => 25,
+        "7" => 26, "-" => 27, "8" => 28, "0" => 29, "]" => 30, "o" => 31, "u" => 32, "[" => 33,
+        "i" => 34, "p" => 35, "return" | "enter" => 36, "l" => 37, "j" => 38, "'" => 39, "k" => 40,
+        ";" => 41, "\\" => 42, "," => 43, "/" => 44, "n" => 45, "m" => 46, "." => 47,
+        "tab" => 48, "space" | " " => 49, "`" => 50, "backspace" => 51, "esc" | "escape" => 53,
+        "command" | "cmd" | "super" | "meta" | "win" => 55, "shift" => 56, "option" | "alt" => 58, "ctrl" | "control" => 59,
+        "f5" => 96, "f6" => 97, "f7" => 98, "f3" => 99, "f8" => 100, "f9" => 101, "f11" => 103,
+        "f10" => 109, "f12" => 111, "insert" | "ins" => 114, "home" => 115, "pageup" => 116,
+        "delete" | "del" => 117, "f4" => 118, "end" => 119, "f2" => 120, "pagedown" => 121, "f1" => 122,
+        "left" | "arrowleft" => 123, "right" | "arrowright" => 124, "down" | "arrowdown" => 125, "up" | "arrowup" => 126,
+        _ => fail .Unsupported { detail: "unknown macOS key '$raw'; use type for Unicode" }
+    }
+}
+
+priv fn mac_button(name: str) -> u32 fails { DesktopError } {
+    match name {
+        "left" => 0
+        "right" => 1
+        "middle" => 2
+        _ => fail .Unsupported { detail: "unknown mouse button '$name'" }
+    }
+}
+
+priv fn mac_point(b: MacRectRaw, x: f64, y: f64) -> Pt fails { DesktopError } {
+    if !x.is_finite() || !y.is_finite() { fail .Protocol { detail: "non-finite pointer coordinate" } }
+    let scale = b.scale_x120.to_f64() / 120.0
+    Pt { x: b.x.to_f64() + std.num.clamp(x / scale, 0.0, b.width.to_f64() - 1.0 / scale),
+        y: b.y.to_f64() + std.num.clamp(y / scale, 0.0, b.height.to_f64() - 1.0 / scale) }
+}
+
+// Track exact successful down edges, including temporary drag/chord edges.
+priv struct MacSeat { held: Vec<MacInput> = [] }
+
+priv fn MacSeat.edge(mut s: MacSeat, key: bool, code: u32, down: bool, clicks: u32 = 1) needs { MacWire } fails { DesktopError } {
+    let up: MacInput = if key { .Key { code, down: false } } else { .Button { code, clicks, down: false } }
+    let at = s.held.find_index({ e => e == up })
+    if down {
+        if at.is_some() { fail .Protocol { detail: "input is already held" } }
+        MacWire.post(if key { .Key { code, down } } else { .Button { code, clicks, down } })?
+        s.held.push(up)
+    } else {
+        MacWire.post(up)?
+        if at is .Some(i) { let _ = s.held.try_remove(i) }
+    }
+}
+
+priv fn mac_unwind(mut s: MacSeat, keep: u64) needs { MacWire } fails { DesktopError } {
+    let n = s.held.len()
+    for i in keep..n {
+        let at = n - 1 - (i - keep)
+        if (try MacWire.post(s.held[at])).is_ok() { let _ = s.held.try_remove(at) }
+    }
+    if s.held.len() > keep { fail .Io { detail: "CGEvent failed to release held input" } }
+}
+
+priv fn MacSeat.chord(mut s: MacSeat, key: str, mods: Vec<str>) needs { MacWire } fails { DesktopError } {
+    let code = mac_key(key)?
+    let keep = s.held.len()
+    for name in mods {
+        let m = mac_key(name)?
+        if !(m is 55 | 56 | 58 | 59) { fail .Unsupported { detail: "unknown modifier '$name'" } }
+        if !s.held.contains(.Key { code: m, down: false }) { s.edge(true, m, true)? }
+    }
+    s.edge(true, code, true)?
+    mac_unwind(mut s, keep)?
+}
+
+priv fn MacSeat.type_text(mut s: MacSeat, text: str) needs { MacWire } fails { DesktopError } {
+    let units = std.utf16.utf8_to_utf16(text)
+    let start: u64 = 0
+    while start < units.len() {
+        let u = units[start]
+        if u is 9 | 10 | 13 {
+            s.chord(if u == 9 { "Tab" } else { "Return" }, [])?
+            start += 1
+            if u == 13 && start < units.len() && units[start] == 10 { start += 1 }
+            continue
+        }
+        let end = start
+        while end < units.len() && end - start < 20 && !(units[end] is 9 | 10 | 13) { end += 1 }
+        if std.utf16.is_high_surrogate(units[end - 1]) { end -= 1 }
+        MacWire.post(.Text { units: units.slice(start, end) })?
+        start = end
+    }
+}
+
+priv fn MacSeat.stroke(mut s: MacSeat, b: MacRectRaw, points: Vec<Pt>, button: str, pause: u64)
+    needs { MacWire, std.sys.Clock } fails { DesktopError }
+{
+    let code = mac_button(button)?
+    MacWire.post(.Move { at: mac_point(b, points[0].x, points[0].y)? })?
+    s.edge(false, code, true)?
+    for i in 1..points.len() {
+        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() * 1_000_000 })
+        MacWire.post(.Move { at: mac_point(b, points[i].x, points[i].y)? })?
+    }
+    s.edge(false, code, false)?
+}
+
+priv fn mac_send(mut s: MacSeat, b: MacRectRaw, event: DesktopEvent, cleanup: bool)
+    needs { MacWire, std.sys.Clock } fails { DesktopError }
+{
+    match event {
+        .Move { x, y } => MacWire.post(.Move { at: mac_point(b, x, y)? })?
+        .Click { x, y, button, clicks } => {
+            let code = mac_button(button)?
+            MacWire.post(.Move { at: mac_point(b, x, y)? })?
+            for i in 0..clicks {
+                s.edge(false, code, true, i + 1)?
+                s.edge(false, code, false, i + 1)?
+            }
+        }
+        .Scroll { x, y, dx, dy } => {
+            MacWire.post(.Move { at: mac_point(b, x, y)? })?
+            // Quartz pixel wheels use the opposite sign to the Desktop axes.
+            MacWire.post(.Scroll { dx: -dx, dy: -dy })?
+        }
+        .Key { key, mods } => s.chord(key, mods)?
+        .Type { text, .. } => s.type_text(text)?
+        .Path { points, button, duration_ms } => s.stroke(b, points, button, path_step_ms(points.len(), duration_ms))?
+        .Drag { x1, y1, x2, y2, button, steps } => {
+            let n = drag_moves(steps)
+            let points: Vec<Pt> = []
+            for i in 0..=n {
+                let t = i.to_f64() / n.to_f64()
+                points.push(Pt { x: x1 + t * (x2 - x1), y: y1 + t * (y2 - y1) })
+            }
+            s.stroke(b, points, button, PATH_STEP_MS)?
+        }
+        .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+            let down = event is .Hold { .. }
+            if key is .Some(k) { s.edge(true, mac_key(k)?, down)? }
+            if button is .Some(name) {
+                let code = mac_button(name)?
+                if !cleanup && x is .Some(px) && y is .Some(py) { MacWire.post(.Move { at: mac_point(b, px, py)? })? }
+                s.edge(false, code, down)?
+            }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+namespace skybleed
+
+/// Model checks are advisory. A desktop with no models can still run scripts.
+pub fn mac_doctor(json: bool) -> (str, u8) needs { MacWire, std.sys.Env, http.Client } {
+    let local = (try auto_model(.None)).is_ok()
+    let liquid = liquid_api_key_from_env().is_some()
+    let chat = std.sys.Env.var_non_empty("OPENAI_API_KEY").is_some()
+    // Do not send credentials or a billable inference. An HTTP response (even 401/405)
+    // confirms the configured provider is reachable, not that the credentials are valid.
+    let reachable = (liquid && mac_reachable(LIQUID_ENDPOINT)) || (chat && mac_reachable("https://api.openai.com/v1/models"))
+    mac_report(json, local, liquid, chat, reachable)
+}
+
+priv fn mac_reachable(url: str) -> bool needs { http.Client } {
+    (try http.Client.get(url, http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { headers_ms: 1500, total_ms: 1500, idle_ms: 1500 }),
+    })).is_ok()
+}
+
+priv fn mac_report(json: bool, local: bool, liquid: bool, chat: bool, reachable: bool = false) -> (str, u8) needs { MacWire } {
+    let tcc = MacWire.permissions()
+    let places = MacWire.places() ?? []
+    let active = places.any(|p| p.pid == 0)
+    let checks = Map.new<str, bool>()
+    checks.insert("screen_recording", tcc & 1 != 0)
+    checks.insert("accessibility", tcc & 2 != 0)
+    checks.insert("active_displays", active)
+    checks.insert("visible_windows", places.any(|p| p.pid != 0))
+    checks.insert("local_decider", local)
+    checks.insert("cloud_reachable", reachable)
+    checks.insert("liquid_api_key_set", liquid)
+    checks.insert("openai_api_key_set", chat)
+    let status: u8 = if tcc == 3 && active { 0 } else { EXIT_FAILURE }
+    if json { return ("${std.json.encode(checks)}\n", status) }
+    let out = ""
+    for (name, ready) in checks.entries() {
+        let answer = if ready { "yes" } else { "no " }
+        out.push("$answer  $name\n")
+    }
+    if tcc != 3 { out.push("Check Screen Recording and Accessibility in System Settings > Privacy & Security.\n") }
+    (out, status)
+}

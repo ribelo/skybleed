@@ -1,0 +1,84 @@
+namespace skybleed
+
+// Borrowed only for the duration of a call. No CG or Objective-C handles cross the ABI.
+@repr(C) @derive(Copy)
+pub struct MacRectRaw {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub scale_x120: u32 = 120
+}
+
+@repr(C) @derive(Copy)
+pub struct MacDisplayRaw {
+    pub display_id: u32 = 0
+    pub bounds: MacRectRaw = MacRectRaw {}
+}
+
+@repr(C) @derive(Copy)
+pub struct MacWindowRaw {
+    pub window_id: u32 = 0
+    pub pid: i32 = 0
+    pub bounds: MacRectRaw = MacRectRaw {}
+    pub focused: u32 = 0
+    pub start: u32 = 0
+    pub title: u32 = 0
+    pub end: u32 = 0
+}
+
+pub shareable extern service MacDesktopSys {
+    @target(os: "macos")
+    fn displays(mut items: [MacDisplayRaw]) -> i32 = "sky_mac_displays"
+    @target(os: "macos")
+    fn windows(mut items: [MacWindowRaw], mut text: [u8]) -> i32 = "sky_mac_windows"
+    @target(os: "macos")
+    fn permissions() -> u32 = "sky_mac_permissions"
+    @target(os: "macos")
+    fn capture(window: u32, id: u32, width: u32, height: u32, mut rgba: [u8]) -> i32 = "sky_mac_capture"
+    @target(os: "macos")
+    fn focus(id: u32, pid: i32, bounds: MacRectRaw) -> i32 = "sky_mac_focus"
+    @target(os: "macos")
+    fn input(kind: u32, code: u32, count: u32, x: f64, y: f64, dx: f64, dy: f64, units: [u16]) -> i32 = "sky_mac_input"
+    @target(os: "macos")
+    fn overlay(bounds: MacRectRaw, bgra: [u8]) -> i32 = "sky_mac_overlay"
+    @target(os: "macos")
+    fn pump() = "sky_mac_pump"
+}
+
+pub struct MacPlace {
+    pub id: u32
+    pub pid: i32 = 0
+    pub bounds: MacRectRaw
+    pub app_id: str = "display"
+    pub title: str = ""
+    pub focused: bool = false
+}
+
+pub fn MacPlace.target(p: MacPlace) -> TargetId {
+    TargetId { value: if p.pid == 0 { "display:${p.id}" } else { "win:${p.id}" } }
+}
+
+pub fn MacPlace.size(p: MacPlace) -> ShotSize {
+    let b = p.bounds
+    ShotSize { width: ((b.width.to_u64() * b.scale_x120.to_u64() + 60) / 120).to_u32(),
+        height: ((b.height.to_u64() * b.scale_x120.to_u64() + 60) / 120).to_u32() }
+}
+
+@derive(std.Eq, std.Show)
+pub enum MacInput {
+    Move { at: Pt }
+    Button { code: u32, down: bool, clicks: u32 = 1 }
+    Scroll { dx: f64, dy: f64 }
+    Key { code: u32, down: bool }
+    Text { units: Vec<u16> }
+}
+
+pub service MacWire {
+    fn places() -> Vec<MacPlace> fails { DesktopError }
+    fn permissions() -> u32
+    fn capture(place: MacPlace) -> Vec<u8> fails { DesktopError }
+    fn focus(place: MacPlace) fails { DesktopError }
+    fn post(event: MacInput) fails { DesktopError }
+    fn overlay(bounds: MacRectRaw, bgra: [u8]) fails { DesktopError }
+}

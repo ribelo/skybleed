@@ -1,0 +1,203 @@
+namespace skybleed
+
+priv struct MacScript {
+    present: bool = true
+    tcc: u32 = 3
+    posted: Vec<MacInput> = []
+    fail_at: u64 = std.u64.MAX
+    captures: u64 = 0
+    change_at: u64 = std.u64.MAX
+    bounds: MacRectRaw = MacRectRaw {}
+    overlay: Vec<u8> = []
+}
+
+priv service MacSpy {
+    fn snapshot() -> MacScript
+    fn vanish()
+}
+
+priv layer ScriptedMacOS(move start: MacScript): MacWire, MacSpy {
+    let state: std.sync.Shared<std.sync.Mutex<MacScript>> = std.sync.Shared.new_mutex(start)
+    fn snapshot() -> MacScript { state.with_mutex(|mut s: MacScript| -> MacScript { s.clone() }) }
+    fn vanish() { state.with_mutex(|mut s: MacScript| -> () { s.present = false }) }
+    fn permissions() -> u32 { state.with_mutex(|mut s: MacScript| -> u32 { s.tcc }) }
+    fn places() -> Vec<MacPlace> {
+        if !state.with_mutex(|mut s: MacScript| -> bool { s.present }) { return [] }
+        [MacPlace { id: 8, pid: 100, app_id: "Editor", title: "book", focused: true,
+            bounds: MacRectRaw { x: -160, y: 20, width: 48, height: 32, scale_x120: 240 } },
+         MacPlace { id: 4, bounds: MacRectRaw { x: -256, y: -128, width: 96, height: 64 } }]
+    }
+    fn focus(place: MacPlace) {}
+    fn capture(place: MacPlace) -> Vec<u8> {
+        state.with_mutex(|mut s: MacScript| -> Vec<u8> {
+            s.captures += 1
+            let pixels = Vec.filled<u8>(96 * 64 * 4, 0)
+            if s.captures >= s.change_at { pixels[8] = 192 }
+            pixels
+        })
+    }
+    fn post(event: MacInput) fails { DesktopError } {
+        let ok = state.with_mutex(|mut s: MacScript| -> bool {
+            if s.posted.len() == s.fail_at { s.fail_at = std.u64.MAX; return false }
+            s.posted.push(event.clone())
+            true
+        })
+        if !ok { fail .Io { detail: "scripted failure" } }
+    }
+    fn overlay(bounds: MacRectRaw, bgra: [u8]) {
+        state.with_mutex(|mut s: MacScript| -> () { s.bounds = bounds; s.overlay = bgra.to_vec() })
+    }
+}
+
+priv fn mac_window() -> TargetId { TargetId { value: "win:8" } }
+priv fn mac_display() -> TargetId { TargetId { value: "display:4" } }
+
+test "macOS: display and Retina window conform to Desktop" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS } {
+        verify_desktop_conformance(mac_window())?
+        verify_desktop_conformance(mac_display())?
+        assert Desktop.targets()?[0] == TargetInfo { id: mac_window(), app_id: "Editor", title: "book", width: 96, height: 64, focused: true }
+        assert Desktop.handoff(mac_window(), "done")?
+    }
+}
+
+test "macOS: 1x negative display, 2x window, scroll and clamped double-click" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS } {
+        let a = Desktop.capture(mac_display(), false)?
+        let b = Desktop.capture(mac_window(), false)?
+        Desktop.act(mac_display(), a.token, [.Scroll { x: 16.0, y: 8.0, dx: 1.0, dy: -45.0 }], .None)?
+        Desktop.act(mac_window(), b.token, [.Move { x: 16.0, y: 8.0 }, .Click { x: -2.0, y: 202.0, button: "middle", clicks: 2 }], .None)?
+        let sent = MacSpy.snapshot().posted
+        assert sent[0] == .Move { at: Pt { x: -240.0, y: -120.0 } }
+        assert sent[1] == .Scroll { dx: -1.0, dy: 45.0 }
+        assert sent[2] == .Move { at: Pt { x: -152.0, y: 24.0 } }
+        assert sent[3] == .Move { at: Pt { x: -160.0, y: 51.5 } }
+        assert sent[6] == .Button { code: 2, down: true, clicks: 2 }
+        assert sent[7] == .Button { code: 2, down: false, clicks: 2 }
+    }
+}
+
+test "macOS: paced drag and continuous path stay on one button" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        let events: Vec<DesktopEvent> = [.Drag { x1: 0.0, y1: 0.0, x2: 40.0, y2: 20.0, steps: 2 },
+            .Path { points: [Pt { x: 40.0, y: 20.0 }, Pt { x: 80.0, y: 2.0 }], button: "right", duration_ms: 20 }]
+        Desktop.act(mac_window(), a.token, events, .WholeTarget)?
+        let sent = MacSpy.snapshot().posted
+        assert sent.len() == 9 && sent[1] == .Button { code: 0, down: true }
+        assert sent[2] == .Move { at: Pt { x: -150.0, y: 25.0 } }
+        assert sent[4] == .Button { code: 0, down: false }
+        assert sent[6] == .Button { code: 1, down: true }
+        assert sent[7] == .Move { at: Pt { x: -120.0, y: 21.0 } }
+        assert sent[8] == .Button { code: 1, down: false }
+        assert monotonic_ms() >= 52
+    }
+}
+
+test "macOS: UTF-16 chunks never split surrogate pairs and CRLF and Tab are keys" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        Desktop.act(mac_window(), a.token, [.Type { text: "1234567890123456789🚀\r\n\t" }, .Key { key: "v", mods: ["Command", "Shift"] }], .None)?
+        let sent = MacSpy.snapshot().posted
+        assert sent[1] == .Text { units: [0xd83d, 0xde80] }
+        assert sent[2] == .Key { code: 36, down: true } && sent[4] == .Key { code: 48, down: true }
+        assert sent[6] == .Key { code: 55, down: true } && sent[7] == .Key { code: 56, down: true }
+        assert sent[8] == .Key { code: 9, down: true } && sent[11] == .Key { code: 55, down: false }
+    }
+}
+
+test "macOS: holds span calls and unwind LIFO on a partial batch failure" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { fail_at: 3 }), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        Desktop.act(mac_window(), a.token, [.Hold { key: .Some("Control") }], .None)?
+        let events: Vec<DesktopEvent> = [.Hold { button: .Some("right") }, .Hold { key: .Some("option") }, .Move { x: 4.0, y: 3.0 }]
+        assert Desktop.act(mac_window(), a.token, events, .None)? is .TargetLost { applied: 2, .. }
+        let sent = MacSpy.snapshot().posted
+        assert sent[3] == .Key { code: 58, down: false }
+        assert sent[4] == .Button { code: 1, down: false }
+        assert sent[5] == .Key { code: 59, down: false }
+    }
+}
+
+test "macOS: cancellation bypasses vanished target only for unguarded releases" {
+    let control = RunControl.new()
+    defer control.close()
+    let gen = control.begin_run()
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS, ControlledDesktop(control.state, gen) } {
+        let a = Desktop.capture(mac_window(), true)?
+        Desktop.act(mac_window(), a.token, [.Hold { button: .Some("left") }], .None)?
+        MacSpy.vanish()
+        assert control.cancel()
+        let up: Vec<DesktopEvent> = [.Release { button: .Some("left"), x: .Some(0.0), y: .Some(0.0) }]
+        assert (try Desktop.act(mac_window(), a.token, up, .WholeTarget)) is .Err(.NotFound { .. })
+        assert (try Desktop.act(mac_window(), a.token, [.Hold { key: .Some("x") }], .None)) is .Err(.Cancelled { .. })
+        assert (try Desktop.act(mac_window(), a.token, [.Release {}], .None)) is .Err(.Protocol { .. })
+        assert Desktop.act(mac_window(), a.token, up, .None)? is .Applied { applied: 1, .. }
+        assert MacSpy.snapshot().posted.len() == 2
+    }
+}
+
+test "macOS: a late pixel counts, ignored pixels do not reset quiet" {
+    for mask in [true, false] {
+        provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { change_at: 4 }), Desktop.MacOS } {
+            let a = Desktop.capture(mac_window(), true)?
+            let area = Rect { x: 2, y: 0, width: 1, height: 1 }
+            let result = Desktop.settle(mac_window(), a.token, 20, 200, if mask { [area] } else { [] })?
+            assert result.quiet && result.token != a.token
+            if mask { assert result.changed_rects.is_empty() && result.ignored_updates == 1 }
+            else { assert result.changed_rects == [area] }
+        }
+    }
+}
+
+test "macOS: whole-target stale, off-region rebase and ignored change" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { change_at: 2 }), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        let events: Vec<DesktopEvent> = [.Move { x: 3.0, y: 8.0 }]
+        assert Desktop.act(mac_window(), a.token, events, .WholeTarget)? is .Stale { applied: 0, .. }
+        let r = Rect { x: 2, y: 0, width: 1, height: 1 }
+        let far = Rect { x: 80, y: 4, width: 2, height: 2 }
+        assert Desktop.act(mac_window(), a.token, events, .Region { rects: [far] })? is .Applied { proof: .Checked { .. }, .. }
+        assert Desktop.act(mac_window(), a.token, events, .Region { rects: [r], ignore: [r] })? is .Applied { .. }
+        assert MacSpy.snapshot().posted.len() == 2
+    }
+}
+
+test "macOS: Reflex Sight uses window offset, premultiplied BGRA, and expires" {
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Annotate.MacOS(state, wake) } {
+        assert Annotate.backend() == "macos"
+        assert Annotate.show(mac_window(), [AnnotateMark { kind: .Crosshair, x: 42, y: 22, ttl_ms: 10 }], true) == 1
+        mac_draw(sight_snapshot(state))?
+        let visible = MacSpy.snapshot()
+        assert visible.bounds.x == -160 && visible.bounds.y == 20 && visible.bounds.scale_x120 == 240
+        let at: u64 = (22 * 96 + 42) * 4
+        assert visible.overlay[at] == 0x83 && visible.overlay[at + 2] == 0xf4 && visible.overlay[at + 3] == 255
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        mac_draw(sight_snapshot(state))?
+        assert MacSpy.snapshot().overlay.is_empty()
+    }
+}
+
+test "macOS: doctor reports TCC independently of optional deciders" {
+    for mask in 0..4 {
+        provide { ScriptedMacOS(MacScript { tcc: mask.to_u32() }) } {
+            let (json, status) = mac_report(true, false, false, false)
+            let report = std.json.decode<Map<str, bool>>(json)?
+            assert report.lookup("screen_recording") == .Some(mask & 1 != 0)
+            assert report.lookup("accessibility") == .Some(mask & 2 != 0)
+            assert (status == 0) == (mask == 3)
+        }
+    }
+}
+
+test "macOS: command defaults to native, rejects Linux and Windows, enables MCP sight" {
+    assert skybleed.macos.mac_parse(["targets"])? is .Targets { backend: .MacOS }
+    assert skybleed.macos.mac_parse(["mcp", "--annotate"])? is .Mcp { backend: .MacOS, annotate: true, .. }
+    for backend in ["win", "linux", "niri", "bleed", "hyprland"] {
+        assert (try skybleed.macos.mac_parse(["targets", "--backend", backend.clone()])) is .Err(.InvalidInput { .. })
+    }
+}

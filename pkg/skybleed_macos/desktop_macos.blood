@@ -1,0 +1,192 @@
+namespace skybleed
+
+priv struct MacHistory {
+    seat: MacSeat = MacSeat {}
+    seq: u64 = 0
+    kept: Vec<DesktopFrame> = []
+}
+
+priv fn mac_place(target: TargetId) -> MacPlace needs { MacWire } fails { DesktopError } {
+    for p in MacWire.places()? {
+        if p.target() == target { return p.clone() }
+    }
+    fail .NotFound { detail: "no on-screen macOS target '${target.value}'" }
+}
+
+// Activation and AXRaise are asynchronous. Never post a chord to the previous front window.
+priv fn mac_focus(place: MacPlace) -> MacPlace needs { MacWire, std.sys.Clock } fails { DesktopError } {
+    if place.pid == 0 || place.focused { return place.clone() }
+    MacWire.focus(place)?
+    let end = monotonic_ms().saturating_add(500)
+    loop {
+        let current = mac_place(place.target())?
+        if current.focused && current.pid == place.pid { return current }
+        if monotonic_ms() >= end { fail .Io { detail: "window did not take focus" } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+priv fn MacHistory.find(h: MacHistory, target: TargetId, token: FrameToken, pixels: bool = true) -> Option<DesktopFrame> fails { DesktopError } {
+    let prefix = "mac:${target.value}:"
+    let s = token.opaque
+    if !s.starts_with(prefix) || (std.num.parse_u64(s[prefix.len()..s.len()]) ?? 0) == 0 {
+        fail .InvalidToken { detail: "expected a frame of ${target.value}" }
+    }
+    if !pixels { return .None }
+    for f in h.kept { if f.token == token { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn MacHistory.remember(mut h: MacHistory, target: TargetId, frame: DesktopFrame) -> FrameToken needs { std.sys.Clock } {
+    h.seq = std.num.max(h.seq + 1, std.sys.Clock.now())
+    let token = FrameToken { opaque: "mac:${target.value}:${h.seq}" }
+    if h.kept.len() >= 4 { let _ = h.kept.try_remove(0) }
+    h.kept.push(DesktopFrame { token: token.clone(), ..frame.clone() })
+    token
+}
+
+priv fn mac_shot(place: MacPlace) -> DesktopFrame needs { MacWire } fails { DesktopError } {
+    let size = place.size()
+    let rgba = MacWire.capture(place)?
+    if rgba.is_empty() || rgba.len() != canvas_len(size.width, size.height) { fail .Protocol { detail: "wrong frame length" } }
+    DesktopFrame { token: FrameToken { opaque: "" }, width: size.width, height: size.height, rgba }
+}
+
+// Test pixels, not a bounding box spanning two unrelated changes on either side of a guard.
+priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regions: [Rect]) -> Vec<Rect> {
+    if before.width != after.width || before.height != after.height { return mac_whole(after) }
+    let stride = after.width.to_u64() * 4
+    let (left, top, right, bottom): (u32, u32, u32, u32) = (after.width, after.height, 0, 0)
+    for y in 0..after.height {
+        let start = y.to_u64() * stride
+        let old = before.rgba[start..start + stride]
+        let new = after.rgba[start..start + stride]
+        if old == new { continue }
+        for x in 0..after.width {
+            let at = x.to_u64() * 4
+            if old[at..at + 4] == new[at..at + 4] { continue }
+            let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
+            if ignore.any(|r| rects_meet(r, pixel)) { continue }
+            if !regions.is_empty() && !regions.any(|r| rects_meet(r, pixel)) { continue }
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x + 1)
+            bottom = y + 1
+        }
+    }
+    if right == 0 { return [] }
+    [Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }]
+}
+
+priv fn mac_whole(f: DesktopFrame) -> Vec<Rect> { [Rect { x: 0, y: 0, width: f.width, height: f.height }] }
+
+priv fn mac_settle(mut h: MacHistory, target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled
+    needs { MacWire, std.sys.Clock } fails { DesktopError }
+{
+    let p = mac_place(target)?
+    let before = h.find(target, since)?
+    let start = monotonic_ms()
+    let deadline = start.saturating_add(timeout_ms)
+    let grace = start.saturating_add(quiet_ms).saturating_add(800)
+    let still = start
+    let latest = mac_shot(p)?
+    let ignored: u64 = 0
+    let changed = if before is .Some(old) { mac_diff(old, latest, ignore, []) } else { mac_whole(latest) }
+    if changed.is_empty() && before is .Some(old) && old.rgba != latest.rgba { ignored += 1 }
+    if !changed.is_empty() { still = monotonic_ms() }
+    loop {
+        let now = monotonic_ms()
+        let quiet = now.saturating_sub(still) >= quiet_ms
+        if now >= deadline || (quiet && (!changed.is_empty() || now >= grace)) {
+            return Settled { quiet, token: h.remember(target, latest), changed_rects: changed, damage_overflow: before.is_none(), ignored_updates: ignored }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(40, deadline - now).to_i64() * 1_000_000 })
+        let next = mac_shot(mac_place(target)?)?
+        let diff = mac_diff(latest, next, ignore, [])
+        if !diff.is_empty() {
+            still = monotonic_ms()
+            changed.append_copy(diff)
+        } else if latest.rgba != next.rgba { ignored += 1 }
+        latest = next
+    }
+}
+
+priv fn mac_guard(before: Option<DesktopFrame>, fresh: DesktopFrame, guard: InputGuard) -> Vec<Rect> {
+    let .Some(old) = before else { return mac_whole(fresh) }
+    if guard is .Region { rects, ignore } {
+        let padded: Vec<Rect> = []
+        for r in rects {
+            padded.push(Rect { x: r.x.saturating_sub(16), y: r.y.saturating_sub(16), width: r.width.saturating_add(32), height: r.height.saturating_add(32) })
+        }
+        return mac_diff(old, fresh, ignore, padded)
+    }
+    mac_diff(old, fresh, [], [])
+}
+
+priv fn mac_act(mut h: MacHistory, target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
+    needs { MacWire, std.sys.Clock } fails { DesktopError }
+{
+    check_holds(events)?
+    if events.any(|e| e is .Path { points, .. } && points.len() < 2) { fail .Protocol { detail: "a path needs two points" } }
+    // Cleanup addresses the physical device. Never refocus a dead window or warp to a stale point.
+    let cleanup = guard is .None && !events.is_empty() && !events.any(|e| !(e is .Release { .. }))
+    let now = basis.clone()
+    let bounds = MacRectRaw {}
+    let proof: FreshnessProof = .Unchecked
+    if !cleanup {
+        let p = mac_place(target)?
+        let before = h.find(target, basis, !(guard is .None))?
+        p = mac_focus(p)?
+        bounds = p.bounds
+        if !(guard is .None) {
+            let start = std.sys.Clock.now()
+            let fresh = mac_shot(p)?
+            now = h.remember(target, fresh)
+            let changed = mac_guard(before, fresh, guard)
+            if !changed.is_empty() { return .Stale { applied: 0, changed, now } }
+            proof = .Checked { gap_us: std.sys.Clock.now().saturating_sub(start) / 1000 }
+        }
+    }
+    for i in 0..events.len() {
+        mac_send(mut h.seat, bounds, events[i], cleanup) catch {
+            e => {
+                mac_unwind(mut h.seat, 0)?
+                if i == 0 { fail e }
+                return .TargetLost { applied: i, why: "CGEvent dispatch failed: $e" }
+            }
+        }
+    }
+    .Applied { applied: events.len(), proof, now }
+}
+
+pub layer Desktop.MacOS: Desktop needs { MacWire, std.sys.Clock } {
+    let history: std.sync.Shared<std.sync.Mutex<MacHistory>> = std.sync.Shared.new_mutex(MacHistory {})
+    fn caps() -> DesktopCaps {
+        DesktopCaps { freshness: .Checked, capture: .WindowBuffer, damage: .Polling, seat: .SharedPhysical, popups: .Margin { px: 0 }, max_concurrent_targets: 1 }
+    }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        let out: Vec<TargetInfo> = []
+        for p in MacWire.places()? {
+            let size = p.size()
+            out.push(TargetInfo { id: p.target(), app_id: p.app_id.clone(), title: p.title.clone(), width: size.width, height: size.height, focused: p.focused })
+        }
+        out
+    }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let frame = mac_shot(mac_place(target)?)?
+        frame.token = history.with_mutex(|mut h: MacHistory| -> FrameToken { h.remember(target, frame) })
+        frame
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        history.with_mutex(|mut h: MacHistory| -> Result<Settled, DesktopError> { try mac_settle(mut h, target, since, quiet_ms, timeout_ms, ignore) })?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        history.with_mutex(|mut h: MacHistory| -> Result<InputOutcome, DesktopError> {
+            try mac_act(mut h, target, basis, events, guard)
+        })?
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
+        let _ = mac_focus(mac_place(target)?)?
+        true
+    }
+}

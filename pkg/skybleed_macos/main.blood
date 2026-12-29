@@ -1,0 +1,129 @@
+namespace skybleed.macos
+
+priv const MAC_HELP: str = "--backend macos (default), --target win:ID or display:ID. Run skybleed doctor to check Screen Recording and Accessibility."
+
+pub fn mac_parse(args: [str]) -> skybleed.CliCommand fails { skybleed.ReflexError } {
+    let command = skybleed.parse_cli_args(args, "macos")?
+    let backend = match command {
+        .Replay { backend, .. } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. }
+        | .Eval { backend, .. } | .Mcp { backend, .. } | .Grid { backend, .. } | .Targets { backend }
+        | .Handoff { backend, .. } | .Conformance { backend, .. } | .Connect { backend, .. } => backend.clone()
+        .Serve { .. } => fail .InvalidInput { detail: "serve requires the Linux broker; use mcp on macOS" }
+        _ => return command
+    }
+    if !(backend is .MacOS) { fail .InvalidInput { detail: "this binary supports only --backend macos; use the Linux or Windows binary for other backends" } }
+    command
+}
+
+pub fn main() -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots }
+{
+    let args = std.os.args()
+    if args.len() > 0 && args[0] is "--help" | "-h" { return skybleed.print_out(skybleed.cli_usage(MAC_HELP), 0) }
+    if args.len() > 0 && args[0] is "--version" | "-V" { return skybleed.print_out("skybleed ${skybleed.version()}\n", 0) }
+    let command = mac_parse(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed: ${skybleed.error_text(e)}\n\n${skybleed.cli_usage(MAC_HELP)}")
+            return skybleed.EXIT_USAGE
+        }
+    }
+    provide { std.tasks.PoolTasks, skybleed.MacDesktopSys, skybleed.MacWire.Live } {
+        let access = match command {
+            .Replay { access, .. } | .Look { access, .. } | .Run { access, .. } | .Do { access, .. }
+            | .Eval { access, .. } | .Mcp { access, .. } => access.clone()
+            .Doctor { json } => {
+                let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+                return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config) } {
+                    let (report, status) = skybleed.mac_doctor(json)
+                    skybleed.print_out(report, status)
+                }
+            }
+            .Connect { client, backend, path, dry_run } => {
+                let text = skybleed.connect_client(client, backend, path, dry_run) catch { e => return skybleed.report_failure(e) }
+                return skybleed.print_out(text, 0)
+            }
+            .Compile { .. } | .Report { .. } => return skybleed.print_out(skybleed.offline_output(command) catch { e => return skybleed.report_failure(e) }, 0)
+            .Journal { path } => return skybleed.print_journal(path)
+            .Types => return skybleed.print_out(skybleed.skybleed_dts(), 0)
+            _ => skybleed.ModelAccess {}
+        }
+        access = skybleed.model_access(access) catch { e => return skybleed.report_failure(.Decider { err: e }) }
+        match command {
+            .Grid { ttl_ms, .. } if ttl_ms > 0 => mac_sighted(command, access, true)
+            .Run { annotate: true, .. } | .Replay { annotate: true, .. } | .Eval { annotate: true, .. }
+            | .Mcp { annotate: true, .. } => mac_sighted(command, access, false)
+            _ => provide { skybleed.Annotate.Off } { mac_execute(command, access, false) }
+        }
+    }
+}
+
+priv fn mac_execute(command: skybleed.CliCommand, access: skybleed.ModelAccess, sighted: bool) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, skybleed.MacWire, skybleed.Annotate }
+{
+    let control = skybleed.RunControl.new()
+    defer control.close()
+    let key = skybleed.liquid_api_key_from_env() ?? ""
+    let chat = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
+    let nearby = access.auto || (access.openai_url is .Some(url) && skybleed.loopback_host(url)) || skybleed.is_loopback(access.endpoint)
+        || (access.local_endpoint is .Some(local) && skybleed.is_loopback(local))
+    let secrets: Option<Vec<str>> = if access.redact { .Some(skybleed.sensitive_values()) } else { .None }
+    let reach = http.ClientReactorConfig.default().with_allow_http(nearby).with_allow_private_ips(nearby)
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reach), skybleed.ConfiguredDecider(access, key, chat),
+        skybleed.Desktop.MacOS, skybleed.MaskedDesktop(access.rects) } {
+        if sighted {
+            let cursor = std.sync.Shared.new_mutex(skybleed.SightCursor {})
+            defer cursor.release_mutex()
+            provide { skybleed.SightDesktop(cursor) } { skybleed.execute_command(command, secrets, control) }
+        } else {
+            skybleed.execute_command(command, secrets, control)
+        }
+    }
+}
+
+// Keep AppKit on the process main thread even while MCP blocks reading stdin.
+priv fn mac_sighted(command: skybleed.CliCommand, access: skybleed.ModelAccess, grid: bool) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, skybleed.MacDesktopSys, skybleed.MacWire }
+{
+    let state = std.sync.Shared.new_mutex(skybleed.SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    let done = std.sync.Shared.new_atomic<u64>(0)
+    defer done.release_atomic()
+    let env = std.sys.Env.snapshot()
+    scope {
+        let command_worker = provide { std.sys.Env.Fixed(env) } { fork {
+            let status = provide { skybleed.MacWire.Live, skybleed.Annotate.MacOS(state, wake) } { mac_execute(command, access, true) }
+            done.with { a => a.store(1, .Release) }
+            status
+        } }
+        let visible = false
+        let failed = false
+        loop {
+            skybleed.MacDesktopSys.pump()
+            let finished = done.with { a => a.load(.Acquire) } != 0
+            let _ = wake.try_recv()
+            let sight = skybleed.sight_snapshot(state)
+            if finished && (!grid || sight.marks.is_empty()) { break }
+            if !failed && (!sight.marks.is_empty() || visible) {
+                skybleed.mac_draw(sight) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("skybleed: overlay: $e")
+                        failed = true
+                        mac_hide()
+                        if grid { break }
+                    }
+                }
+                visible = !sight.marks.is_empty()
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 16_000_000 })
+        }
+        if visible { mac_hide() }
+        let status = command_worker.join_ok()
+        if failed && grid { skybleed.EXIT_FAILURE } else { status }
+    }
+}
+
+priv fn mac_hide() needs { skybleed.MacWire, std.sys.Stdio } {
+    skybleed.MacWire.overlay(skybleed.MacRectRaw {}, []) catch { e => std.sys.Stdio.eprintln("skybleed: hiding overlay: $e") }
+}
