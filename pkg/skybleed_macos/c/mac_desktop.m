@@ -3,7 +3,10 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreVideo/CoreVideo.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -274,8 +277,14 @@ static int32_t edge(bool key, uint32_t code, bool down, uint32_t clicks) {
     return 0;
 }
 
+static bool stopping;
+static bool cleanupReady;
+static int signalReader;
+static volatile sig_atomic_t signalWriter;
+
 static void releaseAll(void) {
     pthread_mutex_lock(&seatLock);
+    stopping = true;
     while (heldCount) {
         Held item = held[heldCount-1];
         if (edge(item.key, item.code, false, 1)) --heldCount;
@@ -283,7 +292,48 @@ static void releaseAll(void) {
     pthread_mutex_unlock(&seatLock);
 }
 
-static void installCleanup(void) { atexit(releaseAll); }
+// A signal can interrupt the seat owner. Only notify the watcher here;
+// a full nonblocking pipe already contains a shutdown request.
+static void notifyStop(int sig) {
+    int saved = errno;
+    unsigned char byte = (unsigned char)sig;
+    while (write(signalWriter, &byte, 1) < 0 && errno == EINTR) {}
+    errno = saved;
+}
+
+static void *watchStop(void *unused) {
+    (void)unused;
+    unsigned char sig;
+    ssize_t n;
+    do { n = read(signalReader, &sig, 1); } while (n < 0 && errno == EINTR);
+    if (n == 1) {
+        @autoreleasepool { releaseAll(); }
+        _exit(128 + sig);
+    }
+    return NULL;
+}
+
+// Install before the first injection in every mode, even with no AppKit loop.
+// Never accept a down edge unless both signal handlers and the watcher are live.
+static void installCleanup(void) {
+    int fds[2];
+    if (atexit(releaseAll) || pipe(fds)) return;
+    signalReader = fds[0];
+    signalWriter = fds[1];
+    pthread_t watcher;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) || fcntl(fds[1], F_SETFD, FD_CLOEXEC) ||
+        fcntl(fds[1], F_SETFL, O_NONBLOCK) || pthread_create(&watcher, NULL, watchStop, NULL)) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    pthread_detach(watcher);
+    struct sigaction action = {0};
+    action.sa_handler = notifyStop;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    cleanupReady = !sigaction(SIGINT, &action, NULL) && !sigaction(SIGTERM, &action, NULL);
+}
 
 static int32_t inject(uint32_t kind, uint32_t code, uint32_t count, double x, double y,
                       double dx, double dy, const uint16_t *units, size_t length) {
@@ -344,9 +394,9 @@ int32_t sky_mac_input(uint32_t kind, uint32_t code, uint32_t count, double x, do
                       double dx, double dy, const uint16_t *units, size_t length) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return -5;
-        pthread_once(&cleanupOnce, installCleanup);
+        if (pthread_once(&cleanupOnce, installCleanup) || !cleanupReady) return -1;
         pthread_mutex_lock(&seatLock);
-        int32_t status = inject(kind, code, count, x, y, dx, dy, units, length);
+        int32_t status = stopping ? -1 : inject(kind, code, count, x, y, dx, dy, units, length);
         pthread_mutex_unlock(&seatLock);
         return status;
     }
@@ -392,7 +442,7 @@ int32_t sky_mac_overlay(const MacRectRaw *b, const uint8_t *bgra, size_t length)
             sight.ignoresMouseEvents = YES;
             sight.level = NSFloatingWindowLevel;
             sight.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary |
-                                       NSWindowCollectionBehaviorIgnoresCycle;
+                                       NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorFullScreenAuxiliary;
             sight.opaque = NO;
             sight.backgroundColor = NSColor.clearColor;
             sight.hasShadow = NO;

@@ -55,6 +55,8 @@ priv fn mac_shot(place: MacPlace) -> DesktopFrame needs { MacWire } fails { Desk
 // Test pixels, not a bounding box spanning two unrelated changes on either side of a guard.
 priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regions: [Rect]) -> Vec<Rect> {
     if before.width != after.width || before.height != after.height { return mac_whole(after) }
+    let max_noise = after.width.to_u64() * after.height.to_u64() / 3
+    let noise: u64 = 0
     let stride = after.width.to_u64() * 4
     let (left, top, right, bottom): (u32, u32, u32, u32) = (after.width, after.height, 0, 0)
     for y in 0..after.height {
@@ -67,7 +69,11 @@ priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regi
             if old[at..at + 4] == new[at..at + 4] { continue }
             let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
             if ignore.any(|r| rects_meet(r, pixel)) { continue }
-            if !regions.is_empty() && !regions.any(|r| rects_meet(r, pixel)) { continue }
+            if !regions.is_empty() && !regions.any(|r| rects_meet(r, pixel)) {
+                noise += 1
+                if noise > max_noise { return mac_whole(after) }
+                continue
+            }
             left = std.num.min(left, x)
             top = std.num.min(top, y)
             right = std.num.max(right, x + 1)
@@ -75,7 +81,10 @@ priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regi
         }
     }
     if right == 0 { return [] }
-    [Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }]
+    let area = Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }
+    // Same caret envelope as Windows and Wayland, after masking and region filtering.
+    if area.width <= 4 && area.height >= 8 && area.height <= 48 && area.height >= area.width * 4 { return [] }
+    [area]
 }
 
 priv fn mac_whole(f: DesktopFrame) -> Vec<Rect> { [Rect { x: 0, y: 0, width: f.width, height: f.height }] }
@@ -127,6 +136,12 @@ priv fn mac_act(mut h: MacHistory, target: TargetId, basis: FrameToken, events: 
     needs { MacWire, std.sys.Clock } fails { DesktopError }
 {
     check_holds(events)?
+    // Reject a shifted hold anywhere in the batch before focus or the first wire event.
+    for event in events {
+        if event is .Hold { key, .. } | .Release { key, .. } {
+            if key is .Some(name) { let _ = mac_hold_code(name)? }
+        }
+    }
     if events.any(|e| e is .Path { points, .. } && points.len() < 2) { fail .Protocol { detail: "a path needs two points" } }
     // Cleanup addresses the physical device. Never refocus a dead window or warp to a stale point.
     let cleanup = guard is .None && !events.is_empty() && !events.any(|e| !(e is .Release { .. }))

@@ -1,9 +1,16 @@
 namespace skybleed
 
+@derive(Copy)
+priv struct MacKeyStroke { code: u16, shift: bool }
+
 // Apple virtual key codes (ANSI physical layout); text bypasses the layout entirely.
-priv fn mac_key(raw: str) -> u32 fails { DesktopError } {
-    let name = std.text.ascii_lower_str(raw)
-    match name {
+priv fn mac_key(raw: str) -> MacKeyStroke fails { DesktopError } {
+    let name = match raw {
+        "!" => "1", "@" => "2", "#" => "3", r"$" => "4", "%" => "5", "^" => "6", "&" => "7", "*" => "8", "(" => "9", ")" => "0",
+        "_" => "-", "+" => "=", "{" => "[", "}" => "]", "|" => "\\", ":" => ";", "\"" => "'", "<" => ",", ">" => ".", "?" => "/", "~" => "`",
+        _ => std.text.ascii_lower_str(raw)
+    }
+    let code: u16 = match name {
         "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9,
         "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15, "y" => 16, "t" => 17,
         "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22, "5" => 23, "=" => 24, "9" => 25,
@@ -18,6 +25,13 @@ priv fn mac_key(raw: str) -> u32 fails { DesktopError } {
         "left" | "arrowleft" => 123, "right" | "arrowright" => 124, "down" | "arrowdown" => 125, "up" | "arrowup" => 126,
         _ => fail .Unsupported { detail: "unknown macOS key '$raw'; use type for Unicode" }
     }
+    MacKeyStroke { code, shift: raw.len() == 1 && raw != name }
+}
+
+priv fn mac_hold_code(name: str) -> u32 fails { DesktopError } {
+    let stroke = mac_key(name)?
+    if stroke.shift { fail .Protocol { detail: "hold and release require an unshifted key, not '$name'; hold Shift separately" } }
+    stroke.code.to_u32()
 }
 
 priv fn mac_button(name: str) -> u32 fails { DesktopError } {
@@ -62,14 +76,15 @@ priv fn mac_unwind(mut s: MacSeat, keep: u64) needs { MacWire } fails { DesktopE
 }
 
 priv fn MacSeat.chord(mut s: MacSeat, key: str, mods: Vec<str>) needs { MacWire } fails { DesktopError } {
-    let code = mac_key(key)?
+    let stroke = mac_key(key)?
     let keep = s.held.len()
     for name in mods {
-        let m = mac_key(name)?
+        let m = mac_key(name)?.code.to_u32()
         if !(m is 55 | 56 | 58 | 59) { fail .Unsupported { detail: "unknown modifier '$name'" } }
         if !s.held.contains(.Key { code: m, down: false }) { s.edge(true, m, true)? }
     }
-    s.edge(true, code, true)?
+    if stroke.shift && !s.held.contains(.Key { code: 56, down: false }) { s.edge(true, 56, true)? }
+    s.edge(true, stroke.code.to_u32(), true)?
     mac_unwind(mut s, keep)?
 }
 
@@ -137,7 +152,7 @@ priv fn mac_send(mut s: MacSeat, b: MacRectRaw, event: DesktopEvent, cleanup: bo
         }
         .Hold { key, button, x, y } | .Release { key, button, x, y } => {
             let down = event is .Hold { .. }
-            if key is .Some(k) { s.edge(true, mac_key(k)?, down)? }
+            if key is .Some(k) { s.edge(true, mac_hold_code(k)?, down)? }
             if button is .Some(name) {
                 let code = mac_button(name)?
                 if !cleanup && x is .Some(px) && y is .Some(py) { MacWire.post(.Move { at: mac_point(b, px, py)? })? }

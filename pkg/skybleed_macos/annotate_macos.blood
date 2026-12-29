@@ -7,15 +7,74 @@ pub layer Annotate.MacOS(state: std.sync.Shared<std.sync.Mutex<SightState>>, wak
     }
 }
 
+// Snapshot marks are pruned on expiry. Only Ripple changes between snapshots.
+pub struct MacSight {
+    last: SightState = SightState {}
+    bounds: MacRectRaw = MacRectRaw {}
+    probe_at: u64 = 0
+    painted_at: u64 = 0
+    pub visible: bool = false
+    pub error: str = ""
+}
+
+priv fn mac_same_marks(a: SightState, b: SightState) -> bool {
+    if a.target != b.target || a.marks.len() != b.marks.len() { return false }
+    for i in 0..a.marks.len() {
+        if a.marks[i].at != b.marks[i].at || a.marks[i].mark != b.marks[i].mark { return false }
+    }
+    true
+}
+
+priv fn mac_ripple_frame(now: u64, at: u64) -> u64 { std.num.min(now.saturating_sub(at), 600) / 16 }
+
+priv fn MacSight.refresh(mut cache: MacSight, sight: SightState) needs { MacWire, std.sys.Clock } fails { DesktopError } {
+    if sight.marks.is_empty() {
+        if cache.visible { MacWire.overlay(MacRectRaw {}, [])? }
+        cache.visible = false
+        cache.last = SightState {}
+        return
+    }
+    let now = monotonic_ms()
+    let changed = !mac_same_marks(cache.last, sight)
+    if changed { cache.last = sight.clone() }
+    // Follow moved windows and retry vanished targets without running AX at 60 Hz.
+    if changed || now >= cache.probe_at {
+        cache.probe_at = now.saturating_add(250)
+        let bounds = mac_place(sight.target)?.bounds
+        changed = changed || !cache.visible || bounds != cache.bounds
+        cache.bounds = bounds
+    }
+    if !changed && (!cache.visible || !sight.marks.any(|t| t.mark.kind is .Ripple
+        && mac_ripple_frame(now, t.at) != mac_ripple_frame(cache.painted_at, t.at))) { return }
+    mac_draw(sight, cache.bounds, now)?
+    cache.painted_at = now
+    cache.visible = true
+}
+
+// Only report the first occurrence of a repeated error. A successful repaint clears it.
+pub fn MacSight.update(mut cache: MacSight, sight: SightState) -> Option<str> needs { MacWire, std.sys.Clock } {
+    cache.refresh(sight) catch {
+        e => {
+            let detail = "$e"
+            if cache.visible {
+                MacWire.overlay(MacRectRaw {}, []) catch { hide => detail.push("; hiding overlay: $hide") }
+            }
+            cache.visible = false
+            if detail == cache.error { return .None }
+            cache.error = detail.clone()
+            return .Some(detail)
+        }
+    }
+    if cache.visible || sight.marks.is_empty() { cache.error = "" }
+    .None
+}
+
 /// The window is positioned in logical points. Its backing image covers exactly the captured pixels.
-pub fn mac_draw(sight: SightState) needs { MacWire, std.sys.Clock } fails { DesktopError } {
-    if sight.marks.is_empty() { return MacWire.overlay(MacRectRaw {}, [])? }
-    let p = mac_place(sight.target)?
-    let b = p.bounds
-    let size = p.size()
+priv fn mac_draw(sight: SightState, b: MacRectRaw, now: u64) needs { MacWire } fails { DesktopError } {
+    let size = b.size()
     let x = SightAxis { extent: b.width.to_i64(), frame: size.width.to_i64() }
     let y = SightAxis { extent: b.height.to_i64(), frame: size.height.to_i64() }
-    let pixels = sight_pixels(size.width.to_u64(), size.height.to_u64(), b.scale_x120, x, y, sight.marks, monotonic_ms())
+    let pixels = sight_pixels(size.width.to_u64(), size.height.to_u64(), b.scale_x120, x, y, sight.marks, now)
     if pixels.is_empty() { fail .Protocol { detail: "invalid NSWindow size" } }
     MacWire.overlay(b, pixels)?
 }

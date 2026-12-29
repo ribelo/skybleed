@@ -50,12 +50,29 @@ jobs:
       - name: Test without verdict cache
         run: BLOOD_NO_VERDICT_CACHE=1 blood test pkg/skybleed_core pkg/skybleed_macos vendor/psychoscript
       - name: Test with memory scrubbing
-        run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test pkg/skybleed_core pkg/skybleed_macos vendor/psychoscript
+        run: BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test pkg/skybleed_core pkg/skybleed_macos vendor/psychoscript
       - name: Build and smoke-test release
         run: |
           blood build skybleed.macos.main --release --opt 3 -o skybleed
           ./skybleed --version
           ./skybleed --help
+          set +e
+          ./skybleed doctor --json > doctor.json
+          status=$?
+          set -e
+          # Headless runners need not have TCC grants. Require a live report, not a crash.
+          test "$status" = 0 || test "$status" = 1
+          python3 - "$status" <<'PYTHON'
+          import json, sys
+          with open('doctor.json') as f:
+              report = json.load(f)
+          required = ('screen_recording', 'accessibility', 'active_displays')
+          for key in (*required, 'visible_windows'):
+              if not isinstance(report[key], bool):
+                  sys.exit(f'invalid macOS doctor field: {key}')
+          if int(sys.argv[1]) != int(not all(report[k] for k in required)):
+              sys.exit('doctor status disagrees with TCC/display checks')
+          PYTHON
           tar -czf skybleed-macos-arm64.tar.gz skybleed
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

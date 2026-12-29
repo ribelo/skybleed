@@ -7,6 +7,9 @@ priv struct MacScript {
     fail_at: u64 = std.u64.MAX
     captures: u64 = 0
     change_at: u64 = std.u64.MAX
+    damage: Rect = Rect { x: 2, y: 0, width: 1, height: 1 }
+    probes: u64 = 0
+    draws: u64 = 0
     bounds: MacRectRaw = MacRectRaw {}
     overlay: Vec<u8> = []
 }
@@ -14,15 +17,17 @@ priv struct MacScript {
 priv service MacSpy {
     fn snapshot() -> MacScript
     fn vanish()
+    fn restore()
 }
 
 priv layer ScriptedMacOS(move start: MacScript): MacWire, MacSpy {
     let state: std.sync.Shared<std.sync.Mutex<MacScript>> = std.sync.Shared.new_mutex(start)
     fn snapshot() -> MacScript { state.with_mutex(|mut s: MacScript| -> MacScript { s.clone() }) }
     fn vanish() { state.with_mutex(|mut s: MacScript| -> () { s.present = false }) }
+    fn restore() { state.with_mutex(|mut s: MacScript| -> () { s.present = true }) }
     fn permissions() -> u32 { state.with_mutex(|mut s: MacScript| -> u32 { s.tcc }) }
     fn places() -> Vec<MacPlace> {
-        if !state.with_mutex(|mut s: MacScript| -> bool { s.present }) { return [] }
+        if !state.with_mutex(|mut s: MacScript| -> bool { s.probes += 1; s.present }) { return [] }
         [MacPlace { id: 8, pid: 100, app_id: "Editor", title: "book", focused: true,
             bounds: MacRectRaw { x: -160, y: 20, width: 48, height: 32, scale_x120: 240 } },
          MacPlace { id: 4, bounds: MacRectRaw { x: -256, y: -128, width: 96, height: 64 } }]
@@ -32,7 +37,12 @@ priv layer ScriptedMacOS(move start: MacScript): MacWire, MacSpy {
         state.with_mutex(|mut s: MacScript| -> Vec<u8> {
             s.captures += 1
             let pixels = Vec.filled<u8>(96 * 64 * 4, 0)
-            if s.captures >= s.change_at { pixels[8] = 192 }
+            if s.captures >= s.change_at {
+                let r = s.damage
+                for y in 0..r.height {
+                    for x in 0..r.width { pixels[4 * ((r.y.to_u64() + y.to_u64()) * 96 + r.x.to_u64() + x.to_u64())] = 192 }
+                }
+            }
             pixels
         })
     }
@@ -45,7 +55,7 @@ priv layer ScriptedMacOS(move start: MacScript): MacWire, MacSpy {
         if !ok { fail .Io { detail: "scripted failure" } }
     }
     fn overlay(bounds: MacRectRaw, bgra: [u8]) {
-        state.with_mutex(|mut s: MacScript| -> () { s.bounds = bounds; s.overlay = bgra.to_vec() })
+        state.with_mutex(|mut s: MacScript| -> () { s.draws += 1; s.bounds = bounds; s.overlay = bgra.to_vec() })
     }
 }
 
@@ -142,10 +152,11 @@ test "macOS: a late pixel counts, ignored pixels do not reset quiet" {
         provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { change_at: 4 }), Desktop.MacOS } {
             let a = Desktop.capture(mac_window(), true)?
             let area = Rect { x: 2, y: 0, width: 1, height: 1 }
-            let result = Desktop.settle(mac_window(), a.token, 20, 200, if mask { [area] } else { [] })?
-            assert result.quiet && result.token != a.token
+            // Capture #4 changes at the 80 ms deadline. There is no time for another quiet interval.
+            let result = Desktop.settle(mac_window(), a.token, 60, 80, if mask { [area] } else { [] })?
+            assert result.quiet == mask && result.token != a.token
             if mask { assert result.changed_rects.is_empty() && result.ignored_updates == 1 }
-            else { assert result.changed_rects == [area] }
+            else { assert result.changed_rects == [area] && result.ignored_updates == 0 }
         }
     }
 }
@@ -156,8 +167,12 @@ test "macOS: whole-target stale, off-region rebase and ignored change" {
         let events: Vec<DesktopEvent> = [.Move { x: 3.0, y: 8.0 }]
         assert Desktop.act(mac_window(), a.token, events, .WholeTarget)? is .Stale { applied: 0, .. }
         let r = Rect { x: 2, y: 0, width: 1, height: 1 }
-        let far = Rect { x: 80, y: 4, width: 2, height: 2 }
-        assert Desktop.act(mac_window(), a.token, events, .Region { rects: [far] })? is .Applied { proof: .Checked { .. }, .. }
+        // The changed pixel at x=2 is exactly 16 px from near and 17 px from far.
+        let near = Rect { x: 18, y: 0, width: 2, height: 2 }
+        let far = Rect { x: 19, y: 0, width: 2, height: 2 }
+        assert Desktop.act(mac_window(), a.token, events, .Region { rects: [near] })? is .Stale { applied: 0, .. }
+        let rebased = Desktop.act(mac_window(), a.token, events, .Region { rects: [far] })?
+        assert rebased is .Applied { proof: .Checked { .. }, now, .. } && now != a.token
         assert Desktop.act(mac_window(), a.token, events, .Region { rects: [r], ignore: [r] })? is .Applied { .. }
         assert MacSpy.snapshot().posted.len() == 2
     }
@@ -171,14 +186,18 @@ test "macOS: Reflex Sight uses window offset, premultiplied BGRA, and expires" {
     provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Annotate.MacOS(state, wake) } {
         assert Annotate.backend() == "macos"
         assert Annotate.show(mac_window(), [AnnotateMark { kind: .Crosshair, x: 42, y: 22, ttl_ms: 10 }], true) == 1
-        mac_draw(sight_snapshot(state))?
+        let overlay = MacSight {}
+        assert overlay.update(sight_snapshot(state)).is_none()
+        assert overlay.update(sight_snapshot(state)).is_none()
         let visible = MacSpy.snapshot()
+        assert visible.draws == 1 && visible.probes == 1
         assert visible.bounds.x == -160 && visible.bounds.y == 20 && visible.bounds.scale_x120 == 240
         let at: u64 = (22 * 96 + 42) * 4
         assert visible.overlay[at] == 0x83 && visible.overlay[at + 2] == 0xf4 && visible.overlay[at + 3] == 255
         std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
-        mac_draw(sight_snapshot(state))?
-        assert MacSpy.snapshot().overlay.is_empty()
+        assert overlay.update(sight_snapshot(state)).is_none()
+        assert overlay.update(sight_snapshot(state)).is_none()
+        assert MacSpy.snapshot().overlay.is_empty() && MacSpy.snapshot().draws == 2
     }
 }
 
@@ -199,5 +218,101 @@ test "macOS: command defaults to native, rejects Linux and Windows, enables MCP 
     assert skybleed.macos.mac_parse(["mcp", "--annotate"])? is .Mcp { backend: .MacOS, annotate: true, .. }
     for backend in ["win", "linux", "niri", "bleed", "hyprland"] {
         assert (try skybleed.macos.mac_parse(["targets", "--backend", backend.clone()])) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "macOS: uppercase and punctuation wrap the ANSI base in one Shift, inside Ctrl" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        let events: Vec<DesktopEvent> = [.Key { key: "A" }, .Key { key: "?" }, .Key { key: "{" },
+            .Key { key: "A", mods: ["Ctrl"] }, .Key { key: "A", mods: ["Shift"] }]
+        Desktop.act(mac_window(), a.token, events, .None)?
+        let expected: Vec<MacInput> = []
+        let codes: Vec<u32> = [0, 44, 33, 0, 0]
+        for i in 0..codes.len() {
+            if i == 3 { expected.push(.Key { code: 59, down: true }) }
+            expected.push(.Key { code: 56, down: true })
+            expected.push(.Key { code: codes[i], down: true })
+            expected.push(.Key { code: codes[i], down: false })
+            expected.push(.Key { code: 56, down: false })
+            if i == 3 { expected.push(.Key { code: 59, down: false }) }
+        }
+        assert MacSpy.snapshot().posted == expected
+    }
+}
+
+test "macOS: shifted hold and release reject the entire batch before any post" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        for name in ["A", "?"] {
+            let events: Vec<DesktopEvent> = [.Key { key: "x" }, .Hold { key: .Some(name.clone()) }]
+            assert (try Desktop.act(mac_window(), a.token, events, .None)) is .Err(.Protocol { .. })
+            assert (try Desktop.act(mac_window(), a.token, [.Release { key: .Some(name.clone()) }], .None)) is .Err(.Protocol { .. })
+        }
+        assert MacSpy.snapshot().posted.is_empty()
+    }
+}
+
+test "macOS: caret blink neither resets quiet nor stales a guarded action" {
+    let caret = Rect { x: 12, y: 8, width: 2, height: 16 }
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { change_at: 4, damage: caret }), Desktop.MacOS } {
+        let a = Desktop.capture(mac_window(), true)?
+        let result = Desktop.settle(mac_window(), a.token, 60, 80, [])?
+        assert result.quiet && result.changed_rects.is_empty() && result.ignored_updates == 1
+        let events: Vec<DesktopEvent> = [.Key { key: "x" }]
+        assert Desktop.act(mac_window(), a.token, events, .WholeTarget)? is .Applied { applied: 1, .. }
+        assert Desktop.act(mac_window(), a.token, events, .Region { rects: [caret] })? is .Applied { applied: 1, .. }
+    }
+}
+
+test "macOS: off-region noise admits exactly one third but no more" {
+    let widths: Vec<u32> = [32, 33]
+    for width in widths {
+        let damage = Rect { x: 0, y: 0, width, height: 64 }
+        provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { change_at: 2, damage }), Desktop.MacOS } {
+            let a = Desktop.capture(mac_window(), true)?
+            let guard = InputGuard.Region { rects: [Rect { x: 80, y: 12, width: 4, height: 4 }] }
+            let outcome = Desktop.act(mac_window(), a.token, [.Move { x: 81.0, y: 13.0 }], guard)?
+            if width == 32 { assert outcome is .Applied { applied: 1, now, .. } && now != a.token }
+            else { assert outcome is .Stale { applied: 0, .. } && MacSpy.snapshot().posted.is_empty() }
+        }
+    }
+}
+
+test "macOS: static marks retry a missing target, recover and skip redundant paints" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { present: false }) } {
+        let overlay = MacSight {}
+        let mark = AnnotateMark { kind: .Crosshair, x: 20, y: 10, ttl_ms: 2000 }
+        let sight = SightState { target: mac_window(), marks: [TimedMark { mark, at: monotonic_ms() }] }
+        assert overlay.update(sight).is_some() && !overlay.visible
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+        assert overlay.update(sight).is_none() && !overlay.error.is_empty()
+        MacSpy.restore()
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+        assert overlay.update(sight).is_none() && overlay.visible && overlay.error.is_empty()
+        for _ in 0..20 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 16_000_000 })
+            assert overlay.update(sight).is_none()
+        }
+        let after = MacSpy.snapshot()
+        assert after.draws == 1 && after.probes == 4 && !after.overlay.is_empty()
+        sight.marks[0].mark.x = 24
+        assert overlay.update(sight).is_none() && MacSpy.snapshot().draws == 2
+    }
+}
+
+test "macOS: ripple animation reuses bounds and stops at its final radius" {
+    provide { std.sys.Clock.Test, ScriptedMacOS(MacScript {}) } {
+        let overlay = MacSight {}
+        let mark = AnnotateMark { kind: .Ripple, x: 20, y: 10, ttl_ms: 1000 }
+        let sight = SightState { target: mac_window(), marks: [TimedMark { mark, at: monotonic_ms() }] }
+        assert overlay.update(sight).is_none()
+        std.sys.Clock.sleep(std.time.Duration { ns: 16_000_000 })
+        assert overlay.update(sight).is_none()
+        assert MacSpy.snapshot().draws == 2 && MacSpy.snapshot().probes == 1
+        std.sys.Clock.sleep(std.time.Duration { ns: 600_000_000 })
+        assert overlay.update(sight).is_none()
+        std.sys.Clock.sleep(std.time.Duration { ns: 16_000_000 })
+        assert overlay.update(sight).is_none() && MacSpy.snapshot().draws == 3
     }
 }

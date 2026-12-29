@@ -97,30 +97,19 @@ priv fn mac_sighted(command: skybleed.CliCommand, access: skybleed.ModelAccess, 
             done.with { a => a.store(1, .Release) }
             status
         } }
-        let visible = false
-        let failed = false
+        let overlay = skybleed.MacSight {}
         loop {
             skybleed.MacDesktopSys.pump()
             let finished = done.with { a => a.load(.Acquire) } != 0
             let _ = wake.try_recv()
             let sight = skybleed.sight_snapshot(state)
             if finished && (!grid || sight.marks.is_empty()) { break }
-            if !failed && (!sight.marks.is_empty() || visible) {
-                skybleed.mac_draw(sight) catch {
-                    e => {
-                        std.sys.Stdio.eprintln("skybleed: overlay: $e")
-                        failed = true
-                        mac_hide()
-                        if grid { break }
-                    }
-                }
-                visible = !sight.marks.is_empty()
-            }
+            if overlay.update(sight) is .Some(detail) { std.sys.Stdio.eprintln("skybleed: overlay: $detail") }
             std.sys.Clock.sleep(std.time.Duration { ns: 16_000_000 })
         }
-        if visible { mac_hide() }
+        if overlay.visible { mac_hide() }
         let status = command_worker.join_ok()
-        if failed && grid { skybleed.EXIT_FAILURE } else { status }
+        if !overlay.error.is_empty() && grid { skybleed.EXIT_FAILURE } else { status }
     }
 }
 

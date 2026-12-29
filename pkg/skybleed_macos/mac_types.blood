@@ -1,7 +1,7 @@
 namespace skybleed
 
 // Borrowed only for the duration of a call. No CG or Objective-C handles cross the ABI.
-@repr(C) @derive(Copy)
+@repr(C) @derive(Copy, std.Eq)
 pub struct MacRectRaw {
     pub x: i32 = 0
     pub y: i32 = 0
@@ -59,8 +59,9 @@ pub fn MacPlace.target(p: MacPlace) -> TargetId {
     TargetId { value: if p.pid == 0 { "display:${p.id}" } else { "win:${p.id}" } }
 }
 
-pub fn MacPlace.size(p: MacPlace) -> ShotSize {
-    let b = p.bounds
+pub fn MacPlace.size(p: MacPlace) -> ShotSize { p.bounds.size() }
+
+pub fn MacRectRaw.size(b: MacRectRaw) -> ShotSize {
     ShotSize { width: ((b.width.to_u64() * b.scale_x120.to_u64() + 60) / 120).to_u32(),
         height: ((b.height.to_u64() * b.scale_x120.to_u64() + 60) / 120).to_u32() }
 }
