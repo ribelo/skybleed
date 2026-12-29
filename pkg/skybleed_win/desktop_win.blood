@@ -79,6 +79,12 @@ pub layer Desktop.Win(): Desktop needs { WinTransport, std.sys.Clock } {
         // Cleanup is coordinate-free: no focus, target or token is needed to
         // release the shared seat, even after cancellation or window loss.
         if guard is .None && !events.is_empty() && !events.any(|e| !(e is .Release { .. })) {
+            // Explicit aimed releases still move first. Lost targets (including
+            // cancellation cleanup) must never prevent an unpositioned up.
+            if events.any(|e| e is .Release { x: .Some(_), .. }) && (try win_place(target)) is .Ok(place) {
+                WinTransport.send_events(place.origin_x, place.origin_y, place.width, place.height, events) catch { e => fail win_failed(e) }
+                return .Applied { applied: events.len(), proof: .Unchecked, now: basis.clone() }
+            }
             let ups: Vec<DesktopEvent> = []
             for e in events {
                 if e is .Release { key, button, .. } { ups.push(.Release { key: key.clone(), button: button.clone() }) }
@@ -156,19 +162,18 @@ priv fn win_place(target: TargetId) -> WinPlace needs { WinTransport } fails { D
             }
         }
     } else if name.starts_with("hwnd:") {
-        let windows = WinTransport.list_windows() catch { e => fail win_failed(e) }
-        for w in windows {
-            if name == "hwnd:${w.hwnd}" {
-                return WinPlace {
-                    key: "${w.hwnd}",
-                    origin_x: w.x,
-                    origin_y: w.y,
-                    width: w.width,
-                    height: w.height,
-                    hwnd: .Some(w.hwnd),
-                    focused: w.focused,
-                }
-            }
+        let hwnd = std.num.parse_u64(name[5..name.len()]) catch {
+            _ => fail .NotFound { detail: "invalid window handle '$name'" }
+        }
+        let b = WinTransport.window_rect(hwnd) catch { e => fail win_failed(e) }
+        return WinPlace {
+            key: "$hwnd",
+            origin_x: b.x,
+            origin_y: b.y,
+            width: b.width,
+            height: b.height,
+            hwnd: .Some(hwnd),
+            focused: b.focused,
         }
     }
     fail .NotFound { detail: "no monitor or window is named '$name'" }
@@ -242,8 +247,7 @@ priv fn win_capture(shots: std.sync.Shared<std.sync.Mutex<WinShots>>, place: Win
 {
     let live = place.clone()
     // OutputCrop returns what is actually visible (including occluders).
-    // Never change foreground on read. Guarded input checks again after focus.
-    live.refresh()?
+    // win_place already resolved the live bounds without changing foreground.
     let raw = live.look()?
     let seq = win_keep_shot(shots, live.key, raw)
     let WinCapture { width, height, rgba, .. } = move raw
@@ -262,7 +266,6 @@ priv fn win_settle(
     fails { WinClientError }
 {
     let live = place.clone()
-    live.refresh()?
     let before = win_kept_shot(shots, live.key, seq)
     let start = monotonic_ms()
     let deadline = start.saturating_add(timeout_ms)
@@ -280,10 +283,8 @@ priv fn win_settle(
         }
         std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(WIN_LOOK_EVERY_MS, deadline - now).to_i64() * 1_000_000 })
         live.refresh()?
-        // A present with empty metadata can still change pixels. Compare the
-        // actual crops, including cached timeout and cursor-only DXGI frames.
         let next = live.look()?
-        if win_changed_area(latest, next, ignore) is .Some(_) {
+        if win_poll_changed(latest, next, ignore) {
             still_since = monotonic_ms()
         } else if latest.rgba != next.rgba {
             ignored_updates += 1
@@ -399,6 +400,29 @@ priv fn win_only_noise(before: WinCapture, after: WinCapture, guarded: WinGuarde
         || win_is_caret_rect(Rect { x: in_left.to_i32(), y: in_top.to_i32(), width: in_right - in_left, height: in_bottom - in_top })
 }
 
+// Damage describes one duplication interval, never the entire interval since
+// an arbitrary token. Use it for consecutive polls only. After GDI, a move,
+// or a present without metadata, compare the whole crop again.
+priv fn win_poll_changed(before: WinCapture, after: WinCapture, ignore: Vec<Rect>) -> bool {
+    if !before.from_dxgi || !after.from_dxgi || after.dirty.is_empty()
+        || (before.width, before.height, before.origin_x, before.origin_y) != (after.width, after.height, after.origin_x, after.origin_y) {
+        return win_changed_area(before, after, ignore).is_some()
+    }
+    for r in after.dirty {
+        let x = std.num.max(0, r.x)
+        let y = std.num.max(0, r.y)
+        let right = std.num.min(after.width.to_i64(), r.x.to_i64() + r.width.to_i64())
+        let bottom = std.num.min(after.height.to_i64(), r.y.to_i64() + r.height.to_i64())
+        if right <= x.to_i64() || bottom <= y.to_i64() { continue }
+        let crop = Rect { x, y, width: (right - x.to_i64()).to_u32(), height: (bottom - y.to_i64()).to_u32() }
+        if ignore.any(|i| rect_holds(i, crop)) { continue }
+        // Metadata can be coalesced or report unchanged pixels. Verify the
+        // indicated pixels, including partially masked and caret-only damage.
+        if win_diff_crop(before, after, ignore, crop).is_some() { return true }
+    }
+    false
+}
+
 priv fn win_changed_since(before: Option<WinCapture>, after: WinCapture, ignore: Vec<Rect>) -> Vec<Rect> {
     let area: Option<Rect> = match before {
         .Some(b) => win_changed_area(b, after, ignore)
@@ -411,17 +435,22 @@ priv fn win_changed_area(before: WinCapture, after: WinCapture, ignore: Vec<Rect
     if (before.width, before.height, before.origin_x, before.origin_y) != (after.width, after.height, after.origin_x, after.origin_y) {
         return .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
     }
+    win_diff_crop(before, after, ignore, Rect { x: 0, y: 0, width: after.width, height: after.height })
+}
+
+priv fn win_diff_crop(before: WinCapture, after: WinCapture, ignore: Vec<Rect>, crop: Rect) -> Option<Rect> {
     let stride = after.width.to_u64() * 4
+    let row = crop.width.to_u64() * 4
     let (left, top, right, bottom): (u32, u32, u32, u32) = (after.width, after.height, 0, 0)
-    for y in 0..after.height {
-        let start = y.to_u64() * stride
-        let old = before.rgba[start..start + stride]
-        let new = after.rgba[start..start + stride]
-        if old == new {
-            continue
-        }
-        for x in 0..after.width {
-            let at = x.to_u64() * 4
+    for dy in 0..crop.height {
+        let y = crop.y.to_u32() + dy
+        let start = y.to_u64() * stride + crop.x.to_u64() * 4
+        let old = before.rgba[start..start + row]
+        let new = after.rgba[start..start + row]
+        if old == new { continue }
+        for dx in 0..crop.width {
+            let x = crop.x.to_u32() + dx
+            let at = dx.to_u64() * 4
             if old[at] == new[at] && old[at + 1] == new[at + 1] && old[at + 2] == new[at + 2] && old[at + 3] == new[at + 3] {
                 continue
             }

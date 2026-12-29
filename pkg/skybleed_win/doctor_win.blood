@@ -5,11 +5,14 @@ namespace skybleed
 pub fn win_doctor(json: bool) -> (str, u8) needs { WinDesktopSys, WinTransport, http.Client, std.sys.Env } {
     let checks: Map<str, bool> = Map.new()
     let mode = WinDesktopSys.dpi_mode()
-    checks.insert("per_monitor_dpi", mode > 0)
-    checks.insert("per_monitor_v2", mode == 2)
+    checks.insert("per_monitor_dpi", mode >= 2)
+    checks.insert("per_monitor_v2", mode == 3)
+    checks.insert("dpi_unaware", mode == 0)
+    checks.insert("dpi_system", mode == 1)
+    checks.insert("per_monitor_v1", mode == 2)
     let monitors = WinTransport.list_monitors() ?? []
     checks.insert("display", !monitors.is_empty())
-    let ready = mode > 0 && !monitors.is_empty()
+    let ready = mode == 3 && !monitors.is_empty()
     for m in monitors {
         let sample = try WinTransport.capture_rect(m.x, m.y, 1, 1)
         let ok = sample.is_ok() && m.width > 0 && m.height > 0 && m.dpi_x > 0 && m.dpi_y > 0

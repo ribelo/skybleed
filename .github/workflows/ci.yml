@@ -51,10 +51,10 @@ jobs:
         run: nix develop --accept-flake-config -c blood check
 
       - name: Test
-        run: BLOOD_NO_VERDICT_CACHE=1 nix develop --accept-flake-config -c blood test
+        run: BLOOD_NO_VERDICT_CACHE=1 nix develop --accept-flake-config -c blood test pkg/skybleed_core pkg/skybleed_linux vendor/psychoscript
 
       - name: Memory-scrubbed native tests
-        run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
+        run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test pkg/skybleed_core pkg/skybleed_linux vendor/psychoscript
 
       - name: Lint
         run: |
@@ -63,6 +63,6 @@ jobs:
 
       - name: Release build smoke check
         run: |
-          nix develop --accept-flake-config -c blood build --opt 3 skybleed.main -o ./skybleed
+          nix develop --accept-flake-config -c blood build --release --opt 3 --lto off skybleed.main -o ./skybleed
           ./skybleed types > /dev/null
           ls -lh ./skybleed

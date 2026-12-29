@@ -19,6 +19,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <shellscalingapi.h>
 #include <dxgi1_2.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -32,8 +33,9 @@
 typedef struct DxgiOutputSlot {
     bool                    active;
     bool                    has_frame;
-    int32_t                 mon_x;
-    int32_t                 mon_y;
+    IDXGIOutput            *output;
+    DXGI_OUTPUT_DESC        desc;
+    UINT                    dpi_x, dpi_y;
     uint32_t                mon_w;
     uint32_t                mon_h;
     ID3D11Device           *dev;
@@ -50,6 +52,7 @@ static DxgiOutputSlot g_dxgi_slots[WIN_DXGI_MAX_OUTPUTS];
 static void dxgi_slot_reset(DxgiOutputSlot *s) {
     if (!s) return;
     if (s->dupl)      { IDXGIOutputDuplication_Release(s->dupl); s->dupl = NULL; }
+    if (s->output)    { IDXGIOutput_Release(s->output); s->output = NULL; }
     if (s->staging)   { ID3D11Texture2D_Release(s->staging); s->staging = NULL; }
     if (s->ctx)       { ID3D11DeviceContext_Release(s->ctx); s->ctx = NULL; }
     if (s->dev)       { ID3D11Device_Release(s->dev); s->dev = NULL; }
@@ -59,20 +62,23 @@ static void dxgi_slot_reset(DxgiOutputSlot *s) {
     s->active = false;
 }
 
-static bool rect_contained_in(int32_t x, int32_t y, uint32_t w, uint32_t h, int32_t mx, int32_t my, uint32_t mw, uint32_t mh) {
-    int64_t r = (int64_t)x + (int64_t)w;
-    int64_t b = (int64_t)y + (int64_t)h;
-    int64_t mr = (int64_t)mx + (int64_t)mw;
-    int64_t mb = (int64_t)my + (int64_t)mh;
-    return (int64_t)x >= (int64_t)mx && (int64_t)y >= (int64_t)my && r <= mr && b <= mb;
-}
-
-static DxgiOutputSlot *dxgi_find_or_init_slot(int32_t x, int32_t y, uint32_t w, uint32_t h) {
+static DxgiOutputSlot *dxgi_find_or_init_slot(HMONITOR monitor, const RECT *bounds) {
+    UINT dpi_x = 0, dpi_y = 0;
+    (void)GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y);
     for (uint32_t i = 0; i < WIN_DXGI_MAX_OUTPUTS; ++i) {
-        if (g_dxgi_slots[i].active &&
-            rect_contained_in(x, y, w, h, g_dxgi_slots[i].mon_x, g_dxgi_slots[i].mon_y, g_dxgi_slots[i].mon_w, g_dxgi_slots[i].mon_h)) {
-            return &g_dxgi_slots[i];
+        DxgiOutputSlot *slot = &g_dxgi_slots[i];
+        if (!slot->active) continue;
+        DXGI_OUTPUT_DESC live;
+        if (FAILED(IDXGIOutput_GetDesc(slot->output, &live)) || !live.AttachedToDesktop ||
+            live.Monitor != slot->desc.Monitor || live.Rotation != slot->desc.Rotation ||
+            !EqualRect(&live.DesktopCoordinates, &slot->desc.DesktopCoordinates)) {
+            dxgi_slot_reset(slot);
+            continue;
         }
+        if (live.Monitor != monitor) continue;
+        if (EqualRect(&live.DesktopCoordinates, bounds) && dpi_x == slot->dpi_x && dpi_y == slot->dpi_y)
+            return slot;
+        dxgi_slot_reset(slot);
     }
 
     IDXGIFactory1 *factory = NULL;
@@ -99,16 +105,14 @@ static DxgiOutputSlot *dxgi_find_or_init_slot(int32_t x, int32_t y, uint32_t w, 
             memset(&desc, 0, sizeof(desc));
             // Only duplicate unrotated outputs; rotated displays fall back cleanly to GDI BitBlt.
             if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) &&
-                desc.AttachedToDesktop &&
+                desc.AttachedToDesktop && desc.Monitor == monitor && EqualRect(&desc.DesktopCoordinates, bounds) &&
                 desc.Rotation == DXGI_MODE_ROTATION_IDENTITY) {
                 int64_t mw64 = (int64_t)desc.DesktopCoordinates.right - (int64_t)desc.DesktopCoordinates.left;
                 int64_t mh64 = (int64_t)desc.DesktopCoordinates.bottom - (int64_t)desc.DesktopCoordinates.top;
                 if (mw64 > 0 && mh64 > 0 && mw64 <= (int64_t)WIN_MAX_DIM && mh64 <= (int64_t)WIN_MAX_DIM) {
-                    int32_t mx = (int32_t)desc.DesktopCoordinates.left;
-                    int32_t my = (int32_t)desc.DesktopCoordinates.top;
                     uint32_t mw = (uint32_t)mw64;
                     uint32_t mh = (uint32_t)mh64;
-                    if (rect_contained_in(x, y, w, h, mx, my, mw, mh)) {
+                    {
                         DxgiOutputSlot *slot = NULL;
                         for (uint32_t i = 0; i < WIN_DXGI_MAX_OUTPUTS; ++i) {
                             if (!g_dxgi_slots[i].active) {
@@ -159,8 +163,11 @@ static DxgiOutputSlot *dxgi_find_or_init_slot(int32_t x, int32_t y, uint32_t w, 
                                     if (SUCCEEDED(hr) && staging && buf) {
                                         slot->active = true;
                                         slot->has_frame = false;
-                                        slot->mon_x = mx;
-                                        slot->mon_y = my;
+                                        IDXGIOutput_AddRef(output);
+                                        slot->output = output;
+                                        slot->desc = desc;
+                                        slot->dpi_x = dpi_x;
+                                        slot->dpi_y = dpi_y;
                                         slot->mon_w = mw;
                                         slot->mon_h = mh;
                                         slot->dev = dev;
@@ -282,18 +289,23 @@ bool win_dxgi_try_capture_rect(
         }
         if (blocked[i].until < blocked[victim].until) victim = i;
     }
-    DxgiOutputSlot *slot = dxgi_find_or_init_slot(x, y, width, height);
+    DxgiOutputSlot *slot = dxgi_find_or_init_slot(monitor, &mi.rcMonitor);
     if (!slot) goto unavailable;
 
     // DXGI metadata is output-local. Subtract the signed desktop origin
     // exactly once here, then subtract only the crop offset from each rect.
-    int32_t rel_x = x - slot->mon_x;
-    int32_t rel_y = y - slot->mon_y;
+    int32_t rel_x = x - slot->desc.DesktopCoordinates.left;
+    int32_t rel_y = y - slot->desc.DesktopCoordinates.top;
     bool was_initialized = slot->has_frame;
     DXGI_OUTDUPL_FRAME_INFO info = {0};
     IDXGIResource *res = NULL;
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(slot->dupl, was_initialized ? 0u : 50u, &info, &res);
-    if (was_initialized && hr == DXGI_ERROR_WAIT_TIMEOUT) goto cached;
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (was_initialized) goto cached;
+        // Static desktop before first present, not a broken output. GDI serves this poll only.
+        ReleaseSRWLockExclusive(&g_dxgi_lock);
+        return false;
+    }
     if (FAILED(hr) || !res) goto unavailable;
     // A static desktop may never present again. Bootstrap from the first
     // validated surface even if the notification was cursor-only.
@@ -306,9 +318,9 @@ bool win_dxgi_try_capture_rect(
     uint32_t dirty_count = 0u;
     bool meta_failed = false;
     if (out_dirty && dirty_cap > 0u) {
-        if (!was_initialized) {
+        if (!was_initialized || info.TotalMetadataBufferSize == 0u) {
             push_full_dirty(width, height, out_dirty, dirty_cap, &dirty_count);
-        } else if (info.TotalMetadataBufferSize > 0u) {
+        } else {
             uint8_t *meta = (uint8_t *)malloc((size_t)info.TotalMetadataBufferSize);
             if (!meta) {
                 meta_failed = true;

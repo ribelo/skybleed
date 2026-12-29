@@ -315,11 +315,17 @@ priv fn win_frame_to_screen(origin_x: i32, origin_y: i32, width: u32, height: u3
     if !x.is_finite() || !y.is_finite() {
         fail .Protocol { detail: "pointer coordinate must be finite" }
     }
-    let lx = std.num.clamp(std.f64.round(x).to_i64(), 0, width.to_i64() - 1)
-    let ly = std.num.clamp(std.f64.round(y).to_i64(), 0, height.to_i64() - 1)
+    let lx = std.f64.round(std.num.clamp(x, 0.0, width.to_f64() - 1.0)).to_i64()
+    let ly = std.f64.round(std.num.clamp(y, 0.0, height.to_f64() - 1.0)).to_i64()
     let sx = std.num.clamp(origin_x.to_i64() + lx, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
     let sy = std.num.clamp(origin_y.to_i64() + ly, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
     (sx, sy)
+}
+
+priv fn win_wheel_delta(units: f64) -> i32 {
+    let lo = std.i32.MIN.to_f64() / WIN_WHEEL_DELTA_PER_UNIT
+    let hi = std.i32.MAX.to_f64() / WIN_WHEEL_DELTA_PER_UNIT
+    std.f64.round(std.num.clamp(units, lo, hi) * WIN_WHEEL_DELTA_PER_UNIT).to_i64().to_i32()
 }
 
 priv fn win_button_code(name: str) -> u32 fails { WinClientError } {
@@ -409,20 +415,26 @@ priv fn win_event_parts(origin_x: i32, origin_y: i32, width: u32, height: u32, e
                     fail .Protocol { detail: "scroll delta must be finite" }
                 }
                 let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, x, y)?
-                let dx_delta = std.num.clamp(std.f64.round(dx * WIN_WHEEL_DELTA_PER_UNIT).to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
-                let dy_delta = std.num.clamp(std.f64.round(dy * WIN_WHEEL_DELTA_PER_UNIT).to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+                let dx_delta = win_wheel_delta(dx)
+                let dy_delta = win_wheel_delta(dy)
                 part.push(.Scroll { sx, sy, dx_delta, dy_delta })
             }
             .Hold { key, button, x, y } | .Release { key, button, x, y } => {
                 let down = event is .Hold { .. }
+                if x is .Some(px) && y is .Some(py) {
+                    let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, px, py)?
+                    part.push(.Move { sx, sy })
+                }
                 if key is .Some(name) {
                     let .Some(stroke) = win_vk_from_key_name(name) else {
                         fail .Unsupported { detail: "there is no Windows virtual key for '$name'" }
                     }
+                    if stroke.shift {
+                        fail .Protocol { detail: "hold and release require an unshifted key, not '$name'; hold Shift separately" }
+                    }
                     part.push(.Key { vk: stroke.vk, extended: stroke.extended, down, persistent: true })
                 } else if button is .Some(name) {
-                    let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, x ?? 0.0, y ?? 0.0)?
-                    part.push(.Button { sx, sy, button: win_button_code(name)?, down, positioned: x.is_some(), persistent: true })
+                    part.push(.Button { sx: 0, sy: 0, button: win_button_code(name)?, down, positioned: false, persistent: true })
                 }
             }
             .Type { text, .. } => {

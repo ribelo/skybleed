@@ -44,7 +44,11 @@ static DWORD WINAPI pump(void *unused) {
     HWND window = CreateWindowExW(style, L"STATIC", L"skybleed sight", WS_POPUP, 0, 0, 0, 0,
                                   NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!window) return 1;
-    (void)SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+    // Fail while still hidden: CAPTUREBLT must never feed Sight back into itself.
+    if (!SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)) {
+        DestroyWindow(window);
+        return 1;
+    }
     for (;;) {
         DWORD wait = MsgWaitForMultipleObjectsEx(1, &request, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_OBJECT_0) {

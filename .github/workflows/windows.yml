@@ -82,6 +82,16 @@ jobs:
           blood build skybleed.win.main --release --opt 3 -o skybleed.exe
           .\skybleed.exe --version
           .\skybleed.exe --help
+          # No API key is required. Doctor exits nonzero only for local desktop failures.
+          $report = .\skybleed.exe doctor --json
+          Write-Host $report
+          $checks = $report | ConvertFrom-Json -AsHashtable
+          if (!$checks.display -or !$checks.per_monitor_v2 -or !($checks.Keys -like '*:ready')) {
+            throw 'Missing live Windows monitor, capture or Per-Monitor V2 DPI checks'
+          }
+          $targets = .\skybleed.exe targets
+          Write-Host $targets
+          if (!($targets -match 'monitor:')) { throw 'No physical monitor target enumerated' }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

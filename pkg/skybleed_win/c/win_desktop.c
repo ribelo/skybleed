@@ -52,22 +52,28 @@ static void ensure_dpi_aware(void) {
 int32_t win_desktop_dpi_mode(void) {
     ensure_dpi_aware();
     DPI_AWARENESS_CONTEXT ctx = GetThreadDpiAwarenessContext();
-    if (AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return 2;
-    return GetAwarenessFromDpiAwarenessContext(ctx) == DPI_AWARENESS_PER_MONITOR_AWARE ? 1 : 0;
+    if (AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return 3;
+    switch (GetAwarenessFromDpiAwarenessContext(ctx)) {
+        case DPI_AWARENESS_PER_MONITOR_AWARE: return 2;
+        case DPI_AWARENESS_SYSTEM_AWARE: return 1;
+        default: return 0;
+    }
 }
 
 static uint32_t wide_to_utf8_buf(const wchar_t *src, uint8_t *dst, uint32_t cap) {
-    if (!src || !dst || cap == 0u) {
-        return 0u;
-    }
+    if (!dst || !cap) return 0u;
+    dst[0] = 0;
+    if (!src) return 0u;
     int src_len = (int)wcslen(src);
     if (src_len <= 0) {
         return 0u;
     }
     int n = WideCharToMultiByte(CP_UTF8, 0, src, src_len, (char *)dst, (int)cap, NULL, NULL);
     if (n > 0) {
+        if ((uint32_t)n < cap) dst[n] = 0;
         return (uint32_t)n;
     }
+    dst[0] = 0; // A failed conversion may have written a prefix.
     int needed = WideCharToMultiByte(CP_UTF8, 0, src, src_len, NULL, 0, NULL, NULL);
     if (needed <= 0) {
         return 0u;
@@ -89,6 +95,7 @@ static uint32_t wide_to_utf8_buf(const wchar_t *src, uint8_t *dst, uint32_t cap)
         }
     }
     memcpy(dst, tmp, copy);
+    if (copy < cap) dst[copy] = 0;
     free(tmp);
     return copy;
 }
@@ -217,10 +224,17 @@ static uint32_t query_process_basename_utf8(DWORD pid, uint8_t *dst, uint32_t ca
     if (!proc) {
         return 0u;
     }
-    wchar_t path[512];
-    DWORD len = (DWORD)(sizeof(path) / sizeof(path[0]));
+    wchar_t local[512];
+    wchar_t *path = local;
+    DWORD len = ARRAYSIZE(local);
+    BOOL found = QueryFullProcessImageNameW(proc, 0, path, &len);
+    if (!found && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        len = 32768;
+        path = malloc(len * sizeof(*path));
+        found = path && QueryFullProcessImageNameW(proc, 0, path, &len);
+    }
     uint32_t out_len = 0u;
-    if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0) {
+    if (found && len > 0) {
         const wchar_t *base = path;
         for (const wchar_t *p = path; *p != L'\0'; ++p) {
             if (*p == L'\\' || *p == L'/') {
@@ -239,6 +253,7 @@ static uint32_t query_process_basename_utf8(DWORD pid, uint8_t *dst, uint32_t ca
         stem[blen] = L'\0';
         out_len = wide_to_utf8_buf(stem, dst, cap);
     }
+    if (path != local) free(path);
     CloseHandle(proc);
     return out_len;
 }
@@ -479,9 +494,17 @@ static void screen_to_abs_virtual(int32_t sx, int32_t sy, LONG *out_dx, LONG *ou
 // calls. Serialize SendInput and accounting with the console control thread.
 static SRWLOCK input_lock = SRWLOCK_INIT;
 static INIT_ONCE hooks = INIT_ONCE_STATIC_INIT;
-static INPUT releases[256 + 3 + 2]; // VKs, three buttons, one UTF-16 pair
+#define WIN_MAX_UNICODE 2u // One UTF-16 pair, even after repeated short writes.
+#define WIN_MAX_HELD (256u + 3u + WIN_MAX_UNICODE)
+static INPUT releases[WIN_MAX_HELD];
 static UINT held;
-static bool stopping;
+static bool hooks_ready;
+static volatile sig_atomic_t stopping;
+static volatile LONG shutting_down;
+
+static bool stop_requested(void) {
+    return stopping || InterlockedCompareExchange(&shutting_down, 0, 0);
+}
 
 static void release_locked(void) {
     for (UINT n = held; n > 0; --n) {
@@ -493,8 +516,8 @@ static void release_locked(void) {
 }
 
 static void emergency_release(void) {
-    AcquireSRWLockExclusive(&input_lock);
-    stopping = true;
+    InterlockedExchange(&shutting_down, 1);
+    if (!TryAcquireSRWLockExclusive(&input_lock)) return;
     release_locked();
     ReleaseSRWLockExclusive(&input_lock);
 }
@@ -506,15 +529,16 @@ static BOOL WINAPI console_stop(DWORD event) {
 }
 
 static void signal_stop(int sig) {
-    emergency_release();
+    // A CRT signal can interrupt the lock owner. No Win32 or CRT cleanup here.
+    stopping = 1;
     _Exit(128 + sig);
 }
 
 static BOOL CALLBACK install_hooks(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    if (atexit(emergency_release) != 0 || signal(SIGTERM, signal_stop) == SIG_ERR ||
-        signal(SIGABRT, signal_stop) == SIG_ERR) return FALSE;
-    return SetConsoleCtrlHandler(console_stop, TRUE);
+    hooks_ready = atexit(emergency_release) == 0 && signal(SIGTERM, signal_stop) != SIG_ERR &&
+                  signal(SIGABRT, signal_stop) != SIG_ERR && SetConsoleCtrlHandler(console_stop, TRUE);
+    return TRUE; // Publish failure too: never register the same handlers twice.
 }
 
 static void record_input(INPUT in) {
@@ -530,9 +554,14 @@ static void record_input(INPUT in) {
         else if (flags & (MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP)) in.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
         else return;
     }
+    UINT unicode = 0;
+    UINT oldest = 0;
     for (UINT i = 0; i < held; ++i) {
         const INPUT *up = &releases[i];
         if (up->type != in.type) continue;
+        if (up->type == INPUT_KEYBOARD && (up->ki.dwFlags & KEYEVENTF_UNICODE)) {
+            if (unicode++ == 0) oldest = i;
+        }
         if (in.type == INPUT_KEYBOARD ? up->ki.wVk != in.ki.wVk || (!in.ki.wVk && up->ki.wScan != in.ki.wScan)
                                       : up->mi.dwFlags != in.mi.dwFlags) continue;
         if (!down) {
@@ -541,18 +570,47 @@ static void record_input(INPUT in) {
         }
         return;
     }
-    if (down) releases[held++] = in;
+    if (!down) return;
+    if (in.type == INPUT_KEYBOARD && (in.ki.dwFlags & KEYEVENTF_UNICODE) && unicode >= WIN_MAX_UNICODE) {
+        // Never evict a VK or button to make room for a Unicode packet.
+        --held;
+        memmove(&releases[oldest], &releases[oldest + 1], (held - oldest) * sizeof(INPUT));
+    }
+    if (held < WIN_MAX_HELD) releases[held++] = in;
 }
 
 static int32_t dispatch(INPUT *batch, UINT count) {
-    if (!InitOnceExecuteOnce(&hooks, install_hooks, NULL, NULL)) return WIN_ERR_GENERIC;
+    if (!InitOnceExecuteOnce(&hooks, install_hooks, NULL, NULL) || !hooks_ready) return WIN_ERR_GENERIC;
     AcquireSRWLockExclusive(&input_lock);
+    // A typed control must not release a persistent Tab/Enter or turn into
+    // a shortcut. Use a Unicode packet instead of the usual VK pair then.
+    if (count == 2 && batch[0].type == INPUT_KEYBOARD &&
+        (batch[0].ki.wVk == VK_RETURN || batch[0].ki.wVk == VK_TAB)) {
+        for (UINT i = 0; i < held; ++i) {
+            if (releases[i].type != INPUT_KEYBOARD) continue;
+            WORD vk = releases[i].ki.wVk;
+            if (vk != batch[0].ki.wVk && vk != VK_SHIFT && vk != VK_MENU && vk != VK_CONTROL && vk != VK_LWIN) continue;
+            batch[0].ki.wScan = batch[0].ki.wVk;
+            batch[0].ki.wVk = 0;
+            batch[0].ki.dwFlags = KEYEVENTF_UNICODE;
+            batch[1] = batch[0];
+            batch[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+            break;
+        }
+    }
     SetLastError(0);
-    UINT sent = stopping ? 0 : SendInput(count, batch, sizeof(INPUT));
+    UINT sent = stop_requested() ? 0 : SendInput(count, batch, sizeof(INPUT));
     DWORD error = GetLastError(); // UIPI can refuse input without setting an error.
     for (UINT i = 0; i < sent; ++i) record_input(batch[i]);
-    if (sent != count) release_locked();
+    bool stopped = stop_requested();
+    if (stopped || sent != count) release_locked();
     ReleaseSRWLockExclusive(&input_lock);
+    // Cover a console handler racing the final check while we owned the lock.
+    if (!stopped && stop_requested()) {
+        emergency_release();
+        stopped = true;
+    }
+    if (stopped) return WIN_ERR_GENERIC;
     if (sent == count) return WIN_OK;
     return error && error <= INT_MAX ? (int32_t)error : WIN_ERR_GENERIC;
 }
