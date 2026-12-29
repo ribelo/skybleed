@@ -178,12 +178,14 @@ pub layer Desktop.MacOS: Desktop needs { MacWire, std.sys.Clock } {
         frame
     }
     fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
-        history.with_mutex(|mut h: MacHistory| -> Result<Settled, DesktopError> { try mac_settle(mut h, target, since, quiet_ms, timeout_ms, ignore) })?
+        let out = history.with_mutex(|mut h: MacHistory| -> Result<Settled, DesktopError> { try mac_settle(mut h, target, since, quiet_ms, timeout_ms, ignore) })
+        out?
     }
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
-        history.with_mutex(|mut h: MacHistory| -> Result<InputOutcome, DesktopError> {
+        let out = history.with_mutex(|mut h: MacHistory| -> Result<InputOutcome, DesktopError> {
             try mac_act(mut h, target, basis, events, guard)
-        })?
+        })
+        out?
     }
     fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
         let _ = mac_focus(mac_place(target)?)?

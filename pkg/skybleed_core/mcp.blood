@@ -620,7 +620,8 @@ pub fn run_mcp_stdio(setup: McpSetup, control: RunControl)
     }
     let cache = GroundingCache {}
     while (try calls.recv()) is .Ok(call) { serve_call(mut cache, setup, shared, control, call) }
-    thread.join()?
+    let reader_result = thread.join()
+    reader_result?
 }
 
 priv const ANNOTATE_SCHEMA: str = r#"{"type":"object","properties":{

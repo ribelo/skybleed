@@ -274,7 +274,7 @@ priv layer StopAtSettle(control: RunControl, shared: std.sync.Shared<std.sync.Mu
     fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
         assert timeout_ms <= 10
         let packet = Interrupt { control: control.share(), shared: shared.share(), frame: line.clone() }
-        match move std.sys.Thread.spawn(move packet, interrupt_at_settle) {
+        match move std.sys.Thread.spawn(move packet, std.sys.Thread.Options {}, interrupt_at_settle) {
             .Ok(t) => t.join()
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, .. } = move e

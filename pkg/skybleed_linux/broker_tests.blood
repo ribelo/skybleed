@@ -299,14 +299,19 @@ test "broker: Argos idle wait has its own peer and does not occupy the frame tra
         defer std.sys.Net.close_quiet(move listener)
         provide { ScriptedArgos(SessionScript { frames: [] }), BrokerArgosWaits(path) } {
             scope {
-                let waiting = fork { ArgosTransport.wait_idle(1, 25, 1000, [])? }
+                let wait_done = std.sync.WaitFlag.new()
+                defer wait_done.close()
+                let waiting = fork {
+                    defer wait_done.notify_all()
+                    ArgosTransport.wait_idle(1, 25, 1000, [])?
+                }
                 let served: Option<()> = try {
                     let peer = std.sys.Unix.accept(listener)?
                     defer std.sys.Net.close_quiet(move peer)
                     let line = std.bytes.Bytes.new()
                     while !(line.to_str() ?? "").ends_with("\n") { assert std.sys.Net.recv_upto(peer, mut line, 4096)? > 0 }
                     assert line.to_str()?.contains(r#""method":"wait_idle""#)
-                    assert ArgosTransport.list_windows()?[0].win_id == 7 && !waiting.is_finished()
+                    assert ArgosTransport.list_windows()?[0].win_id == 7 && !wait_done.is_set()
                     std.sys.Net.send(peer, reply_line(1, r#""result":{"win_id":1,"idle":true,"reason":"idle","seq":5,"ignored_commits":0}"#))?
                 }
                 assert served.is_some()

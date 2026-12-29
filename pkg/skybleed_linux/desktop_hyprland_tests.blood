@@ -162,7 +162,8 @@ test "wl: real bwl.Compositor xdg-output, screencopy and virtual keyboard round-
                     }
                     if seen.any(|e| e is .ClientDisconnected { .. }) { break }
                 }
-                client.join_ok()?
+                let client_result = client.join_ok()
+                client_result?
             }
         }
     }

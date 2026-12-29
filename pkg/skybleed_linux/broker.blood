@@ -187,6 +187,7 @@ priv linear struct Lanes {
     status: BrokerStatus = BrokerStatus {}
     waiting: Vec<LaneWaiter> = []
     latest: Map<str, FrameToken> = Map.new()
+    finished_peers: Vec<u64> = []
     stopping: bool = false
 }
 
@@ -454,12 +455,20 @@ priv fn remove_listener(path: str, listener: std.os.Fd, socket_inode: u64, entry
     if std.sys.Fs.stat_fd(listener)?.inode == socket_inode { unlink_socket(path, entry_inode) }
 }
 
-priv fn reap_peers(mut workers: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+priv linear struct PeerWorker {
+    id: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+priv fn reap_peers(mut workers: Vec<PeerWorker>, lanes: std.sync.Shared<std.sync.Mutex<Lanes>>) needs { std.tasks.Tasks } {
+    let finished = lanes.with_mutex { mut state => std.mem.replace(mut state.finished_peers, []) }
+    if finished.is_empty() { return }
     let i: u64 = 0
     while i < workers.len() {
-        if !workers[i].is_finished() { i += 1; continue }
-        let done = workers.swap_remove(i) catch { std.NotFound { .. } => break }
-        done.join_ok()
+        if !finished.contains(workers[i].id) { i += 1; continue }
+        let worker = workers.swap_remove(i) catch { std.NotFound { .. } => break }
+        let PeerWorker { task, .. } = move worker
+        task.join_ok()
     }
 }
 
@@ -475,18 +484,23 @@ priv fn serve_broker(path: str, listener: std.os.Fd, socket_inode: u64, entry_in
     defer std.sync.Shared.release_mutex_with(move lanes, { move state => close_lanes(move state) })
     let ready: Vec<std.sys.PollEvent> = []
     scope {
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let workers: Vec<PeerWorker> = []
+        let next_peer_id: u64 = 1
         let served = try {
             while !stop.is_set() {
                 ready.clear()
                 let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(25_000_000))?
-                reap_peers(mut workers)
+                reap_peers(mut workers, lanes)
                 if ready.is_empty() { continue }
                 let raw = std.os.into_raw(move std.sys.Unix.accept(listener)?)
-                workers.push(fork {
+                let peer_id = next_peer_id
+                next_peer_id += 1
+                let task = fork {
+                    defer { lanes.with_mutex { mut state => state.finished_peers.push(peer_id) } }
                     let written: Option<()> = try broker_peer(raw, lanes)
                     if written.is_none() { lanes.with_mutex { mut state => state.status.failed_replies += 1 } }
-                })
+                }
+                workers.push(PeerWorker { id: peer_id, task: move task })
             }
         }
         let control = RunControl.over(signal.share())
@@ -497,7 +511,10 @@ priv fn serve_broker(path: str, listener: std.os.Fd, socket_inode: u64, entry_in
             cancel_waiters(std.mem.replace(mut state.waiting, []))
             state.status.queued_clients = 0
         }
-        for task in move workers { task.join_ok() }
+        for worker in move workers {
+            let PeerWorker { task, .. } = move worker
+            task.join_ok()
+        }
         served?
     }
 }
@@ -527,9 +544,14 @@ priv fn broker_until_signal(path: str, signals: std.sys.SignalWatcher, control: 
         let gen = control.begin_run()
         let signal = control.state.share()
         defer signal.release_atomic()
-        let server = fork { provide { ControlledDesktop(signal, gen) } { serve_broker(path, listener_fd, socket_inode, entry_inode, stop, signal)? } }
+        let server_done = std.sync.WaitFlag.new()
+        defer server_done.close()
+        let server = fork {
+            defer server_done.notify_all()
+            provide { ControlledDesktop(signal, gen) } { serve_broker(path, listener_fd, socket_inode, entry_inode, stop, signal)? }
+        }
         let watched = try {
-            while !server.is_finished() {
+            while !server_done.is_set() {
                 if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
                 std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
             }

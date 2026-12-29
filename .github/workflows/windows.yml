@@ -60,6 +60,7 @@ jobs:
             "$var=$([Environment]::GetEnvironmentVariable($var))" >> $env:GITHUB_ENV
           }
           blood --version
+          blood pkg fetch
           blood check
           blood lint skybleed_core
           blood lint skybleed_win
