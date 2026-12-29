@@ -1,0 +1,62 @@
+/// Reflex Sight over a physical-pixel OutputCrop. The native pump owns the
+/// window, while this worker owns TTL, movement and rasterization.
+namespace skybleed
+
+pub fn win_sight_enabled(command: CliCommand) -> bool {
+    match command {
+        .Grid { ttl_ms, .. } => ttl_ms > 0
+        .Run { annotate, .. } | .Replay { annotate, .. } | .Mcp { annotate, .. } | .Eval { annotate, .. } => annotate
+        _ => false
+    }
+}
+
+priv fn win_scale(place: WinPlace, monitors: Vec<WinMonitorInfo>) -> u32 {
+    let area: i64 = 0
+    let dpi: u32 = 96
+    for m in monitors {
+        let x = std.num.max(m.x, place.origin_x).to_i64()
+        let y = std.num.max(m.y, place.origin_y).to_i64()
+        let right = std.num.min(m.x.to_i64() + m.width.to_i64(), place.origin_x.to_i64() + place.width.to_i64())
+        let bottom = std.num.min(m.y.to_i64() + m.height.to_i64(), place.origin_y.to_i64() + place.height.to_i64())
+        if right > x && bottom > y && (right - x) * (bottom - y) > area {
+            area = (right - x) * (bottom - y)
+            dpi = m.dpi_x
+        }
+    }
+    std.num.clamp(dpi, 48, 768) * 120 / 96
+}
+
+priv fn win_show(current: SightState) -> bool needs { WinTransport, WinDesktopSys, std.sys.Clock } {
+    let .Ok(place) = try win_place(current.target) else { return false }
+    let .Ok(monitors) = try WinTransport.list_monitors() else { return false }
+    let scale = win_scale(place, monitors)
+    // Coordinates are already physical: scale strokes and captions, not positions.
+    let w = place.width.to_i64()
+    let h = place.height.to_i64()
+    let pixels = sight_pixels(w.to_u64(), h.to_u64(), scale,
+        SightAxis { frame: w, extent: w, units: scale.to_i64() }, SightAxis { frame: h, extent: h, units: scale.to_i64() },
+        current.marks, monotonic_ms())
+    !pixels.is_empty() && WinDesktopSys.overlay(place.origin_x, place.origin_y, place.width, place.height, pixels) == WIN_OK
+}
+
+pub fn win_sight_worker(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, standalone: bool) -> u8
+    needs { WinDesktopSys, std.sys.Clock }
+{
+    defer WinDesktopSys.overlay_close()
+    provide { WinTransport.Live } {
+        loop {
+            if !standalone && (try wake.recv()).is_err() { return 0 }
+            loop {
+                let current = sight_snapshot(state)
+                if current.marks.is_empty() { break }
+                if !win_show(current) {
+                    if standalone { return EXIT_FAILURE }
+                    break
+                }
+                if wake.recv_timeout(32_000_000) is .Err(.Closed) { return 0 }
+            }
+            if standalone { return 0 }
+            WinDesktopSys.overlay_close()
+        }
+    }
+}

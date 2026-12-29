@@ -1,0 +1,74 @@
+/// Internal Win32 transport boundary backing `Desktop.Win`.
+namespace skybleed
+
+/// One physical monitor reported by `EnumDisplayMonitors`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WinMonitorInfo {
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub dpi_x: u32 = 96
+    pub dpi_y: u32 = 96
+    pub primary: bool = false
+    pub focused: bool = false
+}
+
+/// One visible top-level window reported by `EnumWindows`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WinWindowInfo {
+    pub hwnd: u64
+    pub app_id: str
+    pub title: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub pid: u32 = 0
+    pub focused: bool = false
+}
+
+/// One captured RGBA8 frame in target-local physical pixel coordinates.
+@derive(std.Eq, std.Show)
+pub struct WinCapture {
+    pub origin_x: i32
+    pub origin_y: i32
+    pub width: u32
+    pub height: u32
+    /// Tightly packed straight RGBA8 (`width * height * 4` bytes).
+    pub rgba: Vec<u8>
+    /// Optional hardware dirty rects reported by DXGI Desktop Duplication in target-local pixels.
+    pub dirty: Vec<Rect> = []
+    /// True when captured via DXGI Desktop Duplication; false on GDI BitBlt fallback.
+    pub from_dxgi: bool = false
+}
+
+/// Transport errors talking to Win32 / GDI / DXGI.
+@derive(std.Json, std.Eq, std.Show)
+pub enum WinClientError {
+    Io { detail: str }
+    Protocol { detail: str }
+    Unsupported { detail: str }
+    NotFound { detail: str }
+}
+
+/// Live window bounds and foreground state returned by `WinTransport.window_rect`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WinWindowBounds {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub focused: bool
+}
+
+/// Direct Win32 capture and input wire boundary backing `Desktop.Win`.
+pub service WinTransport {
+    fn list_monitors() -> Vec<WinMonitorInfo> fails { WinClientError }
+    fn list_windows() -> Vec<WinWindowInfo> fails { WinClientError }
+    fn focus_window(hwnd: u64) fails { WinClientError }
+    fn window_rect(hwnd: u64) -> WinWindowBounds fails { WinClientError }
+    fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> WinCapture fails { WinClientError }
+    fn send_events(origin_x: i32, origin_y: i32, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WinClientError }
+}

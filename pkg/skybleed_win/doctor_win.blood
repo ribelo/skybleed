@@ -1,0 +1,43 @@
+namespace skybleed
+
+/// Check each physical output independently. GDI-only sessions remain usable;
+/// absent models never prevent coordinate-only commands.
+pub fn win_doctor(json: bool) -> (str, u8) needs { WinDesktopSys, WinTransport, http.Client, std.sys.Env } {
+    let checks: Map<str, bool> = Map.new()
+    let mode = WinDesktopSys.dpi_mode()
+    checks.insert("per_monitor_dpi", mode > 0)
+    checks.insert("per_monitor_v2", mode == 2)
+    let monitors = WinTransport.list_monitors() ?? []
+    checks.insert("display", !monitors.is_empty())
+    let ready = mode > 0 && !monitors.is_empty()
+    for m in monitors {
+        let sample = try WinTransport.capture_rect(m.x, m.y, 1, 1)
+        let ok = sample.is_ok() && m.width > 0 && m.height > 0 && m.dpi_x > 0 && m.dpi_y > 0
+        ready = ready && ok
+        checks.insert("${m.name}:ready", ok)
+        checks.insert("${m.name}:dxgi", sample is .Ok(frame) && frame.from_dxgi)
+    }
+    checks.insert("liquid:8712", probe(HEALTH).is_some())
+    checks.insert("local_auto", (try auto_model(.None)).is_ok())
+    checks.insert("liquid_key", liquid_api_key_from_env().is_some())
+    checks.insert("openai_key", std.sys.Env.var_non_empty("OPENAI_API_KEY").is_some())
+    checks.insert("liquid_cloud_reachable", win_reachable(LIQUID_ENDPOINT))
+    let chat = std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? "https://api.openai.com/v1"
+    checks.insert("openai_compat_reachable", win_reachable("$chat/models"))
+    let status: u8 = if ready { 0 } else { EXIT_FAILURE }
+    if json { return ("${std.json.encode(checks)}\n", status) }
+    let text = "Windows desktop (DXGI unavailable uses GDI):\n"
+    for key in checks.keys_view() {
+        let result = if checks.lookup(key) ?? false { "yes" } else { "no" }
+        text.push("$key: $result\n")
+    }
+    (text, status)
+}
+
+// Any HTTP response proves network reachability, including 401/405 on a
+// protected POST endpoint. Do not send credentials or make a model call.
+priv fn win_reachable(url: str) -> bool needs { http.Client } {
+    (try http.Client.get(url, http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { headers_ms: 1500, total_ms: 1500, idle_ms: 1500 }),
+    })).is_ok()
+}

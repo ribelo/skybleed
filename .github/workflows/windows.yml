@@ -1,0 +1,89 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BLOOD_TOOLCHAIN: local
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install verified Blood 0.0.24
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-windows-x86_64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2') {
+            throw 'Blood archive SHA-256 mismatch'
+          }
+          Expand-Archive $archive -DestinationPath $root
+          $bin = Join-Path $root 'bin'
+          if (!(Test-Path "$bin\blood.exe") -or !(Test-Path "$root\share\blood\std-store\sysroot.k2")) { throw 'Incomplete Blood distribution' }
+          $bin >> $env:GITHUB_PATH
+
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/blood
+          key: windows-x64-blood-0.0.24-${{ hashFiles('package.lock', 'workspace.blood', '**/package.blood') }}
+
+      - name: Check LLVM, MSVC, SDK, workspace and lints
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC C++ Build Tools not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          if (!$env:WindowsSdkDir) { throw 'Windows SDK not found' }
+          Get-Command cl.exe, clang.exe, lld-link.exe -ErrorAction Stop
+          clang --version
+          lld-link --version
+          foreach ($var in 'INCLUDE','LIB','LIBPATH','PATH','WindowsSdkDir','VCToolsInstallDir') {
+            "$var=$([Environment]::GetEnvironmentVariable($var))" >> $env:GITHUB_ENV
+          }
+          blood --version
+          blood check
+          blood lint skybleed_core
+          blood lint skybleed_win
+
+      - name: Test without verdict cache
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood test pkg/skybleed_core pkg/skybleed_win vendor/psychoscript
+
+      - name: Test with memory scrubbing
+        env:
+          BLOOD_RT_SCRUB: '1'
+          BLOOD_RT_NOCACHE: '1'
+        run: blood test pkg/skybleed_core pkg/skybleed_win vendor/psychoscript
+
+      - name: Build and smoke-test native CLI
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood build skybleed.win.main --release --opt 3 -o skybleed.exe
+          .\skybleed.exe --version
+          .\skybleed.exe --help
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skybleed-windows-x64
+          path: skybleed.exe
+          if-no-files-found: error

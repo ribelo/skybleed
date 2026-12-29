@@ -1,0 +1,272 @@
+/// Unit tests for `Desktop.Win` over a scripted `WinTransport` + `std.sys.Clock.Test`.
+namespace skybleed
+
+priv struct WinScript {
+    monitors: Vec<WinMonitorInfo> = [
+        WinMonitorInfo { name: "DISPLAY1", x: 0, y: 0, width: 100, height: 100, dpi_x: 96, dpi_y: 96, primary: true, focused: true },
+        WinMonitorInfo { name: "DISPLAY2", x: -100, y: 0, width: 100, height: 100, dpi_x: 144, dpi_y: 144, primary: false, focused: false },
+    ]
+    windows: Vec<WinWindowInfo> = [
+        WinWindowInfo { hwnd: 947, app_id: "notepad", title: "Untitled - Notepad", x: 10, y: 20, width: 100, height: 100, pid: 1001, focused: true },
+        WinWindowInfo { hwnd: 12, app_id: "WindowsTerminal", title: "PowerShell", x: -90, y: 10, width: 100, height: 100, pid: 1002, focused: false },
+    ]
+    frames: Vec<WinCapture>
+    focus_lag: u64 = 0
+    pending: Option<u64> = .None
+    lag_left: u64 = 0
+    closes: bool = false
+    calls: Vec<str> = []
+}
+
+priv service WinSpy {
+    fn take_win_calls() -> Vec<str>
+}
+
+priv layer ScriptedWin(move start: WinScript): WinTransport, WinSpy {
+    let held: std.sync.Shared<std.sync.Mutex<WinScript>> = std.sync.Shared.new_mutex(start)
+
+    fn list_monitors() -> Vec<WinMonitorInfo> {
+        held.with_mutex(|mut s: WinScript| -> Vec<WinMonitorInfo> { s.monitors.clone() })
+    }
+    fn list_windows() -> Vec<WinWindowInfo> {
+        held.with_mutex(|mut s: WinScript| -> Vec<WinWindowInfo> {
+            if s.lag_left > 0 {
+                s.lag_left -= 1
+            } else if s.pending is .Some(hwnd) {
+                s.pending = .None
+                for w in mut s.windows { w.focused = w.hwnd == hwnd }
+            }
+            s.windows.clone()
+        })
+    }
+    fn focus_window(hwnd: u64) {
+        held.with_mutex(|mut s: WinScript| -> () {
+            s.calls.push("focus $hwnd")
+            if s.closes { s.windows.retain { w => w.hwnd != hwnd } }
+            s.pending = .Some(hwnd)
+            s.lag_left = s.focus_lag
+        })
+    }
+    fn window_rect(hwnd: u64) -> WinWindowBounds fails { WinClientError } {
+        held.with_mutex(|mut s: WinScript| -> WinWindowBounds {
+            if s.lag_left > 0 {
+                s.lag_left -= 1
+            } else if s.pending is .Some(p) {
+                s.pending = .None
+                for w in mut s.windows { w.focused = w.hwnd == p }
+            }
+            for w in s.windows {
+                if w.hwnd == hwnd {
+                    return WinWindowBounds { x: w.x, y: w.y, width: w.width, height: w.height, focused: w.focused }
+                }
+            }
+            fail WinClientError.NotFound { detail: "window $hwnd disappeared" }
+        })
+    }
+    fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> WinCapture {
+        held.with_mutex(|mut s: WinScript| -> WinCapture {
+            s.calls.push("capture ($x,$y) ${width}x$height")
+            let frame = s.frames[0].clone()
+            if s.frames.len() > 1 { s.frames.try_remove(0) }
+            frame
+        })
+    }
+    fn send_events(origin_x: i32, origin_y: i32, width: u32, height: u32, events: Vec<DesktopEvent>) {
+        held.with_mutex(|mut s: WinScript| -> () {
+            s.calls.push("send ($origin_x,$origin_y) ${width}x$height ${std.json.encode(events)}")
+        })
+    }
+    fn take_win_calls() -> Vec<str> {
+        held.with_mutex(|mut s: WinScript| -> Vec<str> { std.mem.take(mut s.calls) })
+    }
+}
+
+priv fn win_shown(pixels: [(u64, u64)]) -> WinCapture {
+    let rgba = Vec.filled<u8>(40_000, 20)
+    for (x, y) in pixels { rgba[(y * 100 + x) * 4 + 1] = 250 }
+    WinCapture { origin_x: 0, origin_y: 0, width: 100, height: 100, rgba }
+}
+
+priv fn win_mon1() -> TargetId { TargetId { value: "monitor:DISPLAY1" } }
+priv fn win_mon2() -> TargetId { TargetId { value: "monitor:DISPLAY2" } }
+priv fn win_notepad() -> TargetId { TargetId { value: "hwnd:947" } }
+priv fn win_term() -> TargetId { TargetId { value: "hwnd:12" } }
+priv fn win_tok(s: str) -> FrameToken { FrameToken { opaque: s.clone() } }
+priv fn win_press() -> Vec<DesktopEvent> { [.Click { x: 70.0, y: 65.0 }, .Key { key: "Return" }] }
+priv fn win_button_guard(ignore: Vec<Rect>) -> InputGuard {
+    .Region { rects: [Rect { x: 60, y: 60, width: 20, height: 10 }], ignore: ignore.clone() }
+}
+
+test "desktop win: monitors and windows conform to Desktop contract" {
+    for target in [win_mon1(), win_mon2(), win_notepad(), win_term()] {
+        provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [win_shown([])] }), Desktop.Win } {
+            verify_desktop_conformance(target)?
+            assert Desktop.caps() == DesktopCaps {
+                freshness: .Checked, capture: .OutputCrop, damage: .Polling,
+                seat: .SharedPhysical, popups: .Margin { px: 0 }, max_concurrent_targets: 1,
+            }
+        }
+    }
+}
+
+test "desktop win: monitors come before windows and unknown targets return NotFound" {
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [win_shown([])] }), Desktop.Win } {
+        let listed = Desktop.targets()?
+        assert [t.id.value.clone() for t in listed] == ["monitor:DISPLAY1", "monitor:DISPLAY2", "hwnd:947", "hwnd:12"]
+        assert listed[0].focused && listed[2].focused
+        assert Desktop.handoff(win_notepad(), "manual takeover")?
+        for bad in ["monitor:DISPLAY9", "monitor:", "hwnd:9999", "947", ""] {
+            assert (try Desktop.capture(TargetId { value: bad.clone() }, true)) is .Err(.NotFound { .. })
+            assert (try Desktop.handoff(TargetId { value: bad.clone() }, "")) is .Err(.NotFound { .. })
+        }
+        assert WinSpy.take_win_calls().is_empty()
+    }
+}
+
+test "desktop win: negative multi-monitor coordinates map cleanly without unsigned wrap" {
+    let (sx, sy) = win_frame_to_screen(-1920, -1080, 1920, 1080, 100.0, 50.0)?
+    assert sx == -1820 && sy == -1030
+    let (clamped_x, clamped_y) = win_frame_to_screen(-1920, -1080, 1920, 1080, -50.0, 5000.0)?
+    assert clamped_x == -1920 && clamped_y == -1
+}
+
+test "desktop win: invalid tokens and unsupported keys/buttons fail before sending" {
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [win_shown([])] }), Desktop.Win } {
+        for bad in ["", "win", "win:947", "win:947:", "win:947:x", "win:12:1", "niri:947:1"] {
+            assert (try Desktop.act(win_notepad(), win_tok(bad), win_press(), .None)) is .Err(.InvalidToken { .. })
+            assert (try Desktop.settle(win_notepad(), win_tok(bad), 1, 2, [])) is .Err(.InvalidToken { .. })
+        }
+        let basis = Desktop.capture(win_notepad(), true)?.token
+        WinSpy.take_win_calls()
+        assert (try Desktop.act(win_notepad(), basis, [.Key { key: "NoSuchKey" }], .None)) is .Err(.Unsupported { .. })
+        assert (try Desktop.act(win_notepad(), basis, [.Click { x: 1.0, y: 1.0, button: "extra" }], .None)) is .Err(.Unsupported { .. })
+        assert (try Desktop.act(win_notepad(), basis, [.Path { points: [Pt { x: 1.0, y: 1.0 }] }], .None)) is .Err(.Protocol { .. })
+        assert WinSpy.take_win_calls().is_empty()
+    }
+}
+
+test "desktop win: off-target noise and blinking carets pass Region guard, on-target changes are Stale" {
+    provide { std.sys.Clock.Test } {
+        // Off-target pixel passes Region guard.
+        provide { ScriptedWin(WinScript { frames: [win_shown([]), win_shown([(1, 1)])] }), Desktop.Win } {
+            let basis = Desktop.capture(win_notepad(), true)?.token
+            assert Desktop.act(win_notepad(), basis, win_press(), win_button_guard([]))? is .Applied { applied: 2, proof: .Checked { .. }, .. }
+        }
+        // On-target pixel is Stale.
+        provide { ScriptedWin(WinScript { frames: [win_shown([]), win_shown([(70, 65)])] }), Desktop.Win } {
+            let basis = Desktop.capture(win_notepad(), true)?.token
+            assert Desktop.act(win_notepad(), basis, win_press(), win_button_guard([]))? is .Stale { applied: 0, .. }
+        }
+        // Blinking caret inside guarded rect is noise.
+        let caret = [(70u64, 55u64 + i) for i in 0u64..19]
+        provide { ScriptedWin(WinScript { frames: [win_shown([]), win_shown(caret)] }), Desktop.Win } {
+            let basis = Desktop.capture(win_notepad(), true)?.token
+            assert Desktop.act(win_notepad(), basis, win_press(), win_button_guard([]))? is .Applied { applied: 2, proof: .Checked { .. }, .. }
+        }
+    }
+}
+
+test "desktop win: settle waits for quiet window and respects ignore rects" {
+    let caret = Rect { x: 10, y: 10, width: 2, height: 2 }
+    let frames: Vec<WinCapture> = [win_shown([]), win_shown([(50, 50)]), win_shown([(50, 50), (11, 11)])]
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames }), Desktop.Win } {
+        let since = Desktop.capture(win_notepad(), true)?.token
+        let settled = Desktop.settle(win_notepad(), since, 100, 2000, [caret])?
+        assert settled.quiet
+        assert settled.changed_rects == [Rect { x: 50, y: 50, width: 1, height: 1 }]
+        assert settled.ignored_updates >= 1
+    }
+}
+
+test "desktop win: focus waits for unfocused window and fails if window disappears" {
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [win_shown([])], focus_lag: 2 }), Desktop.Win } {
+        let basis = Desktop.capture(win_term(), true)?.token
+        assert basis.opaque.starts_with("win:12:")
+        assert WinSpy.take_win_calls() == ["capture (-90,10) 100x100"]
+        assert Desktop.act(win_term(), basis, win_press(), .None)? is .Applied { applied: 2, .. }
+        assert WinSpy.take_win_calls()[0] == "focus 12"
+    }
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [win_shown([])], closes: true }), Desktop.Win } {
+        let basis = Desktop.capture(win_term(), true)?.token
+        let res = try Desktop.act(win_term(), basis, win_press(), .None)
+        assert res is .Err(.NotFound { detail }) && detail.contains("disappeared")
+    }
+}
+
+test "desktop win: VK chord and Unicode Type planning" {
+    let parts = win_event_parts(10, 20, 100, 100, [
+        .Click { x: 5.0, y: 5.0 },
+        .Type { text: "Hello 世界" },
+        .Key { key: "a", mods: ["Ctrl"] },
+    ])?
+    assert parts.len() == 2
+    assert parts[1].pause_ns == WIN_CLICK_FOCUS_NS
+}
+
+test "desktop win: cancellation releases in reverse without target, coordinates or token" {
+    let run = RunControl.new()
+    defer run.close()
+    let gen = run.begin_run()
+    let target = TargetId { value: "hwnd:lost" }
+    let basis = win_tok("expired")
+    let events: Vec<DesktopEvent> = [.Hold { key: .Some("Ctrl") }, .Hold { button: .Some("left"), x: .Some(32.0), y: .Some(41.0) }]
+    let holds = Holds {}
+    record_holds(mut holds, target, basis, events, 2)
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [] }), Desktop.Win, ControlledDesktop(run.state, gen) } {
+        assert run.cancel(.Some(gen))
+        assert (try Desktop.act(target, basis, events, .None)) is .Err(.Cancelled { .. })
+        release_holds(mut holds)?
+        assert holds.released == ["left", "Ctrl"]
+        let calls = WinSpy.take_win_calls()
+        assert calls.len() == 2 && calls[0].contains("left") && calls[1].contains("Ctrl")
+        assert !calls[0].contains("32.0")
+        assert (try Desktop.act(target, basis, [.Release { key: .Some("Ctrl") }], .WholeTarget)) is .Err(.NotFound { .. })
+    }
+}
+
+test "desktop win: hold and release plan persistent keys and optional pointer positioning" {
+    let p = win_event_parts(-100, 8, 100, 100, [
+        .Hold { key: .Some("Ctrl") }, .Hold { button: .Some("left"), x: .Some(9.0), y: .Some(4.0) },
+        .Release { button: .Some("left") }, .Release { key: .Some("Ctrl") },
+    ])?
+    assert p[0].steps[0] is .Key { vk: 17, down: true, persistent: true, .. }
+    assert p[0].steps[1] is .Button { sx: -91, sy: 12, positioned: true, persistent: true, .. }
+    assert p[0].steps[2] is .Button { down: false, positioned: false, persistent: true, .. }
+    assert p[0].steps[3] is .Key { vk: 17, down: false, persistent: true, .. }
+}
+
+test "desktop win: click settle precedes drag, path and scroll without leaking a move pause" {
+    let click = DesktopEvent.Click { x: 1.0, y: 1.0 }
+    let scroll = DesktopEvent.Scroll { x: 1.0, y: 1.0, dx: 0.0, dy: 1.0 }
+    let drag = DesktopEvent.Drag { x1: 1.0, y1: 2.0, x2: 3.0, y2: 4.0, steps: 1 }
+    let path = DesktopEvent.Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.0 }] }
+    for next in [drag, path, scroll] {
+        let p = win_event_parts(0, 0, 100, 100, [click.clone(), next.clone(), .Key { key: "a" }])?
+        assert p[0].pause_ns == 0 && p[1].pause_ns == WIN_CLICK_FOCUS_NS
+        if !(next is .Scroll { .. }) { assert p[2].pause_ns > 0 && p[3].pause_ns == 0 }
+    }
+    for clicks in [0u32, 11u32] {
+        assert (try win_event_parts(0, 0, 100, 100, [.Click { x: 1.0, y: 1.0, clicks }])) is .Err(.Protocol { .. })
+    }
+}
+
+test "desktop win: empty DXGI metadata on present still restarts quiet timer" {
+    let changed = WinCapture { from_dxgi: true, ..win_shown([(5, 6)]) }
+    provide { std.sys.Clock.Test, ScriptedWin(WinScript { frames: [win_shown([]), win_shown([]), changed] }), Desktop.Win } {
+        let since = Desktop.capture(win_term(), true)?.token
+        let result = Desktop.settle(win_term(), since, 60, 80, [])?
+        assert !result.quiet && result.changed_rects == [Rect { x: 5, y: 6, width: 1, height: 1 }]
+        assert !WinSpy.take_win_calls().any(|call| call.starts_with("focus"))
+    }
+}
+
+test "desktop win: native CLI defaults and opt-in Sight use physical DPI" {
+    assert parse_cli_args(["targets"], "win")? is .Targets { backend: .Win }
+    assert !win_sight_enabled(parse_cli_args(["mcp"], "win")?)
+    assert win_sight_enabled(parse_cli_args(["mcp", "--annotate"], "win")?)
+    assert win_sight_enabled(parse_cli_args(["grid"], "win")?)
+    provide { ScriptedWin(WinScript { frames: [] }) } {
+        let place = win_place(win_term())?
+        assert win_scale(place, WinTransport.list_monitors()?) == 180
+    }
+}

@@ -1,0 +1,557 @@
+/// Live `WinTransport` backed by the C23 Win32 shim (`c/win_desktop.c`).
+///
+/// Zero Blood callbacks; all Win32 callbacks stay inside C. All multi-monitor coordinates stay signed
+/// (`i32`/`i64`) and are clamped before any unsigned conversion.
+namespace skybleed
+
+priv const WIN_OK: i32 = 0
+priv const WIN_ERR_NOTFOUND: i32 = -2
+priv const WIN_ERR_INVALID: i32 = -3
+
+priv const WIN_MAX_MONITORS: u32 = 32
+priv const WIN_MAX_WINDOWS: u32 = 512
+priv const WIN_MAX_DIRTY_RECTS: u32 = 64
+priv const WIN_MAX_CAPTURE_DIM: u32 = 32_768
+priv const WIN_MAX_CLICKS: u32 = 10
+
+priv const WIN_BTN_LEFT: u32 = 0
+priv const WIN_BTN_RIGHT: u32 = 1
+priv const WIN_BTN_MIDDLE: u32 = 2
+
+/// Win32 standard wheel delta per notch (120). `skybleed` uses ~15 units per notch (`USUAL_SCROLL = 45.0` = 3 notches).
+priv const WIN_WHEEL_DELTA_PER_UNIT: f64 = 8.0
+
+priv const WIN_DRAG_MOVE_NS: i64 = 4_000_000
+priv const WIN_CLICK_FOCUS_NS: i64 = 35_000_000
+priv const WIN_CHORD_SETTLE_NS: i64 = 10_000_000
+
+@repr(C)
+priv struct WinMonitorRaw {
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    dpi_x: u32
+    dpi_y: u32
+    is_primary: u32
+    is_focused: u32
+    name_len: u32
+    name: [u8; 64]
+}
+
+@repr(C)
+priv struct WinWindowRaw {
+    hwnd: u64
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    pid: u32
+    focused: u32
+    title_len: u32
+    app_id_len: u32
+    title: [u8; 256]
+    app_id: [u8; 128]
+}
+
+@repr(C) @derive(Copy)
+priv struct WinRectRaw {
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+}
+
+pub shareable extern service WinDesktopSys {
+    @target(os: "windows")
+    fn dpi_mode() -> i32 = "win_desktop_dpi_mode"
+    @target(os: "windows")
+    fn overlay(x: i32, y: i32, w: u32, h: u32, pixels: [u8]) -> i32 = "win_desktop_overlay"
+    @target(os: "windows")
+    fn overlay_close() = "win_desktop_overlay_close"
+    @target(os: "windows")
+    fn list_monitors(@ptr mut out: [WinMonitorRaw], cap: u32) -> i32 = "win_desktop_list_monitors"
+    @target(os: "windows")
+    fn list_windows(@ptr mut out: [WinWindowRaw], cap: u32) -> i32 = "win_desktop_list_windows"
+    @target(os: "windows")
+    fn focus_window(hwnd: u64) -> i32 = "win_desktop_focus_window"
+    @target(os: "windows")
+    fn get_window_rect(hwnd: u64, mut x: i32, mut y: i32, mut w: u32, mut h: u32, mut focused: u32) -> i32 = "win_desktop_get_window_rect"
+    @target(os: "windows")
+    fn capture_rect_ex(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        @ptr mut out_rgba: [u8],
+        out_cap: u64,
+        @ptr mut out_dirty: [WinRectRaw],
+        dirty_cap: u32,
+        mut out_dirty_count: u32,
+        mut out_used_dxgi: u32,
+    ) -> i32 = "win_desktop_capture_rect_ex"
+    @target(os: "windows")
+    fn mouse_move(screen_x: i32, screen_y: i32) -> i32 = "win_desktop_mouse_move"
+    @target(os: "windows")
+    fn mouse_button(screen_x: i32, screen_y: i32, button: u32, down: u32, positioned: u32) -> i32 = "win_desktop_mouse_button"
+    @target(os: "windows")
+    fn mouse_scroll(screen_x: i32, screen_y: i32, dx_delta: i32, dy_delta: i32) -> i32 = "win_desktop_mouse_scroll"
+    @target(os: "windows")
+    fn send_key(vk: u16, extended: u32, down: u32) -> i32 = "win_desktop_send_key"
+    @target(os: "windows")
+    fn type_utf8(utf8: [u8]) -> i32 = "win_desktop_type_utf8"
+}
+
+// Shared across calls. A temporary chord must not lift a modifier held
+// by an earlier call. The native stack independently covers process exit.
+priv struct WinLink {
+    buttons: Vec<u32> = []
+    keys: Vec<u16> = []
+}
+
+pub layer WinTransport.Live(): WinTransport needs { WinDesktopSys, std.sys.Clock } {
+    let link: std.sync.Shared<std.sync.Mutex<WinLink>> = std.sync.Shared.new_mutex(WinLink {})
+
+    fn list_monitors() -> Vec<WinMonitorInfo> fails { WinClientError } {
+        let zero = WinMonitorRaw {
+            x: 0, y: 0, width: 0, height: 0, dpi_x: 96, dpi_y: 96, is_primary: 0, is_focused: 0, name_len: 0, name: [0u8; 64],
+        }
+        let buf = Vec.filled<WinMonitorRaw>(WIN_MAX_MONITORS.to_u64(), zero)
+        let n = WinDesktopSys.list_monitors(mut buf, WIN_MAX_MONITORS)
+        if n < 0 {
+            fail win_sys_err("list monitors", n)
+        }
+        let count = n.to_u64()
+        let out: Vec<WinMonitorInfo> = []
+        for i in 0..count {
+            let m = buf[i]
+            let nlen = std.num.min(m.name_len.to_u64(), 64)
+            let name = win_utf8_from_fixed(m.name, nlen)
+            out.push(WinMonitorInfo {
+                name: if name.is_empty() { "DISPLAY${i + 1}" } else { name },
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+                dpi_x: m.dpi_x,
+                dpi_y: m.dpi_y,
+                primary: m.is_primary != 0,
+                focused: m.is_focused != 0,
+            })
+        }
+        out
+    }
+
+    fn list_windows() -> Vec<WinWindowInfo> fails { WinClientError } {
+        let zero = WinWindowRaw {
+            hwnd: 0, x: 0, y: 0, width: 0, height: 0, pid: 0, focused: 0, title_len: 0, app_id_len: 0,
+            title: [0u8; 256], app_id: [0u8; 128],
+        }
+        let buf = Vec.filled<WinWindowRaw>(WIN_MAX_WINDOWS.to_u64(), zero)
+        let n = WinDesktopSys.list_windows(mut buf, WIN_MAX_WINDOWS)
+        if n < 0 {
+            fail win_sys_err("list windows", n)
+        }
+        let count = n.to_u64()
+        let out: Vec<WinWindowInfo> = []
+        for i in 0..count {
+            let w = buf[i]
+            let tlen = std.num.min(w.title_len.to_u64(), 256)
+            let alen = std.num.min(w.app_id_len.to_u64(), 128)
+            out.push(WinWindowInfo {
+                hwnd: w.hwnd,
+                app_id: win_utf8_from_fixed(w.app_id, alen),
+                title: win_utf8_from_fixed(w.title, tlen),
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+                pid: w.pid,
+                focused: w.focused != 0,
+            })
+        }
+        out
+    }
+
+    fn focus_window(hwnd: u64) fails { WinClientError } {
+        let rc = WinDesktopSys.focus_window(hwnd)
+        if rc != WIN_OK {
+            fail win_sys_err("SetForegroundWindow $hwnd (check UIPI and target elevation)", rc)
+        }
+    }
+
+    fn window_rect(hwnd: u64) -> WinWindowBounds fails { WinClientError } {
+        let (x, y): (i32, i32) = (0, 0)
+        let (w, h, focused): (u32, u32, u32) = (0, 0, 0)
+        let rc = WinDesktopSys.get_window_rect(hwnd, mut x, mut y, mut w, mut h, mut focused)
+        if rc != WIN_OK {
+            fail win_sys_err("query window $hwnd", rc)
+        }
+        WinWindowBounds { x, y, width: w, height: h, focused: focused != 0 }
+    }
+
+    fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> WinCapture fails { WinClientError } {
+        if width == 0 || height == 0 || width > WIN_MAX_CAPTURE_DIM || height > WIN_MAX_CAPTURE_DIM {
+            fail .Protocol { detail: "invalid capture rect ${width}x$height" }
+        }
+        let len = width.to_u64() * height.to_u64() * 4
+        let rgba = Vec.filled<u8>(len, 0)
+        let dirty_buf = Vec.filled<WinRectRaw>(WIN_MAX_DIRTY_RECTS.to_u64(), WinRectRaw { x: 0, y: 0, width: 0, height: 0 })
+        let dirty_count: u32 = 0
+        let used_dxgi: u32 = 0
+        let rc = WinDesktopSys.capture_rect_ex(
+            x, y, width, height, mut rgba, len, mut dirty_buf, WIN_MAX_DIRTY_RECTS, mut dirty_count, mut used_dxgi,
+        )
+        if rc != WIN_OK {
+            fail win_sys_err("capture ${width}x$height at ($x,$y)", rc)
+        }
+        let n_dirty = std.num.min(dirty_count.to_u64(), WIN_MAX_DIRTY_RECTS.to_u64())
+        let dirty: Vec<Rect> = []
+        for i in 0..n_dirty {
+            let d = dirty_buf[i]
+            if d.width > 0 && d.height > 0 {
+                dirty.push(Rect { x: d.x, y: d.y, width: d.width, height: d.height })
+            }
+        }
+        WinCapture { origin_x: x, origin_y: y, width, height, rgba, dirty, from_dxgi: used_dxgi != 0 }
+    }
+
+    fn send_events(origin_x: i32, origin_y: i32, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WinClientError } {
+        if width == 0 || height == 0 || width > WIN_MAX_CAPTURE_DIM || height > WIN_MAX_CAPTURE_DIM {
+            fail .Protocol { detail: "input for invalid frame ${width}x$height" }
+        }
+        let parts = win_event_parts(origin_x, origin_y, width, height, events)?
+        link.with_mutex(|mut active: WinLink| -> () {
+            for part in parts {
+                if part.pause_ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns }) }
+                for step in part.steps {
+                    let rc = win_dispatch(mut active, step)
+                    if rc != WIN_OK {
+                        // Native dispatch releases the entire stack on a short write.
+                        active = WinLink {}
+                        fail win_sys_err("SendInput (check UIPI and target elevation)", rc)
+                    }
+                }
+            }
+        })
+    }
+}
+
+priv fn win_dispatch(mut link: WinLink, step: WinInputStep) -> i32 needs { WinDesktopSys } {
+    match step {
+        .Move { sx, sy } => WinDesktopSys.mouse_move(sx, sy)
+        .Scroll { sx, sy, dx_delta, dy_delta } => WinDesktopSys.mouse_scroll(sx, sy, dx_delta, dy_delta)
+        .TypeUtf8 { text } => WinDesktopSys.type_utf8(text)
+        .Button { sx, sy, button, down, positioned, persistent } => {
+            if !persistent && link.buttons.contains(button) { return WIN_OK }
+            let rc = WinDesktopSys.mouse_button(sx, sy, button, if down { 1 } else { 0 }, if positioned { 1 } else { 0 })
+            if persistent && rc == WIN_OK {
+                if down && !link.buttons.contains(button) { link.buttons.push(button) }
+                if !down { link.buttons.retain { b => b != button } }
+            }
+            rc
+        }
+        .Key { vk, extended, down, persistent } => {
+            if !persistent && link.keys.contains(vk) { return WIN_OK }
+            let rc = WinDesktopSys.send_key(vk, if extended { 1 } else { 0 }, if down { 1 } else { 0 })
+            if persistent && rc == WIN_OK {
+                if down && !link.keys.contains(vk) { link.keys.push(vk) }
+                if !down { link.keys.retain { k => k != vk } }
+            }
+            rc
+        }
+    }
+}
+
+priv fn win_utf8_from_fixed(arr: [u8], len: u64) -> str {
+    if len == 0 {
+        return ""
+    }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..len {
+        bytes.push_byte(arr[i])
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn win_sys_err(what: str, code: i32) -> WinClientError {
+    if code == WIN_ERR_NOTFOUND {
+        return .NotFound { detail: "win32: $what: target not found" }
+    }
+    if code == WIN_ERR_INVALID {
+        return .Protocol { detail: "win32: $what: invalid arguments" }
+    }
+    .Io { detail: "win32: $what failed (Win32 status $code)" }
+}
+
+// -----------------------------------------------------------------------------
+// Input planning (pure, unit-testable without Win32)
+// -----------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv enum WinInputStep {
+    Move { sx: i32, sy: i32 }
+    Button { sx: i32, sy: i32, button: u32, down: bool, positioned: bool = true, persistent: bool = false }
+    Scroll { sx: i32, sy: i32, dx_delta: i32, dy_delta: i32 }
+    Key { vk: u16, extended: bool, down: bool, persistent: bool = false }
+    TypeUtf8 { text: str }
+}
+
+@derive(std.Eq, std.Show)
+priv struct WinInputPart {
+    pause_ns: i64 = 0
+    steps: Vec<WinInputStep>
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct WinVkStroke {
+    vk: u16
+    extended: bool = false
+    shift: bool = false
+}
+
+/// Maps frame-local `(x, y)` to signed virtual-desktop physical pixel `(sx, sy)`, clamped to the frame.
+priv fn win_frame_to_screen(origin_x: i32, origin_y: i32, width: u32, height: u32, x: f64, y: f64) -> (i32, i32) fails { WinClientError } {
+    if !x.is_finite() || !y.is_finite() {
+        fail .Protocol { detail: "pointer coordinate must be finite" }
+    }
+    let lx = std.num.clamp(std.f64.round(x).to_i64(), 0, width.to_i64() - 1)
+    let ly = std.num.clamp(std.f64.round(y).to_i64(), 0, height.to_i64() - 1)
+    let sx = std.num.clamp(origin_x.to_i64() + lx, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    let sy = std.num.clamp(origin_y.to_i64() + ly, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    (sx, sy)
+}
+
+priv fn win_button_code(name: str) -> u32 fails { WinClientError } {
+    match name {
+        "left" => WIN_BTN_LEFT
+        "right" => WIN_BTN_RIGHT
+        "middle" => WIN_BTN_MIDDLE
+        _ => fail .Unsupported { detail: "a button is left, right or middle, not '$name'" }
+    }
+}
+
+/// Expands `DesktopEvent`s into paced `WinInputPart`s. Validates all buttons, keys, paths, and coords upfront.
+priv fn win_event_parts(origin_x: i32, origin_y: i32, width: u32, height: u32, events: Vec<DesktopEvent>) -> Vec<WinInputPart>
+    fails { WinClientError }
+{
+    let parts: Vec<WinInputPart> = []
+    let part: Vec<WinInputStep> = []
+    let pause_ns: i64 = 0
+    let settle_ns: i64 = 0
+    for event in events {
+        if settle_ns > 0 {
+            parts.push(WinInputPart { pause_ns, steps: std.mem.take(mut part) })
+            pause_ns = settle_ns
+        }
+        settle_ns = match event {
+            .Click { .. } => WIN_CLICK_FOCUS_NS
+            .Key { mods, .. } if !mods.is_empty() => WIN_CHORD_SETTLE_NS
+            _ => 0
+        }
+        match event {
+            .Click { x, y, button, clicks } => {
+                if clicks == 0 || clicks > WIN_MAX_CLICKS {
+                    fail .Protocol { detail: "click count must be in 1..=$WIN_MAX_CLICKS, got $clicks" }
+                }
+                let code = win_button_code(button)?
+                let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, x, y)?
+                part.push(.Move { sx, sy })
+                for _ in 0..clicks {
+                    part.push(.Button { sx, sy, button: code, down: true })
+                    part.push(.Button { sx, sy, button: code, down: false })
+                }
+            }
+            .Drag { x1, y1, x2, y2, button, steps } => {
+                let code = win_button_code(button)?
+                let (sx1, sy1) = win_frame_to_screen(origin_x, origin_y, width, height, x1, y1)?
+                let (sx2, sy2) = win_frame_to_screen(origin_x, origin_y, width, height, x2, y2)?
+                part.push(.Move { sx: sx1, sy: sy1 })
+                part.push(.Button { sx: sx1, sy: sy1, button: code, down: true })
+                let moves = drag_moves(steps)
+                for i in 1..=moves {
+                    parts.push(WinInputPart { pause_ns, steps: std.mem.take(mut part) })
+                    pause_ns = WIN_DRAG_MOVE_NS
+                    let frac = i.to_f64() / moves.to_f64()
+                    let (mx, my) = win_frame_to_screen(origin_x, origin_y, width, height, x1 + (x2 - x1) * frac, y1 + (y2 - y1) * frac)?
+                    part.push(.Move { sx: mx, sy: my })
+                }
+                parts.push(WinInputPart { pause_ns, steps: std.mem.take(mut part) })
+                pause_ns = 0
+                part.push(.Button { sx: sx2, sy: sy2, button: code, down: false })
+            }
+            .Path { points, button, duration_ms } => {
+                if points.len() < 2 {
+                    fail .Protocol { detail: "a path needs at least 2 points" }
+                }
+                let code = win_button_code(button)?
+                let (sx0, sy0) = win_frame_to_screen(origin_x, origin_y, width, height, points[0].x, points[0].y)?
+                part.push(.Move { sx: sx0, sy: sy0 })
+                part.push(.Button { sx: sx0, sy: sy0, button: code, down: true })
+                for i in 1..points.len() {
+                    parts.push(WinInputPart { pause_ns, steps: std.mem.take(mut part) })
+                    pause_ns = path_step_ms(points.len(), duration_ms).to_i64() * 1_000_000
+                    let (mx, my) = win_frame_to_screen(origin_x, origin_y, width, height, points[i].x, points[i].y)?
+                    part.push(.Move { sx: mx, sy: my })
+                }
+                parts.push(WinInputPart { pause_ns, steps: std.mem.take(mut part) })
+                pause_ns = 0
+                let last = points[points.len() - 1]
+                let (lx, ly) = win_frame_to_screen(origin_x, origin_y, width, height, last.x, last.y)?
+                part.push(.Button { sx: lx, sy: ly, button: code, down: false })
+            }
+            .Move { x, y } => {
+                let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, x, y)?
+                part.push(.Move { sx, sy })
+            }
+            .Scroll { x, y, dx, dy } => {
+                if !dx.is_finite() || !dy.is_finite() {
+                    fail .Protocol { detail: "scroll delta must be finite" }
+                }
+                let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, x, y)?
+                let dx_delta = std.num.clamp(std.f64.round(dx * WIN_WHEEL_DELTA_PER_UNIT).to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+                let dy_delta = std.num.clamp(std.f64.round(dy * WIN_WHEEL_DELTA_PER_UNIT).to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+                part.push(.Scroll { sx, sy, dx_delta, dy_delta })
+            }
+            .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+                let down = event is .Hold { .. }
+                if key is .Some(name) {
+                    let .Some(stroke) = win_vk_from_key_name(name) else {
+                        fail .Unsupported { detail: "there is no Windows virtual key for '$name'" }
+                    }
+                    part.push(.Key { vk: stroke.vk, extended: stroke.extended, down, persistent: true })
+                } else if button is .Some(name) {
+                    let (sx, sy) = win_frame_to_screen(origin_x, origin_y, width, height, x ?? 0.0, y ?? 0.0)?
+                    part.push(.Button { sx, sy, button: win_button_code(name)?, down, positioned: x.is_some(), persistent: true })
+                }
+            }
+            .Type { text, .. } => {
+                if !text.is_empty() {
+                    part.push(.TypeUtf8 { text: text.clone() })
+                }
+            }
+            .Key { key, mods } => {
+                let chord = win_chord_steps(key, mods)?
+                for s in chord { part.push(s.clone()) }
+            }
+        }
+    }
+    parts.push(WinInputPart { pause_ns, steps: part })
+    parts
+}
+
+priv fn win_chord_steps(key: str, mods: Vec<str>) -> Vec<WinInputStep> fails { WinClientError } {
+    let .Some(stroke) = win_vk_from_key_name(key) else {
+        fail .Unsupported { detail: "there is no Windows virtual key for '$key'" }
+    }
+    let held: Vec<(u16, bool)> = []
+    for name in mods {
+        let m = win_vk_from_mod_name(name)?
+        if !held.contains(m) { held.push(m) }
+    }
+    if stroke.shift && !held.contains((0x10u16, false)) {
+        held.push((0x10u16, false))
+    }
+    let steps: Vec<WinInputStep> = []
+    for (vk, ext) in held {
+        steps.push(.Key { vk, extended: ext, down: true })
+    }
+    steps.push(.Key { vk: stroke.vk, extended: stroke.extended, down: true })
+    steps.push(.Key { vk: stroke.vk, extended: stroke.extended, down: false })
+    held.reverse()
+    for (vk, ext) in held {
+        steps.push(.Key { vk, extended: ext, down: false })
+    }
+    steps
+}
+
+priv fn win_vk_from_mod_name(name: str) -> (u16, bool) fails { WinClientError } {
+    match std.text.ascii_lower_str(name) {
+        "ctrl" | "control" => (0x11u16, false)   // VK_CONTROL
+        "shift" => (0x10u16, false)              // VK_SHIFT
+        "alt" | "option" => (0x12u16, false)     // VK_MENU
+        "super" | "meta" | "win" | "cmd" => (0x5Bu16, true) // VK_LWIN
+        _ => fail .Unsupported { detail: "a modifier is Ctrl, Shift, Alt or Super, not '$name'" }
+    }
+}
+
+/// Maps `skybleed` key names and single ASCII characters to Windows `VK_*` codes.
+priv fn win_vk_from_key_name(name: str) -> Option<WinVkStroke> {
+    if name.len() == 1 {
+        let c = name.byte(0)
+        if c >= 'a' && c <= 'z' { return .Some(WinVkStroke { vk: (c - 'a' + 0x41).to_u16() }) }
+        if c >= 'A' && c <= 'Z' { return .Some(WinVkStroke { vk: c.to_u16(), shift: true }) }
+        if c >= '0' && c <= '9' { return .Some(WinVkStroke { vk: c.to_u16() }) }
+        return match c {
+            ' ' => .Some(WinVkStroke { vk: 0x20 })
+            '-' => .Some(WinVkStroke { vk: 0xBD })
+            '_' => .Some(WinVkStroke { vk: 0xBD, shift: true })
+            '=' => .Some(WinVkStroke { vk: 0xBB })
+            '+' => .Some(WinVkStroke { vk: 0xBB, shift: true })
+            '[' => .Some(WinVkStroke { vk: 0xDB })
+            '{' => .Some(WinVkStroke { vk: 0xDB, shift: true })
+            ']' => .Some(WinVkStroke { vk: 0xDD })
+            '}' => .Some(WinVkStroke { vk: 0xDD, shift: true })
+            '\\' => .Some(WinVkStroke { vk: 0xDC })
+            '|' => .Some(WinVkStroke { vk: 0xDC, shift: true })
+            ';' => .Some(WinVkStroke { vk: 0xBA })
+            ':' => .Some(WinVkStroke { vk: 0xBA, shift: true })
+            '\'' => .Some(WinVkStroke { vk: 0xDE })
+            '"' => .Some(WinVkStroke { vk: 0xDE, shift: true })
+            ',' => .Some(WinVkStroke { vk: 0xBC })
+            '<' => .Some(WinVkStroke { vk: 0xBC, shift: true })
+            '.' => .Some(WinVkStroke { vk: 0xBE })
+            '>' => .Some(WinVkStroke { vk: 0xBE, shift: true })
+            '/' => .Some(WinVkStroke { vk: 0xBF })
+            '?' => .Some(WinVkStroke { vk: 0xBF, shift: true })
+            '`' => .Some(WinVkStroke { vk: 0xC0 })
+            '~' => .Some(WinVkStroke { vk: 0xC0, shift: true })
+            '!' => .Some(WinVkStroke { vk: 0x31, shift: true })
+            '@' => .Some(WinVkStroke { vk: 0x32, shift: true })
+            '#' => .Some(WinVkStroke { vk: 0x33, shift: true })
+            '$' => .Some(WinVkStroke { vk: 0x34, shift: true })
+            '%' => .Some(WinVkStroke { vk: 0x35, shift: true })
+            '^' => .Some(WinVkStroke { vk: 0x36, shift: true })
+            '&' => .Some(WinVkStroke { vk: 0x37, shift: true })
+            '*' => .Some(WinVkStroke { vk: 0x38, shift: true })
+            '(' => .Some(WinVkStroke { vk: 0x39, shift: true })
+            ')' => .Some(WinVkStroke { vk: 0x30, shift: true })
+            _ => .None
+        }
+    }
+    match std.text.ascii_lower_str(name) {
+        "return" | "enter" => .Some(WinVkStroke { vk: 0x0D })
+        "escape" | "esc" => .Some(WinVkStroke { vk: 0x1B })
+        "backspace" => .Some(WinVkStroke { vk: 0x08 })
+        "tab" => .Some(WinVkStroke { vk: 0x09 })
+        "space" => .Some(WinVkStroke { vk: 0x20 })
+        "delete" | "del" => .Some(WinVkStroke { vk: 0x2E, extended: true })
+        "insert" | "ins" => .Some(WinVkStroke { vk: 0x2D, extended: true })
+        "home" => .Some(WinVkStroke { vk: 0x24, extended: true })
+        "end" => .Some(WinVkStroke { vk: 0x23, extended: true })
+        "pageup" | "prior" => .Some(WinVkStroke { vk: 0x21, extended: true })
+        "pagedown" | "next" => .Some(WinVkStroke { vk: 0x22, extended: true })
+        "up" | "arrowup" => .Some(WinVkStroke { vk: 0x26, extended: true })
+        "down" | "arrowdown" => .Some(WinVkStroke { vk: 0x28, extended: true })
+        "left" | "arrowleft" => .Some(WinVkStroke { vk: 0x25, extended: true })
+        "right" | "arrowright" => .Some(WinVkStroke { vk: 0x27, extended: true })
+        "menu" | "apps" => .Some(WinVkStroke { vk: 0x5D, extended: true })
+        "ctrl" | "control" => .Some(WinVkStroke { vk: 0x11 })
+        "shift" => .Some(WinVkStroke { vk: 0x10 })
+        "alt" | "option" => .Some(WinVkStroke { vk: 0x12 })
+        "super" | "meta" | "win" | "cmd" => .Some(WinVkStroke { vk: 0x5B, extended: true })
+        "f1" => .Some(WinVkStroke { vk: 0x70 })
+        "f2" => .Some(WinVkStroke { vk: 0x71 })
+        "f3" => .Some(WinVkStroke { vk: 0x72 })
+        "f4" => .Some(WinVkStroke { vk: 0x73 })
+        "f5" => .Some(WinVkStroke { vk: 0x74 })
+        "f6" => .Some(WinVkStroke { vk: 0x75 })
+        "f7" => .Some(WinVkStroke { vk: 0x76 })
+        "f8" => .Some(WinVkStroke { vk: 0x77 })
+        "f9" => .Some(WinVkStroke { vk: 0x78 })
+        "f10" => .Some(WinVkStroke { vk: 0x79 })
+        "f11" => .Some(WinVkStroke { vk: 0x7A })
+        "f12" => .Some(WinVkStroke { vk: 0x7B })
+        _ => .None
+    }
+}
