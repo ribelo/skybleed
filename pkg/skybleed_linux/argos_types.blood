@@ -1,0 +1,100 @@
+/// Public contract for `ArgosTransport`: direct `agent.sock` + `SCM_RIGHTS` memfd link to `argos`.
+///
+/// `skybleed` never shells out to `argos mcp` and never opens `admin.sock`.
+namespace skybleed
+
+/// Raw RGBA8 frame read from `argos`'s `SCM_RIGHTS` memfd (or test layer).
+@derive(std.Eq, std.Show)
+pub struct RawFrame {
+    pub win_id: u64
+    pub width: u32
+    pub height: u32
+    pub origin_x: i32
+    pub origin_y: i32
+    pub damage_seq: u64
+    /// Tightly packed straight RGBA8 (`width * height * 4` bytes).
+    pub rgba: Vec<u8>
+}
+
+/// Result of `argos` `wait_idle` with ignore-mask rectangles.
+@derive(std.Json, std.Eq, std.Show)
+pub struct IdleStatus {
+    pub win_id: u64
+    pub idle: bool
+    /// `"idle"` or `"timeout"`.
+    pub reason: str
+    pub seq: u64
+    pub ignored_commits: u64 = 0
+}
+
+/// Result of `argos` `damage_rects` since a given `seq`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DamageSince {
+    pub win_id: u64
+    pub seq: u64
+    pub overflowed: bool
+    pub rects: Vec<Rect>
+}
+
+/// Atomic result of applying conditional input with `expect_seq`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum InputApplyOutcome {
+    Applied
+    Stale { expected_seq: u64, actual_seq: u64 }
+    HumanLocked
+}
+
+/// One ordered event sent via `argos` `input_batch`.
+@derive(std.Json, std.Eq, std.Show)
+pub enum BatchInput {
+    Click { x: f64, y: f64, button: str = "left", clicks: u32 = 1, expect_seq: Option<u64> = .None }
+    Down { x: f64, y: f64, button: str = "left", expect_seq: Option<u64> = .None }
+    Up { x: f64, y: f64, button: str = "left", expect_seq: Option<u64> = .None }
+    Move { x: f64, y: f64, expect_seq: Option<u64> = .None }
+    Scroll { x: f64, y: f64, dx: f64, dy: f64, expect_seq: Option<u64> = .None }
+    Type { text: str, redact: bool = false, expect_seq: Option<u64> = .None }
+    Key { key: str, mods: Vec<str> = [], action: Option<str> = .None, expect_seq: Option<u64> = .None }
+}
+
+/// Result of `ArgosTransport.input_batch`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum BatchApplyOutcome {
+    Applied { applied: u64, total: u64, seq: u64 }
+    Stale { applied: u64, total: u64, expected_seq: u64, actual_seq: u64 }
+    HumanLocked
+}
+
+/// Transport errors talking to `argos` `agent.sock`.
+@derive(std.Eq, std.Show)
+pub enum ArgosClientError {
+    Io { detail: str }
+    Protocol { detail: str }
+    Rpc { code: i64, message: str }
+}
+
+/// Metadata for one mapped window reported by `argos` `windows`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ArgosWindowInfo {
+    pub win_id: u64
+    pub app_id: str
+    pub title: str
+    pub width: u32
+    pub height: u32
+    pub focused: bool = true
+}
+
+/// Direct `agent.sock` + memfd wire layer backing `Desktop.Argos`.
+pub service ArgosTransport {
+    fn list_windows() -> Vec<ArgosWindowInfo> fails { ArgosClientError }
+    fn read_frame(win_id: u64, include_popups: bool) -> RawFrame fails { ArgosClientError }
+    fn wait_damage(win_id: u64, since_seq: u64, timeout_ms: u64) -> bool fails { ArgosClientError }
+    fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError }
+    fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince fails { ArgosClientError }
+    fn pointer_click(win_id: u64, x: f64, y: f64, button: str, clicks: u32, expect_seq: u64) -> InputApplyOutcome fails { ArgosClientError }
+    fn pointer_move(win_id: u64, x: f64, y: f64, expect_seq: u64) -> InputApplyOutcome fails { ArgosClientError }
+    fn pointer_scroll(win_id: u64, x: f64, y: f64, dx: f64, dy: f64, expect_seq: u64) -> InputApplyOutcome fails { ArgosClientError }
+    fn type_text(win_id: u64, text: str, redact: bool, expect_seq: u64) -> InputApplyOutcome fails { ArgosClientError }
+    fn send_key(win_id: u64, key: str, mods: Vec<str>, expect_seq: u64) -> InputApplyOutcome fails { ArgosClientError }
+    fn input_batch(win_id: u64, events: Vec<BatchInput>, stop_on_stale: bool) -> BatchApplyOutcome fails { ArgosClientError }
+    fn handoff_request(win_id: u64, reason: str) -> bool fails { ArgosClientError }
+}

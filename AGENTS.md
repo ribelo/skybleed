@@ -25,7 +25,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 - `skybleed` is **god-mode and fast by default** (like `argos`): optimize for speed, accuracy, and capability — NO `RiskTier`/`Commit` stops, NO `gate_id` authorization ceremony, NO `HandoffTrigger` login/payment/2FA classifiers, NO seat-idle nanny waits, and NO `ext-idle-notify`/`evdev` human-policing machinery.
 - Keep strictly two narrow Blood `service` boundaries:
   - `Decider`: typed decision-model interface (`noul`, `choice`, `score`, `box`, `boxes`, `text`, `number`, `date`) matching the Liquid `d1` schema. Local `LiquidAI/d1-2B` runs as a tiny external loopback HTTP sidecar (PyTorch+`transformers` CUDA), keeping the Blood binary 100% pure Blood with zero GPU/Python deps, with optional hosted `d1.3` / `d1.3-ultra` escalation behind `Decider`.
-  - `Desktop`: minimal capability-explicit desktop surface abstraction (`Desktop.Argos` first-class over `agent.sock` + `SCM_RIGHTS` memfd; `Desktop.Niri` via `bwl` Wayland client bindings + `$NIRI_SOCKET`; `Desktop.Replay` for deterministic fault-injection; future `Desktop.Bleed`). Core executor code never names a backend directly.
+  - `Desktop`: minimal capability-explicit desktop surface abstraction (`Desktop.Argos`, `Desktop.Bleed`, `Desktop.Niri`, `Desktop.Hyprland`, `Desktop.Broker` in `pkg/skybleed_linux`; `Desktop.Win` in `pkg/skybleed_win`; `Desktop.MacOS` in `pkg/skybleed_macos`; `Desktop.Replay` for deterministic fault-injection). Core executor code (`pkg/skybleed_core`) never names an OS backend directly and has zero `bwl` or FFI dependencies.
 - Never build heavy OS/DOM workarounds (no AT-SPI2/D-Bus, no custom CDP DOM scrapers).
 
 ### 2. Fast reflex execution, embedded PsychoScript & plan caching
@@ -41,7 +41,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 - Calibrate confidence thresholds empirically from real 1280x800 traces, never guesswork.
 
 ### 4. Hard NO list
-Do not add: internal LLM planners or LLM provider zoos, safety theater (`RiskTier`/`Commit` stops, `gate_id`, login/2FA/payment classifiers, seat-idle nanny waits, `ext-idle-notify`/`evdev` policing), `uinput`/`libei`/portal/X11 mouse hijack or `grim`/`wtype` subprocess wrappers, voice/TTS/audio, Electron/tray/orb overlays (any optional inspector uses Blood's native `pkg/ui` in a cleanly separated target so the headless core binary stays zero-GUI), macOS/Windows abstractions, WebRTC/video streaming, in-binary local inference/GPU deps, AT-SPI2/D-Bus, custom CDP DOM scrapers, RAG/vector memory/YAML workflow DSLs, or regex over model prose.
+Do not add: internal LLM planners or LLM provider zoos, safety theater (`RiskTier`/`Commit` stops, `gate_id`, login/2FA/payment classifiers, seat-idle nanny waits, `ext-idle-notify`/`evdev` policing), `uinput`/`libei`/portal/X11 mouse hijack or `grim`/`wtype`/`hyprctl` subprocess wrappers, voice/TTS/audio, Electron/tray/orb overlays (opt-in `--annotate` Reflex Sight uses thin native click-through OS overlays only, keeping zero GUI toolkit deps), WebRTC/video streaming, in-binary local inference/GPU deps, AT-SPI2/D-Bus, custom CDP DOM scrapers, RAG/vector memory/YAML workflow DSLs, or regex over model prose. Native OS backends (`pkg/skybleed_win`, `pkg/skybleed_macos`) live in cleanly separated workspace packages with thin C/Obj-C FFI shims while `pkg/skybleed_core` stays 100% pure Blood with zero `unsafe` and zero `bwl` dependency.
 
 ## Engineering workflow
 

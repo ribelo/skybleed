@@ -1,0 +1,111 @@
+/// Diagnostics ask only the registry, not for input devices or a screenshot.
+namespace skybleed
+
+@derive(Copy, std.Json)
+priv struct RegistryCheck {
+    connected: bool = false
+    zwlr_screencopy_manager_v1: bool = false
+    zwlr_virtual_pointer_manager_v1: bool = false
+    zwp_virtual_keyboard_manager_v1: bool = false
+}
+
+priv fn check_registry() -> RegistryCheck
+    needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { WlClientError }
+{
+    let display = given_or_env(.None, "WAYLAND_DISPLAY")?
+    let path = if display.starts_with("/") { display } else { std.path.join(given_or_env(.None, "XDG_RUNTIME_DIR")?, display) }
+    let (sock, poller) = connect_polled(path)?
+    defer std.sys.Net.close_quiet(move sock)
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let tx = bwl.WireWriter.new()
+    let rx = bwl.ConnBuf.new()
+    let result = RegistryCheck {}
+    try {
+        bwl.proto.wayland.encode_wl_display_get_registry(mut tx, bwl.WL_DISPLAY_ID, REGISTRY_ID)?
+        bwl.proto.wayland.encode_wl_display_sync(mut tx, bwl.WL_DISPLAY_ID, 3)?
+        send_bytes(sock, tx.bytes, 0)?
+        let deadline = monotonic_ms() + 500
+        while wait_readable(mut poller, deadline)? {
+            let chunk = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(sock, mut chunk, READ_CHUNK)? == 0 { break }
+            rx.push_rx(chunk.view_of(), [])
+            while rx.peek_frame()? is .Some(header) {
+                if header.object_id == 3 {
+                    result.connected = true
+                    return result
+                }
+                if header.object_id == REGISTRY_ID {
+                    let data = rx.rx_bytes_view()
+                    let r = bwl.WireReader.begin(data, 0, 0)?
+                    if bwl.proto.wayland.decode_wl_registry_event(header.opcode, mut r, data, [])? is .Some(.Global { interface, version, .. }) {
+                        match interface {
+                            "zwlr_screencopy_manager_v1" => result.zwlr_screencopy_manager_v1 = true
+                            "zwlr_virtual_pointer_manager_v1" => result.zwlr_virtual_pointer_manager_v1 = version >= 2
+                            "zwp_virtual_keyboard_manager_v1" => result.zwp_virtual_keyboard_manager_v1 = true
+                            _ => ()
+                        }
+                    }
+                }
+                rx.consume_rx(header.size.to_u64(), 0)
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: kind.message() }
+        _ => fail .Protocol { detail: "invalid registry message" }
+    }
+    result
+}
+
+priv fn socket_ready(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    if path.is_empty() { return false }
+    let .Ok(socket) = move (try std.sys.Unix.connect(path)) else { return false }
+    std.sys.Net.close_quiet(move socket)
+    true
+}
+
+priv fn argos_ready() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    for key in ["ARGOS_SOCKET", "ARGOS_AGENT_SOCKET"] {
+        if std.sys.Env.var_non_empty(key) is .Some(path) && socket_ready(path) { return true }
+    }
+    let .Some(runtime) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { return false }
+    let .Ok(entries) = try std.sys.Fs.list("$runtime/argos") else { return false }
+    for entry in entries {
+        if socket_ready("$runtime/argos/${entry.name}/agent.sock") { return true }
+    }
+    false
+}
+
+priv fn doctor(json: bool) -> (str, u8)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, http.Client }
+{
+    let checks: Map<str, bool> = Map.new()
+    for key in ["SKYBLEED_BROKER_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
+        checks.insert(key.clone(), std.sys.Env.var_non_empty(key).is_some())
+    }
+    let niri = socket_ready(std.sys.Env.var_non_empty("NIRI_SOCKET") ?? "")
+    let hyprland = socket_ready(hypr_socket(.None) ?? "")
+    let argos = argos_ready()
+    let bleed = socket_ready(bleed_socket(.None) ?? "")
+    let broker = socket_ready(broker_socket(.None) ?? "")
+    checks.insert("broker", broker)
+    let exit_code: u8 = if broker || hyprland || niri || argos || bleed { 0 } else { EXIT_FAILURE }
+    checks.insert("niri", niri)
+    checks.insert("hyprland", hyprland)
+    checks.insert("argos", argos)
+    checks.insert("bleed", bleed)
+    let registry = check_registry() ?? RegistryCheck {}
+    checks.insert("wayland_registry", registry.connected)
+    checks.insert("zwlr_screencopy_manager_v1", registry.zwlr_screencopy_manager_v1)
+    checks.insert("zwlr_virtual_pointer_manager_v1", registry.zwlr_virtual_pointer_manager_v1)
+    checks.insert("zwp_virtual_keyboard_manager_v1", registry.zwp_virtual_keyboard_manager_v1)
+    checks.insert("liquid:8712", probe(HEALTH).is_some())
+    checks.insert("ollama:11434", probe("$OLLAMA/models").is_some())
+    checks.insert("lm_studio:1234", probe("$LM_STUDIO/models").is_some())
+    if json { return ("${std.json.encode(checks)}\n", exit_code) }
+    let out = ""
+    for (name, ready) in checks.entries() {
+        let status = if ready { "yes" } else { "no " }
+        out.push("$status  $name\n")
+    }
+    (out, exit_code)
+}

@@ -1,0 +1,614 @@
+/// Tests of the desktop over a scripted argos session.
+namespace skybleed
+
+/// A session that answers from a script, and what was asked of it.
+priv struct SessionScript {
+    windows: Vec<ArgosWindowInfo> = [ArgosWindowInfo { win_id: 7, app_id: "ed", title: "Editor", width: 100, height: 100 }]
+    /// Served in order. The last one stays.
+    frames: Vec<RawFrame>
+    /// What became of each batch, in order. After them all input is applied.
+    batches: Vec<BatchApplyOutcome> = []
+    /// Window-local.
+    damage: Vec<Rect> = []
+    damage_seq: u64 = 10
+    overflowed: bool = false
+    idle: bool = true
+    /// How long after the wait for it begins the first damage since a `seq` comes. Without it none does.
+    paints_after_ms: Option<u64> = .None
+    /// The windows are gone for everything but the list.
+    closed: bool = false
+    calls: Vec<str> = []
+}
+
+priv service ArgosSpy {
+    /// The calls since the last time, in order.
+    fn take_calls() -> Vec<str>
+}
+
+priv layer ScriptedArgos(move start: SessionScript): ArgosTransport, ArgosSpy needs { std.sys.Clock } {
+    let held: std.sync.Shared<std.sync.Mutex<SessionScript>> = std.sync.Shared.new_mutex(start)
+
+    fn list_windows() -> Vec<ArgosWindowInfo> { held.with_mutex(|mut s: SessionScript| -> Vec<ArgosWindowInfo> { s.windows.clone() }) }
+    fn read_frame(win_id: u64, include_popups: bool) -> RawFrame fails { ArgosClientError } {
+        held.with_mutex(|mut s: SessionScript| -> RawFrame {
+            s.enter(win_id, "frame $win_id $include_popups")?
+            let frame = s.frames[0].clone()
+            if s.frames.len() > 1 { s.frames.try_remove(0) }
+            frame
+        })
+    }
+    fn wait_damage(win_id: u64, since_seq: u64, timeout_ms: u64) -> bool fails { ArgosClientError } {
+        let comes_after = held.with_mutex(|mut s: SessionScript| -> Option<u64> {
+            s.enter(win_id, "wait $win_id $since_seq $timeout_ms")?
+            if s.paints_after_ms is .Some(ms) && ms <= timeout_ms { s.damage_seq += 3 }
+            s.paints_after_ms
+        })
+        let took_ms = std.num.min(comes_after ?? timeout_ms, timeout_ms)
+        std.sys.Clock.sleep(std.time.Duration { ns: took_ms.to_i64() * 1_000_000 })
+        comes_after is .Some(ms) && ms <= timeout_ms
+    }
+    fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError } {
+        let status = held.with_mutex(|mut s: SessionScript| -> IdleStatus {
+            s.enter(win_id, "idle $win_id $quiet_ms $timeout_ms ${std.json.encode(ignore_rects)}")?
+            IdleStatus { win_id, idle: s.idle, reason: "idle", seq: s.damage_seq, ignored_commits: 3 }
+        })
+        let took_ms = if status.idle { quiet_ms } else { timeout_ms }
+        std.sys.Clock.sleep(std.time.Duration { ns: took_ms.to_i64() * 1_000_000 })
+        status
+    }
+    fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince fails { ArgosClientError } {
+        held.with_mutex(|mut s: SessionScript| -> DamageSince {
+            s.enter(win_id, "damage $win_id $since_seq")?
+            DamageSince { win_id, seq: s.damage_seq, overflowed: s.overflowed, rects: if s.damage_seq > since_seq { s.damage.clone() } else { [] } }
+        })
+    }
+    // [[DesktopArgos]] sends all input as batches.
+    fn pointer_click(win_id: u64, x: f64, y: f64, button: str, clicks: u32, expect_seq: u64) -> InputApplyOutcome { .Applied }
+    fn pointer_move(win_id: u64, x: f64, y: f64, expect_seq: u64) -> InputApplyOutcome { .Applied }
+    fn pointer_scroll(win_id: u64, x: f64, y: f64, dx: f64, dy: f64, expect_seq: u64) -> InputApplyOutcome { .Applied }
+    fn type_text(win_id: u64, text: str, redact: bool, expect_seq: u64) -> InputApplyOutcome { .Applied }
+    fn send_key(win_id: u64, key: str, mods: Vec<str>, expect_seq: u64) -> InputApplyOutcome { .Applied }
+    fn input_batch(win_id: u64, events: Vec<BatchInput>, stop_on_stale: bool) -> BatchApplyOutcome fails { ArgosClientError } {
+        held.with_mutex(|mut s: SessionScript| -> BatchApplyOutcome {
+            s.enter(win_id, "batch $win_id $stop_on_stale ${std.json.encode(events)}")?
+            s.batches.try_remove(0) ?? .Applied { applied: events.len(), total: events.len(), seq: s.damage_seq }
+        })
+    }
+    fn handoff_request(win_id: u64, reason: str) -> bool fails { ArgosClientError } {
+        held.with_mutex(|mut s: SessionScript| -> bool {
+            s.enter(win_id, "handoff $win_id $reason")?
+            true
+        })
+    }
+    fn take_calls() -> Vec<str> { held.with_mutex(|mut s: SessionScript| -> Vec<str> { std.mem.take(mut s.calls) }) }
+}
+
+priv fn SessionScript.enter(mut s: SessionScript, win_id: u64, call: str) fails { ArgosClientError } {
+    s.calls.push(call.clone())
+    if s.closed || !s.windows.any(|w| w.win_id == win_id) {
+        fail .Rpc { code: -32001, message: "window $win_id not found" }
+    }
+}
+
+/// A frame of 100x100 pixels, whose corner lies 4 left and 2 above the root surface.
+priv fn window_frame(seq: u64) -> RawFrame {
+    RawFrame { win_id: 7, width: 100, height: 100, origin_x: -4, origin_y: -2, damage_seq: seq, rgba: Vec.filled<u8>(40_000, 20) }
+}
+
+/// The same with other pixels.
+priv fn repainted(seq: u64, pixels: [(u64, u64)]) -> RawFrame {
+    let frame = window_frame(seq)
+    for (x, y) in pixels { frame.rgba[(y * 100 + x) * 4 + 1] = 250 }
+    frame
+}
+
+/// A click into the middle of the button at (60, 60) to (80, 70) of the frame.
+priv fn press() -> Vec<DesktopEvent> { [.Click { x: 70.0, y: 65.0 }, .Type { text: "a" }] }
+
+priv fn button_guard(ignore: Vec<Rect>) -> InputGuard {
+    .Region { rects: [Rect { x: 60, y: 60, width: 20, height: 10 }], ignore: ignore.clone() }
+}
+
+/// [[press]] as argos gets it: the corner of the frame is at (-4, -2).
+priv fn press_call(seq: u64) -> str {
+    let events: Vec<BatchInput> = [.Click { x: 66.0, y: 63.0, expect_seq: .Some(seq) }, .Type { text: "a" }]
+    "batch 7 true ${std.json.encode(events)}"
+}
+
+priv fn went_stale() -> BatchApplyOutcome { .Stale { applied: 0, total: 2, expected_seq: 10, actual_seq: 11 } }
+
+test "desktop argos: conforms to the contract of Desktop" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        verify_desktop_conformance(win7())?
+        assert Desktop.caps() == DesktopCaps {
+            freshness: .Atomic, capture: .WindowBuffer, damage: .CompositorSeq, seat: .PerTarget, popups: .Composited,
+            max_concurrent_targets: 64,
+        }
+    }
+}
+
+test "desktop argos: windows are targets, and a bare number names one too" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        assert Desktop.targets()? == [TargetInfo { id: win7(), app_id: "ed", title: "Editor", width: 100, height: 100, focused: true }]
+        let frame = Desktop.capture(TargetId { value: "7" }, false)?
+        assert frame == DesktopFrame { token: tok("argos:7:10"), width: 100, height: 100, rgba: window_frame(10).rgba }
+        assert ArgosSpy.take_calls() == ["frame 7 false"]
+        for name in ["win:8", "win:x", "", "win:"] {
+            assert (try Desktop.capture(TargetId { value: name.clone() }, true)) is .Err(.NotFound { .. })
+        }
+        assert Desktop.handoff(win7(), "please log in")?
+        assert ArgosSpy.take_calls() == ["frame 8 true", "handoff 7 please log in"]
+    }
+}
+
+test "desktop argos: tokens of other windows and broken ones are InvalidToken, and nothing is sent" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        for bad in ["", "argos", "argos:8:10", "argos:77:10", "argos:7:", "argos:7:x", "argos:7:10:1", "other:7:10"] {
+            assert (try Desktop.act(win7(), tok(bad), press(), .None)) is .Err(.InvalidToken { .. })
+            assert (try Desktop.settle(win7(), tok(bad), 1, 2, [])) is .Err(.InvalidToken { .. })
+        }
+        assert ArgosSpy.take_calls().is_empty()
+    }
+}
+
+test "desktop argos: points go out window-local, and only the first event tells the seq" {
+    let events: Vec<DesktopEvent> = [
+        .Move { x: 4.0, y: 2.5 }, .Scroll { x: 5.0, y: 3.0, dx: 1.0, dy: -2.0 }, .Key { key: "a", mods: ["Ctrl"] },
+        .Click { x: 0.0, y: 0.0, button: "right", clicks: 2 },
+    ]
+    for (guard, expect_seq, proof) in [
+        (InputGuard.WholeTarget, Option<u64>.Some(10), FreshnessProof.Atomic), (.None, .None, .Unchecked),
+    ] {
+        provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], damage_seq: 12 }), DesktopArgos } {
+            let basis = Desktop.capture(win7(), true)?.token
+            assert Desktop.act(win7(), basis, events, guard)? == .Applied { applied: 4, proof, now: tok("argos:7:12") }
+            let sent: Vec<BatchInput> = [
+                .Move { x: 0.0, y: 0.5, expect_seq }, .Scroll { x: 1.0, y: 1.0, dx: 1.0, dy: -2.0 },
+                .Key { key: "a", mods: ["Ctrl"] }, .Click { x: -4.0, y: -2.0, button: "right", clicks: 2 },
+            ]
+            assert ArgosSpy.take_calls() == ["frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
+        }
+    }
+}
+
+test "desktop argos: a drag goes out as its moves with the button held, and counts as one event" {
+    let drag = DesktopEvent.Drag { x1: 10.0, y1: 20.0, x2: 30.0, y2: 0.0, button: "middle", steps: 4 }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        assert Desktop.act(win7(), basis, [drag.clone(), .Key { key: "a" }], .WholeTarget)? is .Applied { applied: 2, .. }
+        let sent: Vec<BatchInput> = [
+            .Move { x: 6.0, y: 18.0, expect_seq: .Some(10) }, .Down { x: 6.0, y: 18.0, button: "middle" },
+            .Move { x: 11.0, y: 13.0 }, .Move { x: 16.0, y: 8.0 }, .Move { x: 21.0, y: 3.0 }, .Move { x: 26.0, y: -2.0 },
+            .Up { x: 26.0, y: -2.0, button: "middle" }, .Key { key: "a" },
+        ]
+        assert ArgosSpy.take_calls() == ["frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
+    }
+    for (steps, moves) in [(0u32, 1u64), (1, 1), (32, 32), (4_000_000_000, 32)] {
+        provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+            Desktop.act(win7(), tok("argos:7:10"), [.Drag { x1: 0.0, y1: 0.0, x2: 7.0, y2: 9.0, steps }], .None)?
+            let sent = ArgosSpy.take_calls()[1].clone()
+            // One more move goes to the start.
+            assert sent.split("{\"Move\"").len() == moves + 2
+            assert sent.contains(r#"{"Move":{"x":3.0,"y":7.0,"expect_seq":null}},{"Up""#)
+        }
+    }
+    // The drag is 7 inputs, and one that was cut short is not taken for none.
+    for (applied, begun) in [(0u64, 0u64), (1, 1), (2, 2), (8, 2), (9, 3)] {
+        assert events_begun([.Key { key: "a" }, drag.clone(), .Key { key: "b" }], applied) == begun
+    }
+    let cut = BatchApplyOutcome.Stale { applied: 3, total: 7, expected_seq: 10, actual_seq: 11 }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], batches: [cut] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        assert Desktop.act(win7(), basis, [drag], button_guard([]))? is .Stale { applied: 1, .. }
+    }
+}
+
+test "desktop argos: a path goes out move by move with the button held, a frame apart, and counts as one event" {
+    let points: Vec<Pt> = [Pt { x: 10.0, y: 20.0 }, Pt { x: 30.0, y: 0.0 }, Pt { x: 40.5, y: 6.0 }]
+    let from: Vec<BatchInput> = [.Move { x: 6.0, y: 18.0, expect_seq: .Some(10) }, .Down { x: 6.0, y: 18.0, button: "middle" }]
+    let (one, two): (Vec<BatchInput>, Vec<BatchInput>) = ([.Move { x: 26.0, y: -2.0 }], [.Move { x: 36.5, y: 4.0 }])
+    let end: Vec<BatchInput> = [.Up { x: 36.5, y: 4.0, button: "middle" }, .Key { key: "a" }]
+    for (duration_ms, step_ms) in [(0u32, 16u64), (100, 50), (1, 1)] {
+        provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], damage_seq: 12 }), DesktopArgos } {
+            let basis = Desktop.capture(win7(), true)?.token
+            let stroke = DesktopEvent.Path { points: points.clone(), button: "middle", duration_ms }
+            assert Desktop.act(win7(), basis, [stroke, .Key { key: "a" }], button_guard([]))?
+                == .Applied { applied: 2, proof: .Atomic, now: tok("argos:7:12") }
+            assert std.sys.Clock.now() == 2 * step_ms * 1_000_000
+            assert ArgosSpy.take_calls() == [
+                "frame 7 true", "batch 7 true ${std.json.encode(from)}", "batch 7 false ${std.json.encode(one)}",
+                "batch 7 false ${std.json.encode(two)}", "batch 7 false ${std.json.encode(end)}",
+            ]
+        }
+    }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        for short in [points.slice(0, 1), points.slice(0, 0)] {
+            assert (try Desktop.act(win7(), tok("argos:7:10"), [.Path { points: short.clone() }], .None)) is .Err(.Protocol { .. })
+        }
+        assert ArgosSpy.take_calls().is_empty()
+    }
+}
+
+test "desktop argos: a path rebases as other input does, and tells when a human breaks it off" {
+    let stroke = DesktopEvent.Path { points: [Pt { x: 70.0, y: 65.0 }, Pt { x: 5.0, y: 5.0 }, Pt { x: 9.0, y: 9.0 }] }
+    let caret = Rect { x: 10, y: 10, width: 2, height: 16 }
+    let script = SessionScript { frames: [window_frame(10)], batches: [went_stale()], damage: [caret], damage_seq: 11 }
+    provide { std.sys.Clock.Test, ScriptedArgos(script), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        ArgosSpy.take_calls()
+        assert Desktop.act(win7(), basis, [stroke.clone()], button_guard([]))? == .Applied { applied: 1, proof: .Atomic, now: tok("argos:7:11") }
+        let calls = ArgosSpy.take_calls()
+        assert calls.len() == 6 && calls[0].contains("\"expect_seq\":10") && calls[2].contains("\"expect_seq\":11")
+    }
+    let begun = BatchApplyOutcome.Applied { applied: 3, total: 3, seq: 10 }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], batches: [begun, .HumanLocked] }), DesktopArgos } {
+        let events: Vec<DesktopEvent> = [.Key { key: "a" }, stroke.clone(), .Key { key: "b" }]
+        assert Desktop.act(win7(), tok("argos:7:10"), events, .None)? == .Locked { applied: 2, reason: "human control locked" }
+    }
+    // The path is 5 inputs.
+    for (applied, begun) in [(1u64, 1u64), (5, 1), (6, 2)] { assert events_begun([stroke.clone(), .Key { key: "b" }], applied) == begun }
+}
+
+test "desktop argos: points go by the frame they were seen on, also when the corner moved since" {
+    let moved = RawFrame { origin_x: 0, origin_y: 0, ..window_frame(11) }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10), moved, window_frame(12)] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        Desktop.capture(win7(), true)?
+        Desktop.act(win7(), basis, press(), .WholeTarget)?
+        assert ArgosSpy.take_calls()[2] == press_call(10)
+    }
+    // Without popups the frame has another corner than the one argos counts from, so that is looked up first.
+    let bare = RawFrame { origin_x: 0, origin_y: 0, ..window_frame(10) }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [bare, window_frame(10)] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), false)?.token
+        Desktop.act(win7(), basis, [.Move { x: 5.0, y: 6.0 }], .WholeTarget)?
+        let sent: Vec<BatchInput> = [.Move { x: 5.0, y: 6.0, expect_seq: .Some(10) }]
+        assert ArgosSpy.take_calls() == ["frame 7 false", "frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
+    }
+    // A token of another process.
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        Desktop.act(win7(), tok("argos:7:10"), press(), .WholeTarget)?
+        assert ArgosSpy.take_calls() == ["frame 7 true", press_call(10)]
+    }
+}
+
+test "desktop argos: settle speaks in pixels of the frame, and leaves out what is ignored" {
+    provide { std.sys.Clock.Test } {
+        let clock = Rect { x: 10, y: 20, width: 8, height: 4 }
+        let script = SessionScript {
+            frames: [window_frame(10)],
+            damage: [Rect { x: 6, y: 18, width: 8, height: 4 }, Rect { x: 30, y: 40, width: 5, height: 6 }],
+            damage_seq: 14,
+            idle: false,
+            overflowed: true,
+        }
+        provide { std.sys.Clock.Test, ScriptedArgos(script), DesktopArgos } {
+            let since = Desktop.capture(win7(), true)?.token
+            assert Desktop.settle(win7(), since, 50, 500, [clock])? == Settled {
+                quiet: false, token: tok("argos:7:14"), changed_rects: [Rect { x: 34, y: 42, width: 5, height: 6 }],
+                damage_overflow: true, ignored_updates: 3,
+            }
+            let sent: Vec<Rect> = [Rect { x: 6, y: 18, width: 8, height: 4 }]
+            assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 50 500 ${std.json.encode(sent)}", "damage 7 10"]
+            // The largest rectangle there is stays one.
+            let _ = Desktop.settle(win7(), since, 1, 2, [Rect { x: 2147483647, y: -2147483648, width: 4294967295, height: 1 }])?
+        }
+    }
+}
+
+test "desktop argos: settle does not count a caret that blinks as a change" {
+    let caret = Rect { x: 30, y: 40, width: 1, height: 19 }
+    let drawn = Rect { x: 6, y: 18, width: 8, height: 4 }
+    let cases: Vec<(Vec<Rect>, Vec<Rect>)> = [
+        ([caret], []),
+        ([caret, drawn], [Rect { x: 10, y: 20, width: 8, height: 4 }]),
+        ([Rect { width: 10, ..caret }], [Rect { x: 34, y: 42, width: 10, height: 19 }]),
+    ]
+    for (damage, changed_rects) in cases {
+        let script = SessionScript { frames: [window_frame(10)], damage: damage.clone(), damage_seq: 11 }
+        provide { std.sys.Clock.Test, ScriptedArgos(script), DesktopArgos } {
+            let since = Desktop.capture(win7(), true)?.token
+            assert Desktop.settle(win7(), since, 50, 500, [])?
+                == Settled { quiet: true, token: tok("argos:7:11"), changed_rects: changed_rects.clone(), ignored_updates: 3 }
+        }
+    }
+}
+
+test "desktop argos: a window that drew nothing yet gets more time, and then settles as usual" {
+    let drawn: Vec<Rect> = [Rect { x: 6, y: 18, width: 8, height: 4 }]
+    // Calc: quiet for 200 ms, and then its first commit 443 ms after the input.
+    let late = SessionScript { frames: [window_frame(10)], damage: drawn.clone(), paints_after_ms: .Some(243) }
+    provide { std.sys.Clock.Test, ScriptedArgos(late), DesktopArgos } {
+        let since = Desktop.capture(win7(), true)?.token
+        assert Desktop.settle(win7(), since, 200, 2500, [])? == Settled {
+            quiet: true, token: tok("argos:7:13"), changed_rects: [Rect { x: 10, y: 20, width: 8, height: 4 }], ignored_updates: 6,
+        }
+        assert ArgosSpy.take_calls()
+            == ["frame 7 true", "idle 7 200 2500 []", "damage 7 10", "wait 7 10 800", "idle 7 200 2057 []", "damage 7 10"]
+        assert std.sys.Clock.now() == 643_000_000
+    }
+    // The damage comes as the time runs out, which leaves none to see it end.
+    let last = SessionScript { frames: [window_frame(10)], damage: drawn.clone(), paints_after_ms: .Some(300) }
+    provide { std.sys.Clock.Test, ScriptedArgos(last), DesktopArgos } {
+        let since = Desktop.capture(win7(), true)?.token
+        let settled = Desktop.settle(win7(), since, 200, 500, [])?
+        assert !settled.quiet && settled.token == tok("argos:7:13") && settled.changed_rects.len() == 1 && settled.ignored_updates == 3
+        assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 200 500 []", "damage 7 10", "wait 7 10 300", "damage 7 10"]
+    }
+}
+
+test "desktop argos: only a window that is quiet and drew nothing is waited for again" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], paints_after_ms: .Some(801) }), DesktopArgos } {
+        let since = Desktop.capture(win7(), true)?.token
+        assert Desktop.settle(win7(), since, 200, 2500, [])? == Settled { quiet: true, token: since.clone(), changed_rects: [], ignored_updates: 3 }
+        assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 200 2500 []", "damage 7 10", "wait 7 10 800"]
+        assert std.sys.Clock.now() == 1_000_000_000
+    }
+    // It drew, its damage is not known, it never stood still, or there is no time left.
+    let plain = SessionScript { frames: [window_frame(10)], paints_after_ms: .Some(1) }
+    let cases: Vec<(SessionScript, u64)> = [
+        (SessionScript { damage_seq: 11, ..plain.clone() }, 2500), (SessionScript { overflowed: true, ..plain.clone() }, 2500),
+        (SessionScript { idle: false, ..plain.clone() }, 2500), (plain.clone(), 200), (plain.clone(), 100),
+    ]
+    for (script, timeout_ms) in cases {
+        provide { std.sys.Clock.Test, ScriptedArgos(script.clone()), DesktopArgos } {
+            let since = Desktop.capture(win7(), true)?.token
+            Desktop.settle(win7(), since, 200, timeout_ms, [])?
+            assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 200 $timeout_ms []", "damage 7 10"]
+        }
+    }
+}
+
+/// What a guarded press comes to that was stale at first, and what was asked after the first try.
+priv fn pressed_stale(guard: InputGuard, damage: Vec<Rect>, fresh: RawFrame) -> (InputOutcome, Vec<str>) needs { std.sys.Clock } fails { DesktopError } {
+    let script = SessionScript { frames: [window_frame(10), fresh.clone()], batches: [went_stale()], damage: damage.clone(), damage_seq: 11 }
+    provide { ScriptedArgos(script), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        ArgosSpy.take_calls()
+        let outcome = Desktop.act(win7(), basis, press(), guard)?
+        let calls = ArgosSpy.take_calls()
+        assert calls[0] == press_call(10)
+        (outcome, calls.slice(1, calls.len()))
+    }
+}
+
+priv fn pressed() -> InputOutcome { .Applied { applied: 2, proof: .Atomic, now: tok("argos:7:11") } }
+
+test "desktop argos: small damage off the target rebases without a look at the pixels" {
+    provide { std.sys.Clock.Test } {
+        let caret = Rect { x: 10, y: 10, width: 2, height: 16 }
+        assert pressed_stale(button_guard([]), [caret], window_frame(11))? == (pressed(), ["damage 7 10", press_call(11)])
+        // Damage on the target does not count where it is ignored. Its rectangle is at (62, 62) of the frame.
+        let inside = Rect { x: 58, y: 60, width: 2, height: 2 }
+        let ignored = button_guard([Rect { x: 62, y: 62, width: 2, height: 2 }])
+        assert pressed_stale(ignored, [inside], window_frame(11))? == (pressed(), ["damage 7 10", press_call(11)])
+    }
+}
+
+test "desktop argos: damage told too coarsely is compared by the pixels" {
+    provide { std.sys.Clock.Test } {
+        let all: Vec<Rect> = [Rect { x: -4, y: -2, width: 100, height: 100 }]
+        let looked: Vec<str> = ["damage 7 10", "frame 7 true", press_call(11)]
+        assert pressed_stale(button_guard([]), all, window_frame(11))? == (pressed(), looked.clone())
+        assert pressed_stale(button_guard([]), all, repainted(11, [(10, 10)]))? == (pressed(), looked.clone())
+        // The margin around the button begins at (44, 44) and ends before (96, 86).
+        for at in [(43u64, 60u64), (96, 60), (60, 43), (60, 86)] {
+            assert pressed_stale(button_guard([]), all, repainted(11, [at]))? == (pressed(), looked.clone())
+        }
+        let stale = InputOutcome.Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: 100, height: 100 }], now: tok("argos:7:11") }
+        for at in [(70u64, 65u64), (44, 60), (95, 60), (60, 44), (60, 85)] {
+            assert pressed_stale(button_guard([]), all, repainted(11, [at]))? == (stale.clone(), ["damage 7 10", "frame 7 true", "damage 7 10"])
+        }
+        let on_button: Vec<Rect> = [Rect { x: 70, y: 65, width: 1, height: 1 }]
+        assert pressed_stale(button_guard(on_button), all, repainted(11, [(70, 65)]))? == (pressed(), looked)
+
+        // Up to a third may change elsewhere, which is 3333 pixels.
+        let many: Vec<(u64, u64)> = [(i % 100, i / 100) for i in 0u64..3333]
+        assert pressed_stale(button_guard([]), all, repainted(11, many))?.0 == pressed()
+        many.push((33, 33))
+        assert pressed_stale(button_guard([]), all, repainted(11, many))?.0 == stale
+        // Another shape or a frame from before the change tells nothing.
+        assert pressed_stale(button_guard([]), all, RawFrame { origin_x: 0, ..window_frame(11) })?.0 == stale
+        assert pressed_stale(button_guard([]), all, window_frame(10))?.0 == stale
+        // Without rectangles everything is guarded, and a whole target never rebases.
+        assert pressed_stale(.Region { rects: [] }, all, repainted(11, [(1, 1)]))?.0 == stale
+        assert pressed_stale(.WholeTarget, all, window_frame(11))? == (stale, ["damage 7 10"])
+    }
+}
+
+/// All pixels of `r`.
+priv fn pixels_of(r: Rect) -> Vec<(u64, u64)> {
+    [((r.x.to_u32() + i % r.width).to_u64(), (r.y.to_u32() + i / r.width).to_u64()) for i in 0u32..r.width * r.height]
+}
+
+test "desktop argos: a side panel that plays a video is noise, and a change in the target beside it is not" {
+    provide { std.sys.Clock.Test } {
+        let all: Vec<Rect> = [Rect { x: -4, y: -2, width: 100, height: 100 }]
+        // 13% of the frame. Its damage counts from the root surface.
+        let shown = pixels_of(Rect { x: 0, y: 0, width: 13, height: 100 })
+        let told: Vec<Rect> = [Rect { x: -4, y: -2, width: 13, height: 100 }]
+        assert pressed_stale(button_guard([]), told, repainted(11, shown))? == (pressed(), ["damage 7 10", press_call(11)])
+        assert pressed_stale(button_guard([]), all, repainted(11, shown))? == (pressed(), ["damage 7 10", "frame 7 true", press_call(11)])
+        for strict in [InputGuard.WholeTarget, InputGuard.Region { rects: [] }] {
+            assert pressed_stale(strict, told, repainted(11, shown))?.0 is .Stale { applied: 0, .. }
+        }
+        // One more pixel, on the button.
+        shown.push((70, 65))
+        told.push(Rect { x: 66, y: 63, width: 1, height: 1 })
+        for damage in [told, all] {
+            assert pressed_stale(button_guard([]), damage, repainted(11, shown))?.0 is .Stale { applied: 0, .. }
+        }
+    }
+}
+
+test "desktop argos: a caret that blinks in the target is noise, and nothing else there is" {
+    provide { std.sys.Clock.Test } {
+        let all: Vec<Rect> = [Rect { x: -4, y: -2, width: 100, height: 100 }]
+        let rebased: Vec<str> = ["damage 7 10", press_call(11)]
+        let looked: Vec<str> = ["damage 7 10", "frame 7 true", press_call(11)]
+        let cases: Vec<(u32, u32, bool)> = [
+            (1, 19, true), (2, 24, true), (1, 8, true), (4, 16, true),
+            (1, 1, false), (1, 7, false), (3, 11, false), (4, 15, false), (5, 20, false), (10, 19, false), (19, 1, false),
+        ]
+        for (width, height, is_noise) in cases {
+            let shown = Rect { x: 70, y: 55, width, height }
+            let fresh = repainted(11, pixels_of(shown))
+            // Told by the damage, which counts from the root surface, and by the pixels.
+            let told: Vec<Rect> = [Rect { x: 66, y: 53, width, height }]
+            let (by_damage, asked) = pressed_stale(button_guard([]), told, fresh)?
+            let (by_pixels, asked_all) = pressed_stale(button_guard([]), all, fresh)?
+            if is_noise {
+                assert (by_damage, asked) == (pressed(), rebased.clone())
+                assert (by_pixels, asked_all) == (pressed(), looked.clone())
+            } else {
+                assert by_damage is .Stale { applied: 0, .. } && by_pixels is .Stale { applied: 0, .. }
+            }
+            // Where everything is guarded, not even a caret may blink.
+            for strict in [InputGuard.WholeTarget, InputGuard.Region { rects: [] }] {
+                assert pressed_stale(strict, told, fresh)?.0 is .Stale { applied: 0, .. }
+                assert pressed_stale(strict, all, fresh)?.0 is .Stale { applied: 0, .. }
+            }
+        }
+        // A caret does not excuse another change in the target.
+        let more = pixels_of(Rect { x: 70, y: 55, width: 1, height: 19 })
+        more.push((80, 60))
+        assert pressed_stale(button_guard([]), all, repainted(11, more))?.0 is .Stale { applied: 0, .. }
+    }
+}
+
+test "desktop argos: a caret in the target of a small window is no part of the noise it may have" {
+    let before = RawFrame { win_id: 7, width: 32, height: 32, origin_x: 0, origin_y: 0, damage_seq: 10, rgba: Vec.filled<u8>(32 * 32 * 4, 20) }
+    let guarded = GuardedRegion { rects: [Rect { x: 16, y: 4, width: 14, height: 24 }], ignore: [] }
+    // 32 of 1024 pixels, where 341 are noise.
+    let caret = Rect { x: 20, y: 8, width: 2, height: 16 }
+    let most = Rect { x: 0, y: 0, width: 11, height: 31 }
+    let one_more = Rect { x: 11, y: 0, width: 1, height: 1 }
+    let cases: Vec<(Vec<Rect>, bool)> = [
+        ([caret], true), ([most], true), ([caret, most], true),
+        // Too much elsewhere, even where it looks like a caret.
+        ([most, one_more], false), ([caret, most, one_more], false), ([most, Rect { x: 12, ..caret }], false),
+        // Few enough pixels, but in the target and no caret.
+        ([Rect { width: 4, height: 4, ..caret }], false), ([caret, Rect { x: 26, y: 10, width: 1, height: 1 }], false),
+    ]
+    for (damage, is_noise) in cases {
+        let after = RawFrame { damage_seq: 11, ..before.clone() }
+        for r in damage {
+            for (x, y) in pixels_of(r) { after.rgba[(y * 32 + x) * 4 + 1] = 250 }
+        }
+        assert only_noise(before, after, guarded) == is_noise
+        let script = SessionScript { frames: [before.clone()], damage: damage.clone(), damage_seq: 11 }
+        provide { std.sys.Clock.Test, ScriptedArgos(script) } {
+            assert damage_clears(7, 10, 11, place_of(before), guarded)? == (if is_noise { Option<u64>.Some(11) } else { .None })
+            let unguarded = GuardedRegion { rects: [], ignore: [] }
+            assert damage_clears(7, 10, 11, place_of(before), unguarded)? == .None
+        }
+    }
+}
+
+test "desktop argos: input rebases once, and a batch cut short never" {
+    let again = BatchApplyOutcome.Stale { applied: 0, total: 2, expected_seq: 11, actual_seq: 12 }
+    let part = BatchApplyOutcome.Stale { applied: 1, total: 2, expected_seq: 10, actual_seq: 11 }
+    let cases: Vec<(Vec<BatchApplyOutcome>, u64, str, u64)> = [([went_stale(), again], 0, "argos:7:12", 2), ([part], 1, "argos:7:11", 1)]
+    for (batches, applied, now, sent) in cases {
+        let script = SessionScript { frames: [window_frame(10)], batches: batches.clone(), damage_seq: 11 }
+        provide { std.sys.Clock.Test, ScriptedArgos(script), DesktopArgos } {
+            let basis = Desktop.capture(win7(), true)?.token
+            assert Desktop.act(win7(), basis, press(), button_guard([]))? == .Stale { applied, changed: [], now: tok(now) }
+            let calls = ArgosSpy.take_calls()
+            assert [c.clone() for c in calls if c.starts_with("batch")].len() == sent
+        }
+    }
+}
+
+test "desktop argos: a locked window is Locked, and one that closed is TargetLost" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], batches: [.HumanLocked] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        assert Desktop.act(win7(), basis, press(), button_guard([]))? == .Locked { applied: 0, reason: "human control locked" }
+    }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], closed: true }), DesktopArgos } {
+        assert Desktop.act(win7(), tok("argos:7:10"), press(), .None)? is .TargetLost { applied: 0, .. }
+        assert (try Desktop.capture(win7(), true)) is .Err(.NotFound { .. })
+        assert (try Desktop.settle(win7(), tok("argos:7:10"), 1, 2, [])) is .Err(.NotFound { .. })
+        assert (try Desktop.handoff(win7(), "x")) is .Err(.NotFound { .. })
+    }
+}
+
+test "desktop argos: only the last 4 frames of a window are kept to compare with" {
+    for (later, compared) in [(3u64, true), (4, false)] {
+        let frames = [window_frame(10 + i) for i in 0u64..=later]
+        frames.push(window_frame(20))
+        let script = SessionScript { frames, batches: [went_stale()], damage_seq: 20, overflowed: true }
+        provide { std.sys.Clock.Test, ScriptedArgos(script), DesktopArgos } {
+            let basis = Desktop.capture(win7(), true)?.token
+            for _ in 0..later { Desktop.capture(win7(), true)? }
+            ArgosSpy.take_calls()
+            let outcome = Desktop.act(win7(), basis, press(), button_guard([]))?
+            assert outcome is .Applied { .. } == compared && outcome is .Stale { .. } != compared
+            assert ArgosSpy.take_calls().contains("frame 7 true") == compared
+        }
+    }
+}
+
+test "desktop argos: scripts draw and type" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos, NoKey } {
+        let drawn = desktop_eval(DesktopEvalRequest { target: .None, args_json: r#"{"cx":50,"cy":50,"r":20}"#, ..eval_of(CIRCLE) })?
+        assert drawn.value_json == r#"{"n":33,"applied":1}"# && std.sys.Clock.now() == 32 * 16_000_000
+        assert ArgosSpy.take_calls().len() == 1 + 34
+        assert desktop_eval(DesktopEvalRequest { target: .None, ..eval_of(FILL) })?.events_applied == 60
+    }
+}
+
+test "desktop argos: refusals are told apart" {
+    assert desktop_failed(.Rpc { code: -32001, message: "m" }) is .NotFound { .. }
+    assert desktop_failed(.Rpc { code: -32602, message: "m" }) is .Unsupported { .. }
+    assert desktop_failed(.Rpc { code: -32005, message: "m" }) is .Protocol { .. }
+    assert desktop_failed(.Io { detail: "m" }) is .Io { .. } && desktop_failed(.Protocol { detail: "m" }) is .Protocol { .. }
+}
+
+test "M2 Argos dispatches ordered key and button edges in local coordinates" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        let events: Vec<DesktopEvent> = [
+            .Hold { key: .Some("Ctrl") }, .Hold { button: .Some("right"), x: .Some(10.0), y: .Some(20.0) },
+            .Release { button: .Some("right"), x: .Some(11.0), y: .Some(21.0) }, .Release { key: .Some("Ctrl") },
+        ]
+        assert Desktop.act(win7(), basis, events, .None)? is .Applied { applied: 4, .. }
+        let sent: Vec<BatchInput> = [.Key { key: "Ctrl", action: .Some("down") }, .Down { x: 6.0, y: 18.0, button: "right" },
+            .Up { x: 7.0, y: 19.0, button: "right" }, .Key { key: "Ctrl", action: .Some("up") }]
+        assert ArgosSpy.take_calls() == ["frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
+    }
+}
+
+test "speed: Argos key wire format carries action separately from modifiers" {
+    for edge in ["down", "up"] {
+        let encoded = std.json.encode(wire_batch_key("Ctrl", [], .Some(edge.clone()), .Some(8)))
+        assert encoded.contains("\"action\":\"$edge\"") && encoded.contains(r#""mods":[]"#) && encoded.contains(r#""expect_seq":8"#)
+    }
+    assert std.json.encode(wire_batch_key("a", ["Ctrl"], .None, .None)).contains(r#""action":"tap""#)
+}
+
+test "R2 argos partial path releases its button and preceding modifier at the committed position" {
+    let begun = BatchApplyOutcome.Applied { applied: 3, total: 3, seq: 10 }
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], batches: [begun, .HumanLocked] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        let stroke = DesktopEvent.Path { points: [Pt { x: 70.0, y: 65.0 }, Pt { x: 8.0, y: 5.0 }] }
+        assert Desktop.act(win7(), basis, [.Hold { key: .Some("Ctrl") }, stroke], .None)? is .Locked { .. }
+        let calls = ArgosSpy.take_calls()
+        assert calls.len() == 5 && calls[3].contains("Up") && calls[3].contains("66.0") && calls[4].contains("Ctrl") && calls[4].contains("up")
+    }
+}
+
+test "R2 argos bare token and coordinate-free buttons use window center then latest pointer" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos, NoKey } {
+        let basis = Desktop.capture(win7(), true)?.token
+        let r = desktop_look(DesktopLookRequest { target: TargetId { value: "7" }, since_token: .Some(basis.opaque.clone()) })?
+        assert r.unchanged && r.width == 100
+        ArgosSpy.take_calls()
+        let _ = Desktop.act(win7(), basis, [.Hold { button: .Some("left") }], .None)?
+        let _ = Desktop.act(win7(), basis, [.Move { x: 41.0, y: 31.0 }], .None)?
+        let _ = Desktop.act(win7(), basis, [.Release { button: .Some("left") }], .None)?
+        let calls = ArgosSpy.take_calls()
+        assert calls[0].contains("46.0") && calls[0].contains("48.0")
+        assert calls[2].contains("37.0") && calls[2].contains("29.0")
+    }
+}

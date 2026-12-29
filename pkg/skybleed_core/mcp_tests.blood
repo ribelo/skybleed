@@ -1,0 +1,445 @@
+/// Tests of the MCP server: the protocol and the tools over a scripted desktop and model.
+namespace skybleed
+
+priv const MCP_INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+priv const MCP_INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+priv const MCP_LIST: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+
+/// Feeds one line and returns the one line that answers it, or "".
+priv fn mcp_exchange(setup: McpSetup, mut session: mcp.Session, line: str) -> str
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
+{
+    if session.feed(line) is .Some(event) {
+        answer_mcp_event(setup, mut session, move event)
+    }
+    let frames = session.take_outbound()
+    if frames.is_empty() {
+        return ""
+    }
+    assert frames.len() == 1
+    std.text.from_utf8_lossy(frames[0].bytes.view_of())
+}
+
+/// What a session that has shaken hands answers to one tool call.
+priv fn call_tool(setup: McpSetup, name: str, args: str) -> str
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { mcp.Error }
+{
+    let session = mcp_session()?
+    assert mcp_exchange(setup, mut session, MCP_INITIALIZE).contains("\"name\":\"skybleed\"")
+    assert mcp_exchange(setup, mut session, MCP_INITIALIZED) == ""
+    mcp_exchange(setup, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
+}
+
+test "mcp: offers eight tools and no more" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let session = mcp_session()?
+        mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZE)
+        mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZED)
+        let listed = mcp_exchange(McpSetup {}, mut session, MCP_LIST)
+        for name in ["desktop_annotate", "desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_stop", "desktop_handoff", "desktop_replay"] {
+            assert listed.contains("\"name\":\"$name\"")
+        }
+        assert listed.split("\"inputSchema\"").len() == 9 && !listed.contains("declare const desktop")
+        assert listed.contains(TYPES_URI)
+        let index = mcp_exchange(McpSetup {}, mut session, r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
+        assert index.contains(TYPES_URI) && index.contains(TYPES_MIME)
+        let text = mcp_exchange(McpSetup {}, mut session, r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skybleed://types/skybleed.d.ts"}}"#)
+        assert text.contains(std.json.encode(skybleed_dts()))
+    }
+}
+
+test "mcp: targets and handoff" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let listed = call_tool(McpSetup {}, "desktop_targets", "{}")?
+        assert listed.contains(r#""structuredContent":{"caps":{"freshness":"Atomic""#) && listed.contains(r#""id":{"value":"editor"}"#)
+        let handed = call_tool(McpSetup {}, "desktop_handoff", r#"{"target":"editor","reason":"Log in."}"#)?
+        assert handed.contains(r#""handed_off":true"#) && ReplaySpy.snapshot().calls == ["handoff editor Log in."]
+    }
+}
+
+test "mcp: look answers questions of every kind, and returns the frame as an image" {
+    let answers: Vec<NamedAnswer> = [noul("a", 0.9)]
+    let args = r#"{"target":"editor","include_image":true,"model":"ultra","ask":[
+{"name":"a","kind":"noul","instructions":"A?","true_criteria":"yes"},
+{"name":"b","kind":"choice","instructions":"B?","options":[{"name":"x","description":"y"}]},
+{"name":"c","kind":"box","instructions":"C."},{"name":"d","kind":"boxes","instructions":"D.","max":3},{"name":"e","kind":"text","instructions":"E."}]}"#.replace("\n", "")
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([answers]) } {
+        let answer = call_tool(McpSetup {}, "desktop_look", args)?
+        assert answer.contains(r#""token":{"opaque":"f0"}"#) && answer.contains(r#""image_png_base64":null"#)
+        assert answer.contains(r#""type":"image""#) && answer.contains(r#""mimeType":"image/png""#)
+        let asked = ModelSpy.asked()
+        assert asked.len() == 1 && asked[0].model is .Ultra
+        assert [q.question.clone() for q in asked[0].questions] == [
+            Question.Noul { instructions: "A?", true_criteria: .Some("yes") },
+            .Choice { instructions: "B?", options: [ChoiceOption { name: "x", description: "y" }] },
+            .Box { instructions: "C." }, .Boxes { instructions: "D.", max: 3 }, .Text { instructions: "E." },
+        ]
+    }
+}
+
+test "mcp: run takes flat steps, goes by the setup of the server, and writes its journal" {
+    let args = r#"{"target":"editor","return_frame":"always","steps":[{"action":"type","referent":"The field.","text":"Ada"},{"action":"key","key":"Tab"}]}"#
+    let setup = McpSetup { journal: .Some("/j"), model: .Local, escalate: .Some(.Small) }
+    let replies: Vec<Vec<NamedAnswer>> = [[found(0, 0.55)], [found(0, 0.9)]]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
+        let answer = call_tool(setup, "desktop_run", args)?
+        assert answer.contains(r#""status":"Done","completed_steps":2,"total_steps":2"#) && !answer.contains("\"isError\":true")
+        assert answer.contains(r#""last_frame_png_base64":null"#) && answer.contains(r#""type":"image""#)
+        assert [a.model.slug() for a in ModelSpy.asked()] == ["d1-2B", "d1.3"]
+        assert read_journal("/j")?.len() == 8
+    }
+    // A run that stopped is an answer, not an error.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[found(0, 0.55)]]) } {
+        let answer = call_tool(McpSetup {}, "desktop_run", args.replace("\"always\"", "\"never\",\"model\":\"ultra\",\"escalate\":\"none\""))?
+        assert answer.contains(r#""status":"LowConfidence""#) && !answer.contains("\"isError\":true") && !answer.contains(r#""type":"image""#)
+    }
+}
+
+test "mcp: eval runs a script with its args, and one that fails is an answer" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), NoKey } {
+        let args = r#"{"code":"desktop.key(args.keys[0]); return args.n * 2","args":{"n":21,"keys":["a"]},"return_frame":"always"}"#
+        let answer = call_tool(McpSetup { journal: .Some("/j") }, "desktop_eval", args)?
+        assert answer.contains(r#""ok":true,"value_json":"42""#) && answer.contains(r#""events_applied":1"#) && answer.contains(r#""type":"image""#)
+        assert read_journal("/j")?.len() == 2
+        let cut = call_tool(McpSetup {}, "desktop_eval", r#"{"target":"editor","name":"x.ts","code":"while (true) {}","limits":{"max_steps":1000},"return_frame":"never"}"#)?
+        assert cut.contains(r#""ok":false"#) && cut.contains("maxSteps") && !cut.contains("\"isError\":true")
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[boxed("it", 0.55)], [boxed("it", 0.9)]]) } {
+        call_tool(McpSetup { model: .Local, escalate: .Some(.Small) }, "desktop_eval", r#"{"code":"d1.box('A.')"}"#)?
+        assert asked_models() == ["d1-2B", "d1.3"]
+    }
+}
+
+test "mcp: every action has its own parts" {
+    let at = r#""at":{"token":"f0","x":1.5,"y":2.0}"#
+    let cases: Vec<(str, ReflexStep)> = [
+        ("{\"action\":\"click\",\"button\":\"right\",\"clicks\":2,$at}", ReflexStep {
+            action: .Click { button: "right", clicks: 2 }, at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
+        }),
+        (r#"{"action":"double-click","referent":"A."}"#, ReflexStep { action: .DoubleClick {}, referent: "A." }),
+        (r#"{"action":"drag","referent":"A.","to_referent":"B."}"#, ReflexStep { action: .Drag { to_referent: "B." }, referent: "A." }),
+        ("{\"action\":\"drag\",\"to_x\":3,\"to_y\":4.5,\"steps\":20,\"button\":\"right\",$at}", ReflexStep {
+            action: .Drag { to_x: .Some(3.0), to_y: .Some(4.5), button: "right", steps: 20 },
+            at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
+        }),
+        (r#"{"action":"move","referent":"A.","step_id":"s","expect":"x"}"#, ReflexStep {
+            action: .Move, referent: "A.", step_id: "s", expect: .Some("x"),
+        }),
+        (r#"{"action":"scroll","referent":"A.","dy":-15,"repeat":{"until":"x"}}"#, ReflexStep {
+            action: .Scroll { dy: -15.0 }, referent: "A.", repeat: .Some(RepeatSpec { until: "x", max: 8 }),
+        }),
+        (r#"{"action":"type","text":"a","redact":true}"#, ReflexStep { action: .Type { text: "a", redact: true } }),
+        (r#"{"action":"key","key":"a","mods":["Ctrl"],"ignore_rects":[{"x":1,"y":2,"width":3,"height":4}]}"#, ReflexStep {
+            action: .Key { key: "a", mods: ["Ctrl"] }, ignore_rects: [Rect { x: 1, y: 2, width: 3, height: 4 }],
+        }),
+        ("{\"action\":\"path\",\"points\":[{\"x\":1,\"y\":2},{\"x\":3.5,\"y\":4}],\"duration_ms\":90,\"button\":\"right\",$at}", ReflexStep {
+            action: .Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.5, y: 4.0 }], button: "right", duration_ms: 90 },
+            at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
+        }),
+        (r#"{"action":"script","name":"n","code":"1","args":{"a":[1]}}"#, ReflexStep { action: .Script { name: "n", code: "1", args_json: r#"{"a":[1]}"# } }),
+        (r#"{"action":"script","path":"/a.ts"}"#, ReflexStep { action: .Script { path: .Some("/a.ts") } }),
+        (r#"{"action":"wait"}"#, ReflexStep { action: .Wait { timeout_ms: 2500 } }),
+        (r#"{"action":"wait","timeout_ms":800,"repeat":{"until":"x"}}"#, ReflexStep {
+            action: .Wait { timeout_ms: 800 }, repeat: .Some(RepeatSpec { until: "x", max: 8 }),
+        }),
+    ]
+    for (args, step) in cases { assert build_step(decode_args(args)?)? == step }
+    for args in [
+        r#"{"action":"fly"}"#, r#"{"action":"click","text":"x"}"#, r#"{"action":"type","text":"x","key":"a"}"#,
+        r#"{"action":"click","dy":1}"#, r#"{"action":"key","key":"a","button":"left"}"#, r#"{"action":"double-click","clicks":2}"#,
+        r#"{"action":"click","redact":true}"#, r#"{"action":"click","to_referent":"B."}"#, r#"{"action":"move","steps":3}"#,
+        r#"{"action":"drag","clicks":2}"#, r#"{"action":"click","points":[{"x":1,"y":2}]}"#, r#"{"action":"drag","duration_ms":2}"#,
+        r#"{"action":"click","code":"1"}"#, r#"{"action":"path","args":1}"#, r#"{"action":"script","text":"1"}"#,
+        r#"{"action":"click","timeout_ms":5}"#, r#"{"action":"wait","duration_ms":5}"#,
+    ] {
+        assert (try build_step(decode_args(args)?)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "mcp: run takes a wait, whose page did not change, without a model" {
+    let args = r#"{"target":"editor","steps":[{"action":"wait"},{"action":"wait","timeout_ms":800}]}"#
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let answer = call_tool(McpSetup {}, "desktop_run", args)?
+        assert answer.contains(r#""status":"Done","completed_steps":2,"total_steps":2"#) && ModelSpy.asked().is_empty()
+        assert calls_of("settle") == ["settle editor @f0 200 2500 []", "settle editor @f0 200 800 []"]
+    }
+}
+
+test "mcp: the schema of run offers wait and its timeout" {
+    let schema = std.json.Value.parse(RUN_SCHEMA)?.encode()
+    assert schema.contains(r#""script","wait","wait-ready"]"#) && schema.contains(r#""timeout_ms":{"#)
+}
+
+test "mcp: bad arguments and failures are results the client can read" {
+    let run = r#"{"target":"editor","steps":[{"action":"click","referent":"A."}]}"#
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        for (name, args, said) in [
+            ("desktop_run", r#"{"target":"editor"}"#, "steps"),
+            ("desktop_run", r#"{"target":"editor","steps":[]}"#, "no steps"),
+            ("desktop_run", run.replace("click", "fly"), "step 0: unknown action"),
+            ("desktop_run", run.replace("referent", "what"), "what"),
+            ("desktop_run", run, "no reply is scripted"),
+            ("desktop_look", r#"{"target":"nobody"}"#, "nobody"),
+            ("desktop_look", r#"{"target":"editor","model":"huge"}"#, "huge"),
+            ("desktop_look", r#"{"target":"editor","ask":[{"name":"a","kind":"guess","instructions":"x"}]}"#, "unknown kind"),
+            ("desktop_targets", r#"{"x":1}"#, "x"),
+            ("desktop_eval", r#"{"target":"editor"}"#, "code"),
+            ("desktop_eval", r#"{"code":" "}"#, "the script is empty"),
+        ] {
+            let answer = call_tool(McpSetup {}, name, args)?
+            assert answer.contains("\"isError\":true") && answer.contains(said)
+        }
+    }
+}
+
+test "mcp: desktop_look redact_rects masks exactly the same pixels for the model and caller" {
+    let frame = ReplayFrameSpec { token: tok("f0"), width: 3, height: 1, rgba: [10,20,30,255,40,50,60,255,70,80,90,255] }
+    let desktop = ReplayScenario { frames: [frame], ..replay_scene(isolated_caps()) }
+    let args = r#"{"target":"editor","include_image":true,"redact_rects":[{"x":1,"y":0,"width":1,"height":1}],"ask":[{"name":"a","kind":"noul","instructions":"A?"}]}"#
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(desktop), ScriptedModel([[noul("a", 0.9)], [noul("a", 0.9)]]) } {
+        provide { MaskedDesktop([Rect { x: 1, y: 0, width: 1, height: 1 }]) } {
+            let _ = desktop_look(DesktopLookRequest { target: editor(), ask: [named("a", .Noul { instructions: "A?" })] })?
+        }
+        let answer = call_tool(McpSetup {}, "desktop_look", args)?
+        let asked = ModelSpy.asked()
+        assert asked.len() == 2 && asked[0].images.len() == 1 && asked[1].images == asked[0].images
+        let png = asked[0].images[0].bytes
+        assert image.decode(png, image.Caps.default())?.pixels == [10,20,30,255,0,0,0,255,70,80,90,255]
+        let encoded = std.enc.base64_str(png, .Standard)
+        assert answer.contains(r#""type":"image""#) && answer.contains("\"data\":\"$encoded\"")
+    }
+}
+
+priv const CONTROL_RUN: str = r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"desktop_run","_meta":{"progressToken":"steps"},"arguments":{"target":"editor","steps":[{"action":"hold","key":"Ctrl"},{"action":"hold","button":"left"},{"action":"wait-ready","timeout_ms":5000,"quiet_ms":20}]}}}"#
+priv const STOP_RUN: str = r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"desktop_stop","arguments":{}}}"#
+priv const CANCEL_RUN: str = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":17}}"#
+
+test "M2 MCP reader publishes strictly increasing progress before final result" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        std.sys.Stdio.Capture.feed_text("$MCP_INITIALIZE\n$MCP_INITIALIZED\n$CONTROL_RUN\n")
+        let session = mcp_session()?
+        let limit = session.max_message_bytes()
+        let shared = std.sync.Shared.new_mutex(McpConnection { session, writer: mcp.stdio.Runner.new() })
+        defer shared.release_mutex()
+        let control = RunControl.new()
+        defer control.close()
+        let calls = std.sync.Channel.unbounded<mcp.Tool.Call>()
+        defer calls.release()
+        let reader = McpReader { shared: shared.share(), control: control.share(), calls: calls.sink(), limit }
+        defer close_reader(move reader)
+        read_calls(reader)?
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let cache = GroundingCache {}
+        provide { Annotate.Off } { serve_call(mut cache, McpSetup {}, shared, control, call) }
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 5
+        for i in 1..=3 {
+            assert lines[i].contains("notifications/progress") && lines[i].contains("steps")
+            assert lines[i].contains("\"progress\":$i") && lines[i].contains("\"total\":3")
+        }
+        assert lines[4].contains("released_holds") && lines[4].contains("Done")
+    }
+}
+
+/// Deliver a real JSON-RPC stop on a dedicated thread at the first settle,
+/// not at a wall-clock delay that would race the input being tested.
+priv linear struct Interrupt {
+    control: RunControl
+    shared: std.sync.Shared<std.sync.Mutex<McpConnection>>
+    frame: str
+}
+
+priv fn interrupt_at_settle(move packet: Interrupt) {
+    let Interrupt { control, shared, frame } = move packet
+    defer control.close()
+    defer shared.release_mutex()
+    shared.with_mutex { mut c => let _ = accept_line(mut c, control, frame) }
+}
+
+priv layer StopAtSettle(control: RunControl, shared: std.sync.Shared<std.sync.Mutex<McpConnection>>, line: str): Desktop
+    needs { Desktop, std.sys.Threads }
+{
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } { Desktop.capture(target, include_popups)? }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let outcome = Desktop.act(target, basis, events, guard)?
+        if events.len() == 1 && events[0] is .Hold { x: .Some(_), .. } {
+            let _ = shared.with_mutex { mut c => accept_line(mut c, control, line) }
+        }
+        outcome
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        assert timeout_ms <= 10
+        let packet = Interrupt { control: control.share(), shared: shared.share(), frame: line.clone() }
+        match move std.sys.Thread.spawn(move packet, interrupt_at_settle) {
+            .Ok(t) => t.join()
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                interrupt_at_settle(move arg)
+                fail .Io { detail: "thread spawn failed" }
+            }
+        }
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+}
+
+test "M2 notifications/cancelled and desktop_stop interrupt the first settle slice and release LIFO" {
+    for line in [CANCEL_RUN, STOP_RUN] {
+        let control = RunControl.new()
+        defer control.close()
+        let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+        let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+        let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+        assert accept_line(mut conn, control, CONTROL_RUN).is_some()
+        let gen = control.generation()
+        let shared = std.sync.Shared.new_mutex(move conn)
+        defer shared.release_mutex()
+        provide { std.sys.Threads.Live, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey,
+            StopAtSettle(control, shared, line), ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
+            let steps: Vec<ReflexStep> = [ReflexStep { action: .Hold { key: .Some("Ctrl") } }, ReflexStep { action: .Hold { button: .Some("left") } }]
+            if line == CANCEL_RUN { steps.push(ReflexStep { action: .WaitReady { check: .Some("visible?") } }) }
+            else { steps.push(wait_for(5000)) }
+            let stopped = desktop_run(DesktopRunRequest { journal_path: .Some("/cancel"), ..run_of(steps) })?
+            let records = read_journal("/cancel")?
+            assert records[records.len() - 1].event is .RunStopped { status: .Cancelled, .. }
+            assert stopped.status == .Cancelled && stopped.stop_reason == .Some(.Cancelled) && stopped.stopped_at == .Some(2)
+            assert stopped.input_committed == .None && stopped.events_applied == 2 && stopped.decider_calls == 0
+            assert stopped.released_holds == ["left", "Ctrl"] && calls_of("settle").len() == 1
+            let calls = calls_of("act")
+            assert calls.len() == 3 && calls[1].contains("left") && calls[2].contains("Ctrl")
+        }
+        if line == STOP_RUN {
+            let frames = shared.with_mutex { mut c => c.session.take_outbound() }
+            assert std.text.from_utf8_lossy(frames[frames.len() - 1].bytes.view_of()).contains("\"stopped\":true")
+        }
+    }
+}
+
+test "M2 script cancellation survives VM error formatting and releases keys" {
+    let control = RunControl.new()
+    defer control.close()
+    let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+    let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+    let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+    assert accept_line(mut conn, control, CONTROL_RUN).is_some()
+    let gen = control.generation()
+    let shared = std.sync.Shared.new_mutex(move conn)
+    defer shared.release_mutex()
+    provide { std.sys.Threads.Live, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey,
+        StopAtSettle(control, shared, CANCEL_RUN), ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
+        let code = "desktop.hold({key:'Alt'}); desktop.hold({button:'left'}); desktop.settle(); desktop.key('x')"
+        let r = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code })?
+        assert !r.ok && r.stop_reason == .Some(.Cancelled) && r.released_holds == ["left", "Alt"]
+        assert r.events_applied == 2 && r.decider_calls == 0
+    }
+}
+
+test "M2 stopping between path press and first move releases the button before returning" {
+    let control = RunControl.new()
+    defer control.close()
+    let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+    let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+    let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+    assert accept_line(mut conn, control, CONTROL_RUN).is_some()
+    let gen = control.generation()
+    let shared = std.sync.Shared.new_mutex(move conn)
+    defer shared.release_mutex()
+    provide { std.sys.Threads.Live, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey,
+        StopAtSettle(control, shared, CANCEL_RUN), ControlledDesktop(control.state, gen), ControlledDecider(control.state, gen) } {
+        let stroke = ReflexStep { action: .Path { points: [Pt { x: 1.0, y: 1.0 }, Pt { x: 5.0, y: 5.0 }], duration_ms: 5000 } }
+        let r = desktop_run(run_of([stroke]))?
+        assert r.status == .Cancelled && r.stop_reason == .Some(.Cancelled) && r.input_committed == .Partial && r.released_holds == ["left"]
+        let calls = calls_of("act")
+        assert calls.len() == 2 && calls[0].contains("Hold") && calls[1].contains("Release")
+    }
+}
+
+test "speed: consecutive MCP runs share groundings and look reports exact output geometry" {
+    let cache = GroundingCache {}
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 100, 0, 100, 0])), ScriptedModel([[found(0, 0.99)]]) } {
+        let args = r#"{"target":"editor","steps":[{"action":"click","referent":"Save"}]}"#
+        provide { Annotate.Off } { let _ = run_mcp_tool(mut cache, McpSetup {}, "desktop_run", args, { _, _, _ => () }) }
+        provide { Annotate.Off } { let _ = run_mcp_tool(mut cache, McpSetup {}, "desktop_run", args, { _, _, _ => () }) }
+        assert calls_of("act").len() == 2 && ModelSpy.asked().len() == 1
+        let look = call_tool(McpSetup {}, "desktop_look", r#"{"target":"editor","roi":{"x":0,"y":0,"width":12,"height":6},"zoom":2,"max_size":16}"#)?
+        assert look.contains(r#""width":16,"height":8"#)
+    }
+}
+
+test "R2 cancelled queued work neither executes nor replies and releases its generation" {
+    for line in [CONTROL_RUN, r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"desktop_look","arguments":{"target":"editor"}}}"#] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let control = RunControl.new()
+            defer control.close()
+            let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+            let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+            let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+            let _ = conn.session.take_outbound()
+            let .Some(call) = accept_line(mut conn, control, line) else { assert false; return }
+            let _ = accept_line(mut conn, control, CANCEL_RUN)
+            let shared = std.sync.Shared.new_mutex(move conn)
+            defer shared.release_mutex()
+            let cache = GroundingCache {}
+            provide { Annotate.Off } { serve_call(mut cache, McpSetup {}, shared, control, call) }
+            assert shared.with_mutex(|mut c| c.active.is_none() && c.pending.is_empty())
+            assert control.state.with(|a| a.load(.Acquire)) % 4 == 0
+            assert calls_of("capture").is_empty() && calls_of("act").is_empty()
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
+    }
+}
+
+test "R2 oversized line cannot smuggle a suffix into the next call" {
+    provide { std.sys.Stdio.Capture } {
+        let input = line_input(5)?
+        std.sys.Stdio.Capture.feed_text("123456{}\nnext\n")
+        let .Some(bad) = read_line(mut input)? else { assert false; return }
+        assert bad.len() == 0
+        let .Some(good) = read_line(mut input)? else { assert false; return }
+        assert good.to_str()? == "next" && read_line(mut input)?.is_none()
+    }
+}
+
+test "R2 progress queued before a stop cannot flush after its receipt" {
+    provide { std.sys.Stdio.Capture } {
+        let control = RunControl.new()
+        defer control.close()
+        let conn = McpConnection { session: mcp_session()?, writer: mcp.stdio.Runner.new() }
+        let _ = accept_line(mut conn, control, MCP_INITIALIZE)
+        let _ = accept_line(mut conn, control, MCP_INITIALIZED)
+        let .Some(call) = accept_line(mut conn, control, CONTROL_RUN) else { assert false; return }
+        let gen = control.generation()
+        let shared = std.sync.Shared.new_mutex(move conn)
+        defer shared.release_mutex()
+        shared.with_mutex { mut c => let _ = accept_line(mut c, control, STOP_RUN) }
+        publish_progress(shared, control, gen, call.id, 1, 3, "late")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let frames = shared.with_mutex { mut c => c.session.take_outbound() }
+        assert frames.len() == 2
+    }
+}
+
+test "sight: active MCP desktop_annotate records marks, grid and TTL, rejects bounds and clears" {
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), MissingKeyModel, Annotate.Live("wayland", state, wake) } {
+        let args = r#"{"target":"editor","marks":[{"x":9,"y":7,"kind":"Crosshair"}],"grid_step":100,"ttl_ms":350}"#
+        let response = call_tool(McpSetup {}, "desktop_annotate", args)?
+        assert response.contains(r#""active_marks":2"#) && response.contains("wayland")
+        let got = sight_snapshot(state)
+        assert got.target == editor() && got.marks.len() == 2
+        assert got.marks[0].mark == AnnotateMark { x: 9, y: 7, kind: .Crosshair, ttl_ms: 350 }
+        assert got.marks[1].mark == AnnotateMark { x: 0, y: 0, kind: .Grid, step: 100, ttl_ms: 350 }
+        for bad in [r#"{"grid_step":7}"#, r#"{"grid_step":8,"ttl_ms":0}"#, r#"{"grid_step":8,"ttl_ms":86400001}"#, r#"{"marks":[{"x":0,"y":0,"w":-1}]}"#] {
+            assert call_tool(McpSetup {}, "desktop_annotate", bad)?.contains(r#""isError":true"#)
+            assert sight_snapshot(state).marks.len() == 2
+        }
+        assert call_tool(McpSetup {}, "desktop_annotate", r#"{"clear":true}"#)?.contains(r#""active_marks":0"#)
+        assert sight_snapshot(state).marks.is_empty()
+    }
+}

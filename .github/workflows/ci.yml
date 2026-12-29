@@ -51,13 +51,15 @@ jobs:
         run: nix develop --accept-flake-config -c blood check
 
       - name: Test
-        run: nix develop --accept-flake-config -c blood test
+        run: BLOOD_NO_VERDICT_CACHE=1 nix develop --accept-flake-config -c blood test
 
       - name: Memory-scrubbed native tests
         run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
 
       - name: Lint
-        run: nix develop --accept-flake-config -c blood lint
+        run: |
+          nix develop --accept-flake-config -c blood lint skybleed_core
+          nix develop --accept-flake-config -c blood lint skybleed_linux
 
       - name: Release build smoke check
         run: |

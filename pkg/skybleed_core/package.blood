@@ -1,0 +1,16 @@
+/// skybleed core: platform-agnostic executor, PsychoScript host, Decider, MCP and CLI.
+Package {
+    name: "skybleed_core"
+    src: "."
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "psychoscript", source: .Path { path: "../../vendor/psychoscript" }, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

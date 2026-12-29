@@ -1,0 +1,165 @@
+/// Tests of the scripted desktop.
+namespace skybleed
+
+/// An isolated window manager of the agent's own.
+pub fn isolated_caps() -> DesktopCaps {
+    DesktopCaps {
+        freshness: .Atomic,
+        capture: .WindowBuffer,
+        damage: .CompositorSeq,
+        seat: .PerTarget,
+        popups: .Composited,
+        max_concurrent_targets: 8,
+    }
+}
+
+/// A physical session shared with a human.
+pub fn physical_caps() -> DesktopCaps {
+    DesktopCaps {
+        freshness: .Checked,
+        capture: .OutputCrop,
+        damage: .FrameDamage,
+        seat: .SharedPhysical,
+        popups: .Margin { px: 32 },
+        max_concurrent_targets: 1,
+    }
+}
+
+pub fn tok(opaque: str) -> FrameToken { FrameToken { opaque: opaque.clone() } }
+
+pub fn editor() -> TargetId { TargetId { value: "editor" } }
+
+/// One target of 32x16 pixels, two frames and no faults.
+pub fn replay_scene(caps: DesktopCaps) -> ReplayScenario {
+    ReplayScenario {
+        caps,
+        targets: [TargetInfo { id: editor(), app_id: "ed", title: "Editor", width: 32, height: 16, focused: true }],
+        frames: [
+            ReplayFrameSpec { token: tok("f1"), width: 32, height: 16, shade: 7 },
+            ReplayFrameSpec { token: tok("f2"), width: 1, height: 1, rgba: [1, 2, 3, 4] },
+        ],
+    }
+}
+
+priv fn two_events() -> Vec<DesktopEvent> { [.Click { x: 4.0, y: 5.0 }, .Key { key: "a", mods: ["Ctrl"] }] }
+
+test "DesktopReplay: caps, targets and handoff answer as scripted" {
+    provide { DesktopReplay(ReplayScenario { handoff_ok: false, ..replay_scene(physical_caps()) }) } {
+        assert Desktop.caps() == physical_caps()
+        assert Desktop.targets()? == replay_scene(physical_caps()).targets
+        assert !Desktop.handoff(editor(), "please log in")?
+        assert ReplaySpy.snapshot().calls == ["handoff editor please log in"]
+    }
+    provide { DesktopReplay(replay_scene(isolated_caps())) } { assert Desktop.handoff(editor(), "x")? }
+}
+
+test "DesktopReplay: frames come in order and the last one stays" {
+    provide { DesktopReplay(replay_scene(isolated_caps())) } {
+        let first = Desktop.capture(editor(), true)?
+        assert (first.token, first.width, first.height) == (tok("f1"), 32, 16)
+        assert first.rgba == Vec.filled<u8>(32 * 16 * 4, 7)
+        for _ in 0..2 {
+            assert Desktop.capture(editor(), false)? == DesktopFrame { token: tok("f2"), width: 1, height: 1, rgba: [1, 2, 3, 4] }
+        }
+        assert ReplaySpy.snapshot().calls == ["capture editor true", "capture editor false", "capture editor false"]
+    }
+    provide { DesktopReplay(ReplayScenario { frames: [], ..replay_scene(isolated_caps()) }) } {
+        assert (try Desktop.capture(editor(), true)) is .Err(.Protocol { .. })
+    }
+}
+
+test "DesktopReplay: an unknown target is NotFound and an empty token InvalidToken, and neither is logged" {
+    provide { DesktopReplay(replay_scene(isolated_caps())) } {
+        let nobody = TargetId { value: "nobody" }
+        assert (try Desktop.capture(nobody, true)) is .Err(.NotFound { .. })
+        assert (try Desktop.settle(nobody, tok("f1"), 1, 2, [])) is .Err(.NotFound { .. })
+        assert (try Desktop.act(nobody, tok("f1"), [], .None)) is .Err(.NotFound { .. })
+        assert (try Desktop.handoff(nobody, "x")) is .Err(.NotFound { .. })
+        assert (try Desktop.settle(editor(), tok(""), 1, 2, [])) is .Err(.InvalidToken { .. })
+        assert (try Desktop.act(editor(), tok(""), [], .None)) is .Err(.InvalidToken { .. })
+        assert ReplaySpy.snapshot().calls.is_empty()
+    }
+}
+
+test "DesktopReplay: settles come as scripted, and then are quiet on the latest token" {
+    let area = Rect { x: 1, y: 2, width: 3, height: 4 }
+    let ignored: Vec<Rect> = [area]
+    let busy = SettleScript { quiet: false, token: tok("s1"), changed_rects: [area], damage_overflow: true, ignored_updates: 5 }
+    provide { DesktopReplay(ReplayScenario { settles: [busy], ..replay_scene(isolated_caps()) }) } {
+        assert Desktop.settle(editor(), tok("f1"), 50, 500, ignored)?
+            == Settled { quiet: false, token: tok("s1"), changed_rects: [area], damage_overflow: true, ignored_updates: 5 }
+        assert Desktop.settle(editor(), tok("s1"), 50, 500, [])? == Settled { quiet: true, token: tok("s1"), changed_rects: [] }
+        let frame = Desktop.capture(editor(), true)?
+        assert Desktop.settle(editor(), frame.token, 50, 500, [])?.token == frame.token
+        assert ReplaySpy.snapshot().calls[0] == "settle editor @f1 50 500 ${std.json.encode(ignored)}"
+    }
+}
+
+test "DesktopReplay: unscripted input applies on a new token every time" {
+    provide { DesktopReplay(replay_scene(physical_caps())) } {
+        let one = Desktop.act(editor(), tok("f1"), two_events(), .WholeTarget)?
+        assert one == .Applied { applied: 2, proof: .Checked { gap_us: 12_000 }, now: tok("replay-1") }
+        assert Desktop.settle(editor(), tok("f1"), 1, 2, [])?.token == tok("replay-1")
+        let two = Desktop.act(editor(), tok("replay-1"), [], .None)?
+        assert two == .Applied { applied: 0, proof: .Unchecked, now: tok("replay-2") }
+        let events = std.json.encode(two_events())
+        assert ReplaySpy.snapshot().calls[0] == "act editor @f1 $events ${std.json.encode(InputGuard.WholeTarget)}"
+    }
+}
+
+test "DesktopReplay: the proof follows the guard and the freshness of the caps" {
+    let guarded = InputGuard.Region { rects: [] }
+    let cases: Vec<(DesktopCaps, InputGuard, FreshnessProof)> = [
+        (isolated_caps(), .None, .Unchecked),
+        (physical_caps(), .None, .Unchecked),
+        (isolated_caps(), guarded.clone(), .Atomic),
+        (isolated_caps(), .WholeTarget, .Atomic),
+        (physical_caps(), guarded, .Checked { gap_us: 77 }),
+        (physical_caps(), .WholeTarget, .Checked { gap_us: 77 }),
+    ]
+    for (caps, guard, proof) in cases {
+        let faults: Vec<ActFault> = [.Apply { next_token: tok("n"), checked_gap_us: 77 }]
+        provide { DesktopReplay(ReplayScenario { act_faults: faults, ..replay_scene(caps) }) } {
+            assert Desktop.act(editor(), tok("f1"), two_events(), guard)? == .Applied { applied: 2, proof, now: tok("n") }
+        }
+    }
+}
+
+test "DesktopReplay: noise rebases or is Stale by the guard" {
+    let noise = Rect { x: 10, y: 10, width: 2, height: 4 }
+    let around = Rect { x: 8, y: 8, width: 8, height: 8 }
+    let part = Rect { x: 10, y: 10, width: 1, height: 4 }
+    let beside = Rect { x: 12, y: 10, width: 9, height: 9 }
+    let cases: Vec<(InputGuard, bool)> = [
+        (.None, true),
+        (.WholeTarget, false),
+        (.Region { rects: [beside] }, true),
+        (.Region { rects: [beside, part] }, false),
+        (.Region { rects: [around], ignore: [beside, around] }, true),
+        // Ignoring only a part of it is not enough.
+        (.Region { rects: [around], ignore: [part] }, false),
+        (.Region { rects: [], ignore: [around] }, true),
+        (.Region { rects: [] }, false),
+    ]
+    for (guard, applies) in cases {
+        let faults: Vec<ActFault> = [.RegionNoise { noise_rect: noise, next_token: tok("n") }]
+        provide { DesktopReplay(ReplayScenario { act_faults: faults, ..replay_scene(isolated_caps()) }) } {
+            let outcome = Desktop.act(editor(), tok("f1"), two_events(), guard)?
+            if applies {
+                assert outcome is .Applied { applied: 2, .. }
+            } else {
+                assert outcome == .Stale { applied: 0, changed: [noise], now: tok("n") }
+            }
+            assert Desktop.settle(editor(), tok("f1"), 1, 2, [])?.token == tok("n")
+        }
+    }
+}
+
+test "DesktopReplay: a path is one event" {
+    provide { DesktopReplay(replay_scene(isolated_caps())) } {
+        let stroke: Vec<DesktopEvent> = [.Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.5 }], duration_ms: 40 }]
+        assert Desktop.act(editor(), tok("f1"), stroke, .None)? is .Applied { applied: 1, .. }
+        assert ReplaySpy.snapshot().calls
+            == [r#"act editor @f1 [{"Path":{"points":[{"x":1.0,"y":2.0},{"x":3.0,"y":4.5}],"button":"left","duration_ms":40}}] "None""#]
+    }
+}

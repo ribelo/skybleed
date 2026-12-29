@@ -1,0 +1,433 @@
+/// Tests of the command line.
+namespace skybleed
+
+priv fn argos_at(socket: str) -> BackendChoice { .Argos { socket: socket.clone() } }
+
+priv fn this_niri() -> BackendChoice { .Niri { niri_socket: .None, wayland_display: .None } }
+
+/// `words` and then `more`.
+priv fn args_of(words: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let args = words.clone()
+    for arg in more { args.push(arg.clone()) }
+    args
+}
+
+test "cli: the backend is the one named, or argos with a socket, or else niri" {
+    let cases: Vec<(Vec<str>, BackendChoice)> = [
+        (["--broker", "/seat"], .Broker { socket: .Some("/seat") }),
+        ([], this_niri()),
+        (["--backend", "niri"], this_niri()),
+        (["--backend", "hyprland"], .Hyprland { socket: .None, wayland_display: .None }),
+        (["--hyprland-socket=/h", "--wayland-display=w"], .Hyprland { socket: .Some("/h"), wayland_display: .Some("w") }),
+        (["--backend", "bleed"], .Bleed { socket: .None }),
+        (["--bleed-socket=/b"], .Bleed { socket: .Some("/b") }),
+        (["--niri-socket", "/n", "--wayland-display=wayland-7"], .Niri { niri_socket: .Some("/n"), wayland_display: .Some("wayland-7") }),
+        (["--socket", "/s"], argos_at("/s")),
+        (["--backend=argos", "--socket", "/s"], argos_at("/s")),
+    ]
+    let commands: Vec<Vec<str>> = [
+        ["targets"], ["look"], ["run", "press a"], ["do", "g"], ["eval", "--code", "1"], ["handoff", "--reason", "r"],
+        ["conformance"], ["mcp"], ["grid"],
+    ]
+    for (options, backend) in cases {
+        for command in commands {
+            let args = args_of(command, options)
+            if command == ["grid"] && backend is .Broker { .. } {
+                assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. })
+                args = args_of(args, ["--out", "/grid.png"])
+            }
+            let got: Option<BackendChoice> = match parse_cli_args(args)? {
+                .Grid { backend, .. } | .Serve { backend, .. } | .Replay { backend, .. } | .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
+                | .Handoff { backend, .. } | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
+                .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } | .Journal { .. } | .Types => .None
+            }
+            assert got == .Some(backend.clone())
+        }
+    }
+    let wrong: Vec<Vec<str>> = [
+        ["--backend", "sway"], ["--backend", "argos"], ["--backend", "niri", "--socket", "/s"], ["--socket", "/s", "--niri-socket", "/n"],
+        ["--backend", "bleed", "--socket", "/s"], ["--backend=niri", "--bleed-socket=/b"], ["--bleed-socket="],
+        ["--socket", ""], ["--niri-socket", ""], ["--wayland-display"],
+    ]
+    for options in wrong {
+        assert (try parse_cli_args(args_of(["targets"], options))) is .Err(.InvalidInput { .. })
+    }
+    assert (try parse_cli_args(["journal", "--path", "/j", "--backend", "niri"])) is .Err(.InvalidInput { .. })
+}
+
+test "cli: --local is the model on this computer, at the sidecar or where told" {
+    let commands: Vec<Vec<str>> = [["look"], ["run", "press a"], ["do", "g"], ["eval", "--code", "1"], ["mcp"]]
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--local"], "http://127.0.0.1:8712/decisions/v1/systemone"),
+        (["--local-endpoint", "http://localhost:1/", "--local"], "http://localhost:1/"),
+    ]
+    for command in commands {
+        for (options, endpoint) in cases {
+            let (access, model): (ModelAccess, ModelTier) = match parse_cli_args(args_of(command, options))? {
+                .Look { access, model, .. } | .Run { access, model, .. } | .Do { access, model, .. } | .Eval { access, model, .. } => {
+                    (access.clone(), model)
+                }
+                .Mcp { access, setup, .. } => (access.clone(), setup.model)
+                _ => (ModelAccess {}, .Small)
+            }
+            assert model is .Local && access == ModelAccess { local_endpoint: .Some(endpoint.clone()) }
+        }
+    }
+    let wrong: Vec<Vec<str>> = [["look", "--local", "--model", "ultra"], ["look", "--local=yes"], ["targets", "--local"]]
+    for args in wrong {
+        assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: targets, handoff, conformance and journal" {
+    assert parse_cli_args(["targets", "--socket", "/s"])? == .Targets { backend: argos_at("/s") }
+    assert parse_cli_args(["handoff", "--socket", "/s", "--target", "win:7", "--reason", "Log in."])? == .Handoff {
+        backend: argos_at("/s"), target: .Some(win7()), reason: "Log in.",
+    }
+    assert parse_cli_args(["conformance", "--socket=/s", "--target=win:7"])? == .Conformance { backend: argos_at("/s"), target: .Some(win7()) }
+    assert parse_cli_args(["journal", "--path", "/j"])? == .Journal { path: "/j" }
+}
+
+test "cli: look, run and mcp have defaults, and take the models" {
+    let access = ModelAccess { endpoint: "https://e", local_endpoint: .Some("http://localhost:1/") }
+    let models = ["--endpoint", "https://e", "--local-endpoint", "http://localhost:1/", "--model", "local"]
+    let look: Vec<str> = ["look", "--socket", "/s", "--target", "win:7"]
+    assert parse_cli_args(look)? == .Look {
+        backend: argos_at("/s"), access: ModelAccess {}, target: .Some(win7()), image: false, ask_json: .None, model: .Small,
+    }
+    for arg in ["--image", "--ask-json", "/a"] { look.push(arg.clone()) }
+    for arg in models { look.push(arg.clone()) }
+    assert parse_cli_args(look)? == .Look {
+        backend: argos_at("/s"), access: access.clone(), target: .Some(win7()), image: true, ask_json: .Some("/a"), model: .Local,
+    }
+    let run: Vec<str> = ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b"]
+    assert parse_cli_args(run)? == .Run {
+        backend: argos_at("/s"), access: ModelAccess {}, target: .Some(win7()), steps: .File { path: "/b" }, journal: .None, model: .Small,
+        escalate: .Some(.Ultra), return_frame: .OnStop,
+    }
+    for arg in ["--journal", "/j", "--escalate", "none", "--return-frame", "always"] { run.push(arg.clone()) }
+    for arg in models { run.push(arg.clone()) }
+    assert parse_cli_args(run)? == .Run {
+        backend: argos_at("/s"), access: access.clone(), target: .Some(win7()), steps: .File { path: "/b" }, journal: .Some("/j"), model: .Local,
+        escalate: .None, return_frame: .Always,
+    }
+    let serve: Vec<str> = ["mcp", "--socket", "/s"]
+    assert parse_cli_args(serve)? == .Mcp { backend: argos_at("/s"), access: ModelAccess {}, setup: McpSetup {} }
+    for arg in ["--journal", "/j", "--escalate", "small"] { serve.push(arg.clone()) }
+    for arg in models { serve.push(arg.clone()) }
+    assert parse_cli_args(serve)? == .Mcp {
+        backend: argos_at("/s"), access, setup: McpSetup { journal: .Some("/j"), model: .Local, escalate: .Some(.Small) },
+    }
+}
+
+test "cli: run takes plain steps, do takes a goal, and neither needs a target" {
+    assert parse_cli_args(["run", "--socket", "/s", "click One way", "--model", "ultra", "press Enter"])? == .Run {
+        backend: argos_at("/s"), access: ModelAccess {}, target: .None, steps: .Given { steps: [click_on("One way"), press_key("Return")] },
+        journal: .None, model: .Ultra, escalate: .Some(.Ultra), return_frame: .OnStop,
+    }
+    assert parse_cli_args(["do", "--socket", "/s", "Find a flight"])? == .Do {
+        backend: argos_at("/s"), access: ModelAccess {}, target: .None, goal: "Find a flight", budget: ReflexBudget {}, journal: .None,
+        model: .Ultra, escalate: .Some(.Ultra), return_frame: .OnStop,
+    }
+    let named: Vec<(Vec<str>, ModelTier)> = [(["--model", "small"], .Small), (["--model=ultra"], .Ultra), (["--local"], .Local)]
+    for (options, wanted) in named {
+        let asked: Option<ModelTier> = if parse_cli_args(args_of(["do", "g"], options))? is .Do { model, .. } { .Some(model) } else { .None }
+        assert asked == .Some(wanted)
+    }
+    let all = [
+        "do", "--socket", "/s", "--target", "win:7", "--max-steps", "20", "--journal", "/j", "--model", "local", "--escalate", "none",
+        "--return-frame", "never", "--endpoint", "https://e", "--local-endpoint", "http://localhost:1/", "g",
+    ]
+    assert parse_cli_args(all)? == .Do {
+        backend: argos_at("/s"), access: ModelAccess { endpoint: "https://e", local_endpoint: .Some("http://localhost:1/") },
+        target: .Some(win7()), goal: "g", budget: ReflexBudget { max_steps: 20, max_decider_calls: 42, max_wall_ms: 75_000 },
+        journal: .Some("/j"), model: .Local, escalate: .None, return_frame: .Never,
+    }
+    let more = parse_cli_args(["run", "--socket", "/s", "--max-steps", "25", "click One way"])?
+    assert more is .Run { budget: ReflexBudget { max_steps: 25, max_decider_calls: 52, max_wall_ms: 93_750, max_stale_retries: 2 }, .. }
+    assert parse_cli_args(["run", "--socket", "/s", "click One way"])? is .Run { budget: ReflexBudget { max_steps: 12, max_decider_calls: 24, .. }, .. }
+    assert cli_usage().contains("run [SESSION] [--annotate] [--target ID] [--max-steps N]")
+    // Fewer steps leave the rest of the budget as it is.
+    assert sprint_budget("3")? == ReflexBudget { max_steps: 3 }
+    assert parse_cli_args(["conformance", "--socket", "/s"])? == .Conformance { backend: argos_at("/s"), target: .None }
+    assert parse_cli_args(["look", "--socket", "/s"])? is .Look { target: .None, .. }
+    assert parse_cli_args(["handoff", "--socket", "/s", "--reason", "r"])? == .Handoff { backend: argos_at("/s"), target: .None, reason: "r" }
+}
+
+test "cli: eval takes a script from a file or as it is, and types takes nothing" {
+    assert parse_cli_args(["eval", "--socket", "/s", "--code", "return 1"])? == .Eval {
+        backend: argos_at("/s"), access: ModelAccess {}, target: .None, script: .Given { code: "return 1" }, args_json: "{}", journal: .None,
+        model: .Small, escalate: .Some(.Ultra), return_frame: .OnStop,
+    }
+    let all = [
+        "eval", "--backend", "argos", "--socket", "/s", "--target", "win:7", "--file", "/a.ts", "--args", "[1]", "--journal", "/j", "--local",
+        "--escalate", "none", "--return-frame", "always", "--endpoint", "https://e", "--local-endpoint", "http://localhost:1/",
+    ]
+    assert parse_cli_args(all)? == .Eval {
+        backend: argos_at("/s"), access: ModelAccess { endpoint: "https://e", local_endpoint: .Some("http://localhost:1/") },
+        target: .Some(win7()), script: .File { path: "/a.ts" }, args_json: "[1]", journal: .Some("/j"), model: .Local, escalate: .None,
+        return_frame: .Always,
+    }
+    assert parse_cli_args(["types"])? is .Types
+    let wrong: Vec<Vec<str>> = [
+        ["eval"], ["eval", "--code", ""], ["eval", "--file", "/a", "--code", "1"], ["eval", "--code", "1", "--args", "{"], ["eval", "/a.ts"],
+        ["types", "--socket", "/s"], ["types", "x"], ["run", "--code", "1", "press a"],
+    ]
+    for args in wrong { assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. }) }
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.ts", "return 2")?
+        assert load_script(.File { path: "/a.ts" })? == ("/a.ts", "return 2") && load_script(.Given { code: "1" })? == ("<eval>", "1")
+        assert (try load_script(.File { path: "/none" })) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "pick_target: the one given, or the one with the focus, or the first, or none" {
+    let window = replay_scene(isolated_caps()).targets[0].clone()
+    let a = TargetInfo { id: TargetId { value: "a" }, focused: false, ..window.clone() }
+    let b = TargetInfo { id: TargetId { value: "b" }, focused: false, ..window.clone() }
+    let cases: Vec<(Vec<TargetInfo>, str)> = [([a.clone(), window.clone(), b.clone()], "editor"), ([a.clone(), b.clone()], "a")]
+    for (targets, picked) in cases {
+        provide { DesktopReplay(ReplayScenario { targets: targets.clone(), ..replay_scene(isolated_caps()) }) } {
+            assert pick_target(.None)?.value == picked && pick_target(.Some(win7()))? == win7()
+        }
+    }
+    provide { DesktopReplay(ReplayScenario { targets: [], ..replay_scene(isolated_caps()) }) } {
+        assert (try pick_target(.None)) is .Err(.Desktop { err: .NotFound { .. } })
+    }
+}
+
+priv fn scroll_by(dx: f64, dy: f64) -> ReflexStep { ReflexStep { action: .Scroll { dx, dy } } }
+
+priv fn chord(key: str, mods: Vec<str>) -> ReflexStep { ReflexStep { action: .Key { key: key.clone(), mods: mods.clone() } } }
+
+priv fn drag_from(referent: str, to_referent: str) -> ReflexStep {
+    ReflexStep { referent: referent.clone(), action: .Drag { to_referent: to_referent.clone() } }
+}
+
+priv fn now_at(x: f64, y: f64) -> Option<DirectPoint> { .Some(DirectPoint { token: tok(""), x, y }) }
+
+test "parse_plain_step: reads every kind of step" {
+    let cases: Vec<(str, ReflexStep)> = [
+        ("click One way", click_on("One way")),
+        ("  CLICK   'Where from?' ", click_on("Where from?")),
+        (r#"click "Save""#, click_on("Save")),
+        ("click The 'Save' button", click_on("The 'Save' button")),
+        ("click 'Save' or 'Open'", click_on("'Save' or 'Open'")),
+        ("double-click Zażółć", ReflexStep { action: .DoubleClick {}, ..click_on("Zażółć") }),
+        ("dblclick A", ReflexStep { action: .DoubleClick {}, ..click_on("A") }),
+        ("right-click A", ReflexStep { action: .Click { button: "right" }, ..click_on("A") }),
+        ("middle-click A", ReflexStep { action: .Click { button: "middle" }, ..click_on("A") }),
+        ("move The logo", ReflexStep { action: .Move, ..click_on("The logo") }),
+        ("type Warsaw into Where from?", type_into("Where from?", "Warsaw")),
+        (r#"type "Ada L" INTO "The Name field""#, type_into("The Name field", "Ada L")),
+        ("type turn lead into gold into The search field", type_into("The search field", "turn lead into gold")),
+        (r#"type "lead into gold""#, type_into("", "lead into gold")),
+        ("type 'don't' into A", type_into("A", "don't")),
+        ("type I don't care", type_into("", "I don't care")),
+        (r#"type " a ""#, type_into("", " a ")),
+        ("type Łódź", type_into("", "Łódź")),
+        ("press Enter", press_key("Return")),
+        ("key esc", press_key("Escape")),
+        ("press Del", press_key("Delete")),
+        ("press F5", press_key("F5")),
+        ("press alt+f4", chord("F4", ["Alt"])),
+        ("press ArrowDown", press_key("Down")),
+        ("press Ctrl+Shift+P", chord("p", ["Ctrl", "Shift"])),
+        ("press control + alt + delete", chord("Delete", ["Ctrl", "Alt"])),
+        ("press Super", press_key("Super")),
+        ("scroll down", scroll_by(0.0, 45.0)),
+        ("scroll up 30", scroll_by(0.0, -30.0)),
+        ("scroll left 2.5", scroll_by(-2.5, 0.0)),
+        ("Scroll Right", scroll_by(45.0, 0.0)),
+        ("scroll down on The list", ReflexStep { referent: "The list", ..scroll_by(0.0, 45.0) }),
+        ("scroll up 30 on 'The list'", ReflexStep { referent: "The list", ..scroll_by(0.0, -30.0) }),
+        ("drag The box to The bin", drag_from("The box", "The bin")),
+        ("drag 'Move to top' to The area next to it", drag_from("Move to top", "The area next to it")),
+        ("drag 300,300 to 500, 450.5", ReflexStep {
+            action: .Drag { to_x: .Some(500.0), to_y: .Some(450.5) }, at: now_at(300.0, 300.0),
+        }),
+        ("drag 3,4 to The bin", ReflexStep { action: .Drag { to_referent: "The bin" }, at: now_at(3.0, 4.0) }),
+        ("drag The box to 5,6", ReflexStep { action: .Drag { to_x: .Some(5.0), to_y: .Some(6.0) }, referent: "The box" }),
+        ("script /a.ts", ReflexStep { action: .Script { path: .Some("/a.ts") } }),
+        (r#"script '/my dir/a.ts' {"n": 30} | expect Full?"#, ReflexStep {
+            action: .Script { path: .Some("/my dir/a.ts"), args_json: r#"{"n": 30}"# }, expect: .Some("Full?"),
+        }),
+        ("wait", ReflexStep { action: .Wait { timeout_ms: 2500 } }),
+        ("Wait 800", ReflexStep { action: .Wait { timeout_ms: 800 } }),
+        ("wait | expect Is it there?", ReflexStep { action: .Wait { timeout_ms: 2500 }, expect: .Some("Is it there?") }),
+        ("wait 800 | expect Is it there?", ReflexStep { action: .Wait { timeout_ms: 800 }, expect: .Some("Is it there?") }),
+        ("click Save | expect Is it saved?", ReflexStep { expect: .Some("Is it saved?"), ..click_on("Save") }),
+        ("type 'a | expect b' | expect 'Is it there?'", ReflexStep { expect: .Some("Is it there?"), ..type_into("", "a | expect b") }),
+        ("press Enter | EXPECT Done?", ReflexStep { expect: .Some("Done?"), ..press_key("Return") }),
+    ]
+    for (raw, step) in cases { assert parse_plain_step(raw)? == step }
+}
+
+test "parse_plain_step: refuses what is no step, and names it" {
+    for raw in [
+        "", " ", "click", "click ''", "fly to A", "type", "type ''", "type  into A", "press", "press Ctrl+", "press +", "press a++b",
+        "scroll", "scroll sideways", "scroll down far", "scroll down 0", "scroll down -5", "scroll down 5 The list", "scroll down on",
+        "scroll down inf", "drag A", "drag A to", "drag to B", "drag '' to B", "drag 'A to B'", "click A | expect ''", "script", "script ''",
+        "script /a.ts {", "script /a b", "wait 0", "wait -5", "wait 1.5", "wait 800 ms", "wait for it", "wait 99999999999999999999",
+    ] {
+        let read = try parse_plain_step(raw)
+        assert read is .Err(.InvalidInput { .. })
+        if read is .Err(e) { assert error_text(e).contains("step '${raw.trim()}'") }
+    }
+}
+
+test "run_summary: tells each step and the end of the run in a line" {
+    let step = StepOutcomeSummary { index: 0, step_id: "do-0", events_applied: 1, postcond_prob: .Some(0.055), elapsed_ms: 812, summary: "click (6, 8) conf=0.91" }
+    let result = DesktopRunResult {
+        run_id: "r", status: .NoEffect, completed_steps: 1, total_steps: 2, input_committed: .All, events_applied: 2, reason: "why",
+        steps: [step.clone(), StepOutcomeSummary { index: 1, postcond_prob: .None, summary: "press_enter", ..step.clone() }],
+        decider_calls: 3, total_tokens: 1, total_cost_usd: 0.0, elapsed_ms: 1700,
+    }
+    assert run_summary(result)
+        == "1. click (6, 8) conf=0.91, yes 0.06, 812 ms\n2. press_enter, 812 ms\n\"NoEffect\": why (3 decisions, 1700 ms)"
+}
+
+test "cli: what is wrong is refused, not guessed" {
+    let wrong: Vec<Vec<str>> = [
+        [],
+        ["fly"],
+        ["act", "--socket", "/s"],
+        ["targets", "--socket"],
+        ["targets", "--socket", ""],
+        ["targets", "--socket", "/s", "extra"],
+        ["targets", "--socket", "/s", "--socket", "/s"],
+        ["targets", "--socket", "/s", "--target", "win:7"],
+        ["targets", "--socket", "/s", "--what", "x"],
+        ["look", "--socket", "/s", "--target", "win:7", "--image=no"],
+        ["look", "--socket", "/s", "--target", "win:7", "--model", "huge"],
+        ["look", "--socket", "/s", "--target", "win:7", "--journal", "/j"],
+        ["run", "--socket", "/s", "--target", "win:7"],
+        ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b", "--escalate", "local"],
+        ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b", "--return-frame", "maybe"],
+        ["run", "--socket", "/s", "--steps-json", "/b", "click A"],
+        ["run", "--socket", "/s", "fly to A"],
+        ["run", "--socket", "/s", "--max-steps", "0", "click A"],
+        ["run", "--socket", "/s", "--max-steps", "1001", "click A"],
+        ["run", "--socket", "/s", "--max-steps", "many", "click A"],
+        ["eval", "--socket", "/s", "--max-steps", "3", "--code", "1"],
+        ["do", "--socket", "/s"],
+        ["do", "--socket", "/s", " "],
+        ["do", "--socket", "/s", "find", "flights"],
+        ["do", "--socket", "/s", "--steps-json", "/b", "g"],
+        ["do", "--socket", "/s", "--max-steps", "0", "g"],
+        ["do", "--socket", "/s", "--max-steps", "many", "g"],
+        ["look", "--socket", "/s", "g"],
+        ["handoff", "--socket", "/s", "--target", "win:7"],
+        ["journal", "--socket", "/s"],
+    ]
+    for args in wrong {
+        assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: steps and questions are read as the usage shows them" {
+    provide { std.sys.MemFs } {
+        let shown = cli_usage()
+        let start = shown.find("[{\"referent\"")?
+        std.sys.write_text("/steps", shown[start..shown.find_from("}]", start)? + 2])?
+        assert load_json<Vec<ReflexStep>>("/steps")? == [
+            type_into("The Name field.", "Ada"), ReflexStep { expect: .Some("Did it save?"), ..click_on("The Save button.") },
+        ]
+        let asked = shown.find("[{\"name\"")?
+        std.sys.write_text("/ask", shown[asked..shown.find_from("}]", asked)? + 2])?
+        assert load_json<Vec<NamedQuestion>>("/ask")? == [
+            NamedQuestion { name: "saved", question: .Noul { instructions: "Is a green banner visible?" } },
+        ]
+        std.sys.write_text("/bad", r#"[{"referent":"x"}]"#)?
+        for path in ["/bad", "/none"] {
+            assert (try load_json<Vec<ReflexStep>>(path)) is .Err(.InvalidInput { .. })
+        }
+    }
+}
+
+test "cli: journal tells how the runs in it ended" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([]), std.sys.Stdio.Capture } {
+        let result = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of([press_key("a")]) })?
+        let told = journal_summary("/j")?
+        assert told.starts_with("6 records, 1 runs\n") && told.contains(result.run_id) && told.contains("all 1 steps are done")
+        assert print_journal("/j") == 0 && print_journal("/none") == EXIT_FAILURE
+        std.sys.write_text("/j", "nonsense\n")?
+        assert (try journal_summary("/j")) is .Err(.Journal { err: .Decode { line: 1, .. } })
+    }
+}
+
+
+test "cli: offline disables escalation and accepts repeatable frame masks" {
+    let cmd = parse_cli_args(["mcp", "--offline", "--local", "auto", "--redact", "--redact-rect", "-1,2,3,4", "--redact-rect=5,6,7,8", "--escalate", "ultra"])?
+    assert cmd is .Mcp { access, setup, .. } && access.auto && access.offline && access.redact && access.rects.len() == 2 && setup.escalate.is_none()
+    for bad in ["1,2,3", "a,1,1,1", "0,0,-1,1", "0,0,1,4294967296"] {
+        assert (try parse_cli_args(["look", "--redact-rect", bad.clone()])) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: doctor and connect reject inapplicable arguments" {
+    assert parse_cli_args(["doctor", "--json"])? == .Doctor { json: true }
+    assert (try parse_cli_args(["doctor", "--socket", "/test"])) is .Err(.InvalidInput { .. })
+    assert (try parse_cli_args(["connect", "unknown"])) is .Err(.InvalidInput { .. })
+    assert parse_cli_args(["connect", "cursor", "--dry-run", "--socket", "/s"])? is .Connect { backend: .Argos { .. }, dry_run: true, .. }
+}
+
+
+test "M2 CLI parses controls and streams NDJSON steps including final unterminated line" {
+    assert parse_cli_args(["run", "--stream"])? is .Run { steps: .Stream, .. }
+    assert (try parse_cli_args(["run", "--stream", "wait"])) is .Err(_)
+    assert parse_plain_step("hold Shift")?.action == .Hold { key: .Some("Shift") }
+    assert parse_plain_step("release button left")?.action == .Release { button: .Some("left") }
+    assert parse_plain_step("wait-ready 500 20 check loaded?")?.action == .WaitReady { timeout_ms: 500, quiet_ms: 20, check: .Some("loaded?") }
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, DesktopReplay(scene([0])), NoKey } {
+        let one = std.json.encode(ReflexStep { action: .Hold { key: .Some("Shift") } })
+        let two = std.json.encode(wait_for(10))
+        std.sys.Stdio.Capture.feed_text("$one\n$two")
+        provide { Annotate.Off } { assert stream_steps(run_of([]), .None) == 0 }
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 2
+        assert std.json.decode<DesktopRunResult>(lines[0])?.released_holds == ["Shift"]
+        assert std.json.decode<DesktopRunResult>(lines[1])?.events_applied == 0
+    }
+}
+
+test "cli: broker listener and native upstream have distinct socket flags" {
+    assert parse_cli_args(["serve", "--socket", "seat", "--backend", "argos", "--argos-socket", "agent"])? is .Serve { socket: .Some("seat"), backend: .Argos { socket: "agent" } }
+    assert parse_cli_args(["serve"])? is .Serve { socket: .None, backend: .Niri { .. } }
+    assert parse_cli_args(["serve", "--socket", "seat", "--bleed-socket", "control"])? is .Serve { socket: .Some("seat"), backend: .Bleed { socket: .Some("control") } }
+    assert (try parse_cli_args(["serve", "--broker", "recursive"])) is .Err(_)
+    assert (try parse_cli_args(["targets", "--socket", "agent", "--broker", "seat"])) is .Err(_)
+    assert parse_cli_args(["mcp", "--backend", "broker"])? is .Mcp { backend: .Broker { socket: .None }, .. }
+}
+
+test "sight: broker rejects live annotations but grid --step 100 --out writes PNG without delay" {
+    let commands: Vec<Vec<str>> = [["mcp"], ["run", "press a"], ["eval", "--code", "1"], ["replay", "--plan", "/p"]]
+    for cmd in commands {
+        let args = args_of(cmd, ["--broker", "/seat", "--annotate"])
+        assert (try parse_cli_args(args)) is .Err(.InvalidInput { detail: "--annotate requires a local compositor backend, not --broker" })
+    }
+    assert (try parse_cli_args(["grid", "--broker", "/seat"])) is .Err(.InvalidInput { .. })
+    let command = parse_cli_args(["grid", "--broker", "/seat", "--step", "100", "--out", "/grid.png", "--target", "editor"])?
+    assert command is .Grid { step: 100, ttl_ms: 0, .. }
+    let control = RunControl.new()
+    defer RunControl.close(move control)
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let before = monotonic_ms()
+        assert execute_command(command, .None, control) == 0
+        assert monotonic_ms() == before
+        let png = std.sys.Fs.read("/grid.png")?
+        assert png.len() > 8 && png.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+    } }
+}
+
+pub fn win7() -> TargetId { TargetId { value: "win:7" } }
+
+test "cli: native defaults, explicit overrides and session help" {
+    assert parse_cli_args(["targets"], "win")? == .Targets { backend: .Win }
+    assert parse_cli_args(["targets"], "macos")? == .Targets { backend: .MacOS }
+    assert parse_cli_args(["--backend", "win", "targets"], "macos")? == .Targets { backend: .Win }
+    assert parse_cli_args(["mcp", "--backend", "macos"], "win")? is .Mcp { backend: .MacOS, .. }
+    assert (try parse_cli_args(["targets", "--backend", "win", "--socket", "x"])).is_err()
+    let help = cli_usage("SESSION: --backend win")
+    assert help.contains("\nSESSION: --backend win\nMODELS is") && !help.contains("--backend niri")
+}

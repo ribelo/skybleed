@@ -1,0 +1,918 @@
+/// Command line of skybleed, and what its commands share with the MCP server.
+namespace skybleed
+
+priv const LINUX_SESSION_HELP: str = """
+    SESSION is the desktop to act on. Without any of it, that is the niri session you are in.
+      --backend hyprland [--hyprland-socket PATH] [--wayland-display NAME|PATH], instead of HYPRLAND_INSTANCE_SIGNATURE and WAYLAND_DISPLAY
+      --backend niri [--niri-socket PATH] [--wayland-display NAME|PATH], instead of NIRI_SOCKET and WAYLAND_DISPLAY
+      --backend bleed [--bleed-socket PATH], otherwise BLEED_SOCKET or XDG_RUNTIME_DIR/bleed-ctl.sock
+      --broker PATH or --backend broker with SKYBLEED_BROKER_SOCKET
+      [--backend argos] --socket PATH or --argos-socket PATH, the agent.sock of an argos session
+    """
+
+/// The platform supplies its native session options, without a trailing newline.
+pub fn cli_usage(session_help: str = LINUX_SESSION_HELP) -> str {
+    let commands = """
+    usage: skybleed COMMAND [OPTIONS]
+
+      doctor [--json]
+      serve [--socket PATH] [SESSION]    default: XDG_RUNTIME_DIR/skybleed.sock; use --argos-socket for argos
+      connect claude-code|codex|opencode|cursor|antigravity [SESSION] [--config-path FILE] [--dry-run]
+      targets [SESSION]
+      grid [SESSION] [--target ID] [--step N] [--ttl-ms N] [--out FILE]
+      look [SESSION] [--target ID] [--image] [--roi x,y,w,h] [--zoom N] [--max-size N] [--since-token TOKEN] [--ask-json FILE] [MODELS]
+      run [SESSION] [--annotate] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+          [--return-frame on-stop|always|never] STEP... | --steps-json FILE | --stream
+      do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+          [--return-frame on-stop|always|never] GOAL
+      eval [SESSION] [--annotate] [--target ID] [--args JSON] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+          [--return-frame on-stop|always|never] --file FILE | --code CODE
+      types
+      handoff [SESSION] [--target ID] --reason TEXT
+      conformance [SESSION] [--target ID]
+      plan compile --journal FILE [--run-id ID] [--slot name=value]... [--format json|ts] [--out FILE]
+      replay [SESSION] [--annotate] --plan FILE [--slot name=value]... [--target ID] [--allow-d1] [--journal FILE]
+      report --journal FILE [--json]
+      journal --path FILE
+      mcp [SESSION] [--annotate] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+
+    """
+    let details = """
+    MODELS is [--model local|small|ultra] [--endpoint URL] [--local-endpoint URL], or --local, which is short for the
+    model local at http://127.0.0.1:8712/decisions/v1/systemone unless --local-endpoint tells another place.
+    --local auto tries Liquid, Ollama then LM Studio. --offline allows only loopback and never escalates.
+    --openai-url BASE --openai-model ID selects a vision model (OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY).
+    --redact scrubs journal secrets. Repeat --redact-rect X,Y,W,H to mask frame pixels.
+    Without either, do asks the model ultra, and the others ask small.
+
+    ID is one that targets lists, such as output:DP-4, niri:12, hyprland:0xabc or win:1. Without --target it is the first one with the
+    focus, which in niri is the output, or else the first one. The key of the Liquid API is read from LIQUID_API_KEY. The
+    model local is a server on this computer and needs no key.
+
+    run takes plain steps, such as "click One way" "type Warsaw into Where from?" "press Enter". A step is one of
+      click|double-click|right-click|middle-click|move WHAT
+      type TEXT [into WHAT]
+      press KEY, such as Enter or Ctrl+Shift+P
+      scroll down|up|left|right [N] [on WHAT]
+      drag WHAT to WHAT, where each may also be a point X,Y in pixels of the window
+      script FILE [ARGS], where ARGS is JSON
+      hold KEY | hold button NAME | release KEY | release button NAME
+      wait-ready [TIMEOUT_MS [QUIET_MS]] [check QUESTION]
+      wait [MS], which gives the window up to MS milliseconds, or else 2500, to change and stand still
+    and may end in " | expect QUESTION", which is asked once the step is taken. WHAT tells how the thing looks. Quotes
+    around TEXT or WHAT keep words such as into and to from being taken for the step's own.
+
+    do goes for a goal by itself, one step at a time, such as do "Search for flights from Warsaw to Zurich".
+    Both run and do take at most 12 steps, or as many as --max-steps tells, up to 1000.
+
+    eval runs a script in TypeScript, such as eval --code 'desktop.key("Return"); return desktop.settle().quiet'. What it can
+    use is what types prints: desktop acts, d1 asks the decision model, and args is the JSON of --args. A script without d1
+    needs no model and no key. It exits with 0 when the script ends well, and with 1 when it fails.
+
+    run also takes its steps from a JSON file, such as
+    [{"referent":"The Name field.","action":{"Type":{"text":"Ada"}}},
+     {"referent":"The Save button.","action":{"Click":{}},"expect":"Did it save?"}]
+    Steps up to the next one with expect, repeat or at go out together. --ask-json holds questions, such as
+    [{"name":"saved","question":{"Noul":{"instructions":"Is a green banner visible?"}}}]
+    conformance moves the pointer to the middle of the target and presses nothing. --journal appends one JSON line for
+    each event of a run, and journal reads such a file.
+
+    run and do print their result as JSON, and their steps to standard error. They exit with 0 when all steps are done or
+    the goal is achieved, and with 1 when not. Bad usage exits with 2.
+    """
+    "$commands\n$session_help\n$details"
+}
+
+/// Where the sidecar with the local model listens, which is what `--local` asks.
+pub const LOCAL_ENDPOINT: str = "http://127.0.0.1:8712/decisions/v1/systemone"
+
+/// The desktop session to act on.
+@derive(std.Eq, std.Show)
+pub enum BackendChoice {
+    Win
+    MacOS
+    Broker { socket: Option<str> }
+    /// The `agent.sock` of an argos session.
+    Argos { socket: str }
+    Bleed { socket: Option<str> }
+    Hyprland { socket: Option<str>, wayland_display: Option<str> }
+    /// A niri session. What is not given comes from `NIRI_SOCKET` and `WAYLAND_DISPLAY`.
+    Niri { niri_socket: Option<str>, wayland_display: Option<str> }
+}
+
+/// Where the decision models are.
+@derive(std.Eq, std.Show)
+pub struct ModelAccess {
+    pub endpoint: str = LIQUID_ENDPOINT
+    pub local_endpoint: Option<str> = .None
+    pub openai_url: Option<str> = .None
+    pub openai_model: Option<str> = .None
+    pub auto: bool = false
+    pub offline: bool = false
+    pub redact: bool = false
+    pub rects: Vec<Rect> = []
+}
+
+/// What the runs of an MCP server have in common.
+@derive(std.Eq, std.Show)
+pub struct McpSetup {
+    pub secrets: Option<Vec<str>> = .None
+    pub offline: bool = false
+    pub journal: Option<str> = .None
+    pub model: ModelTier = .Small
+    pub escalate: Option<ModelTier> = .Some(.Ultra)
+}
+
+/// Where the steps of a run come from.
+@derive(std.Eq, std.Show)
+pub enum StepSource {
+    Stream
+    /// A JSON file with a list of [[ReflexStep]].
+    File { path: str }
+    /// The command line.
+    Given { steps: Vec<ReflexStep> }
+}
+
+/// Where a script comes from.
+@derive(std.Eq, std.Show)
+pub enum ScriptSource {
+    File { path: str }
+    /// The command line.
+    Given { code: str }
+}
+
+/// A parsed command line. Without a target it is for the one that [[pick_target]] finds.
+@derive(std.Eq, std.Show)
+pub enum CliCommand {
+    Serve { socket: Option<str>, backend: BackendChoice }
+    Doctor { json: bool }
+    Connect { client: str, backend: BackendChoice, path: Option<str>, dry_run: bool }
+    Targets { backend: BackendChoice }
+    Grid { backend: BackendChoice, target: Option<TargetId>, step: u32, ttl_ms: u64, out: Option<str> }
+    Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier,
+        roi: Option<Rect> = .None, zoom: Option<f64> = .None, max_size: Option<u32> = .None, since_token: Option<str> = .None }
+    Compile { journal: str, run_id: Option<str>, slots: Map<str, str>, format: str, out: Option<str> }
+    Replay { annotate: bool = false, backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, path: str, slots: Map<str, str>, allow_d1: bool, journal: Option<str>, model: ModelTier }
+    Report { journal: str, json: bool }
+    Run { annotate: bool = false,
+        backend: BackendChoice
+        access: ModelAccess
+        target: Option<TargetId>
+        steps: StepSource
+        budget: ReflexBudget = ReflexBudget {}
+        journal: Option<str>
+        model: ModelTier
+        escalate: Option<ModelTier>
+        return_frame: ReturnFrameMode
+    }
+    Do {
+        backend: BackendChoice
+        access: ModelAccess
+        target: Option<TargetId>
+        goal: str
+        budget: ReflexBudget
+        journal: Option<str>
+        model: ModelTier
+        escalate: Option<ModelTier>
+        return_frame: ReturnFrameMode
+    }
+    Eval { annotate: bool = false,
+        backend: BackendChoice
+        access: ModelAccess
+        target: Option<TargetId>
+        script: ScriptSource
+        args_json: str
+        journal: Option<str>
+        model: ModelTier
+        escalate: Option<ModelTier>
+        return_frame: ReturnFrameMode
+    }
+    /// The declarations of what a script can use.
+    Types
+    Handoff { backend: BackendChoice, target: Option<TargetId>, reason: str }
+    Conformance { backend: BackendChoice, target: Option<TargetId> }
+    Journal { path: str }
+    Mcp { annotate: bool = false, backend: BackendChoice, access: ModelAccess, setup: McpSetup }
+}
+
+/// Parses `args`, the arguments after the program name. An unknown, repeated, inapplicable or malformed one fails
+/// `InvalidInput`.
+pub fn parse_cli_args(args: [str], default_backend: str = "niri") -> CliCommand fails { ReflexError } {
+    if args.is_empty() {
+        fail invalid("missing command")
+    }
+    let (options, operands) = scan_args(args)?
+    let .Some(name) = operands.get_cloned(0) else { fail invalid("missing command") }
+    let words = operands.slice(1, operands.len())
+    if !words.is_empty() && !(name is "run" | "do" | "connect" | "plan") {
+        fail invalid("unexpected argument '${words[0]}'")
+    }
+    // Taken only where they apply, so that they are refused elsewhere.
+    let (access, model) = if name is "look" | "replay" | "run" | "do" | "eval" | "mcp" {
+        take_models(mut options, if name == "do" { .Ultra } else { .Small })?
+    } else { (ModelAccess {}, ModelTier.Small) }
+    let escalate: Option<ModelTier> = if name is "run" | "do" | "eval" | "mcp" {
+        let tier = parse_escalate(options.remove("--escalate") ?? "ultra")?
+        if access.offline || access.openai_url.is_some() || access.openai_model.is_some() { .None } else { tier }
+    } else { .None }
+    if options.contains("--annotate") && (options.contains("--broker") || options.lookup("--backend") == .Some("broker")) {
+        fail invalid("--annotate requires a local compositor backend, not --broker")
+    }
+    let command: CliCommand = match name {
+        "serve" => {
+            let socket = optional(mut options, "--socket")?
+            let backend = take_backend(mut options, default_backend)?
+            if backend is .Broker { .. } { fail invalid("serve needs a desktop backend, not another broker") }
+            .Serve { socket, backend }
+        }
+        "doctor" => .Doctor { json: options.remove("--json").is_some() }
+        "connect" => {
+            if words.len() != 1 || !(words[0] is "claude-code" | "codex" | "opencode" | "cursor" | "antigravity") {
+                fail invalid("connect needs one client: claude-code, codex, opencode, cursor or antigravity")
+            }
+            .Connect {
+                client: words[0].clone(), backend: take_backend(mut options, default_backend)?, path: optional(mut options, "--config-path")?,
+                dry_run: options.remove("--dry-run").is_some(),
+            }
+        }
+        "grid" => {
+            let step = std.num.parse_u64(options.remove("--step") ?? "100") catch { _ => fail invalid("invalid --step") }
+            let ttl_ms = std.num.parse_u64(options.remove("--ttl-ms") ?? "2500") catch { _ => fail invalid("invalid --ttl-ms") }
+            if step < 8 || step > 4294967295 { fail invalid("--step must be 8..4294967295") }
+            if ttl_ms > 86400000 { fail invalid("--ttl-ms must be at most 86400000") }
+            let backend = take_backend(mut options, default_backend)?
+            let out = optional(mut options, "--out")?
+            if backend is .Broker { .. } {
+                if out.is_none() { fail invalid("grid with --broker requires --out FILE") }
+                ttl_ms = 0
+            }
+            .Grid { backend, target: take_target(mut options), step: step.to_u32(), ttl_ms, out }
+        }
+        "targets" => .Targets { backend: take_backend(mut options, default_backend)? }
+        "plan" => {
+            if words != ["compile"] { fail invalid("expected plan compile") }
+            let format = options.remove("--format") ?? "json"
+            if !(format is "json" | "ts") { fail invalid("--format must be json or ts") }
+            .Compile { run_id: options.remove("--run-id"), journal: required(mut options, "--journal")?, format, out: options.remove("--out"), slots: take_slots(mut options)? }
+        }
+        "report" => .Report { journal: required(mut options, "--journal")?, json: options.remove("--json").is_some() }
+        "replay" => .Replay { annotate: options.remove("--annotate").is_some(),
+            backend: take_backend(mut options, default_backend)?, access, target: take_target(mut options), model, path: required(mut options, "--plan")?,
+            slots: take_slots(mut options)?, allow_d1: options.remove("--allow-d1").is_some(), journal: options.remove("--journal"),
+        }
+        "look" => .Look {
+            roi: if options.remove("--roi") is .Some(r) { .Some(parse_mask(r) catch { _ => fail invalid("--roi needs x,y,width,height") }) } else { .None },
+            zoom: if options.remove("--zoom") is .Some(z) {
+                let zoom = std.num.parse_f64(z) catch { _ => fail invalid("invalid --zoom") }
+                if !(zoom > 0.0 && zoom.is_finite()) { fail invalid("--zoom must be positive") }
+                .Some(zoom)
+            } else { .None },
+            max_size: if options.remove("--max-size") is .Some(n) {
+                let size = std.num.parse_u64(n) catch { _ => fail invalid("invalid --max-size") }
+                if size == 0 || size > 4294967295 { fail invalid("invalid --max-size") }
+                .Some(size.to_u32())
+            } else { .None },
+            since_token: options.remove("--since-token"),
+            backend: take_backend(mut options, default_backend)?,
+            access,
+            target: take_target(mut options),
+            image: options.remove("--image").is_some(),
+            ask_json: options.remove("--ask-json"),
+            model,
+        }
+        "run" => .Run { annotate: options.remove("--annotate").is_some(),
+            backend: take_backend(mut options, default_backend)?,
+            access,
+            target: take_target(mut options),
+            steps: step_source(options.remove("--steps-json"), words, options.remove("--stream").is_some())?,
+            budget: take_budget(mut options)?,
+            journal: options.remove("--journal"),
+            model,
+            escalate,
+            return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
+        }
+        "do" => .Do {
+            backend: take_backend(mut options, default_backend)?,
+            access,
+            target: take_target(mut options),
+            goal: one_goal(words)?,
+            budget: take_budget(mut options)?,
+            journal: options.remove("--journal"),
+            model,
+            escalate,
+            return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
+        }
+        "eval" => .Eval { annotate: options.remove("--annotate").is_some(),
+            backend: take_backend(mut options, default_backend)?,
+            access,
+            target: take_target(mut options),
+            script: script_source(optional(mut options, "--file")?, optional(mut options, "--code")?)?,
+            args_json: json_args(options.remove("--args") ?? "{}")?,
+            journal: options.remove("--journal"),
+            model,
+            escalate,
+            return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
+        }
+        "types" => .Types
+        "handoff" => .Handoff {
+            backend: take_backend(mut options, default_backend)?,
+            target: take_target(mut options),
+            reason: required(mut options, "--reason")?,
+        }
+        "conformance" => .Conformance { backend: take_backend(mut options, default_backend)?, target: take_target(mut options) }
+        "journal" => .Journal { path: required(mut options, "--path")? }
+        "mcp" => .Mcp { annotate: options.remove("--annotate").is_some(),
+            backend: take_backend(mut options, default_backend)?,
+            access,
+            setup: McpSetup {
+                offline: access.offline,
+                journal: options.remove("--journal"),
+                model,
+                escalate,
+            },
+        }
+        _ => fail invalid("unknown command '$name'")
+    }
+    for option in options.keys_view() {
+        fail invalid("option '$option' does not apply to '$name'")
+    }
+    command
+}
+
+priv fn step_source(file: Option<str>, words: Vec<str>, stream: bool) -> StepSource fails { ReflexError } {
+    if stream {
+        if file.is_some() || !words.is_empty() { fail invalid("--stream takes steps only from stdin") }
+        return .Stream
+    }
+    match file {
+        .Some(path) if words.is_empty() => .File { path: path.clone() }
+        .Some(_) => fail invalid("steps come from --steps-json or from the command line, not both")
+        .None if words.is_empty() => fail invalid("missing steps, or --steps-json")
+        .None => .Given { steps: [parse_plain_step(w)? for w in words] }
+    }
+}
+
+priv fn script_source(file: Option<str>, code: Option<str>) -> ScriptSource fails { ReflexError } {
+    match (file, code) {
+        (.Some(path), .None) => .File { path: path.clone() }
+        (.None, .Some(text)) => .Given { code: text.clone() }
+        _ => fail invalid("a script comes either from --file or from --code")
+    }
+}
+
+/// `text`, once it is known to be JSON.
+priv fn json_args(text: str) -> str fails { ReflexError } {
+    let _ = std.json.Value.parse(text) catch { bad => fail invalid("the args of the script are no JSON: ${bad.format()}") }
+    text.clone()
+}
+
+priv fn one_goal(words: Vec<str>) -> str fails { ReflexError } {
+    if words.len() > 1 {
+        fail invalid("there is one goal, so put it in quotes")
+    }
+    if words.is_empty() || words[0].trim().is_empty() {
+        fail invalid("missing the goal")
+    }
+    words[0].clone()
+}
+
+priv fn take_budget(mut options: Map<str, str>) -> ReflexBudget fails { ReflexError } {
+    if options.remove("--max-steps") is .Some(n) { sprint_budget(n)? } else { ReflexBudget {} }
+}
+
+/// The budget for `steps` steps, in which nothing else runs out much sooner: every step may need two decisions, and so
+/// does the look at the end.
+priv fn sprint_budget(steps: str) -> ReflexBudget fails { ReflexError } {
+    let refused = invalid("--max-steps is a number from 1 to 1000, not '$steps'")
+    let n = std.num.parse_u64(steps) catch { _ => fail refused }
+    if n == 0 || n > 1000 {
+        fail refused
+    }
+    let usual = ReflexBudget {}
+    ReflexBudget {
+        max_steps: n.to_u32(),
+        max_decider_calls: std.num.max(usual.max_decider_calls, 2 * n.to_u32() + 2),
+        max_wall_ms: std.num.max(usual.max_wall_ms, n * usual.max_wall_ms / usual.max_steps.to_u64()),
+        ..usual
+    }
+}
+
+/// The options in `args`, written `--name VALUE` or `--name=VALUE`, and the other arguments. A flag has an empty value.
+priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError } {
+    let options: Map<str, str> = Map.new()
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("--") {
+            words.push(arg)
+            continue
+        }
+        let (name, given): (str, Option<str>) = match (try arg.find("=")) {
+            .Ok(at) => (arg[0..at].clone(), .Some(arg[at + 1..arg.len()].clone()))
+            .Err(_) => (arg.clone(), .None)
+        }
+        let value = match name {
+            "--local" if given.is_none() && i < args.len() && args[i] == "auto" => {
+                i += 1
+                "auto"
+            }
+            "--annotate" | "--allow-d1" | "--stream" | "--image" | "--local" | "--offline" | "--json" | "--dry-run" | "--redact" => {
+                if given is .Some(_) {
+                    fail invalid("option '$name' takes no value")
+                }
+                ""
+            }
+            "--step" | "--ttl-ms" | "--run-id" | "--slot" | "--format" | "--out" | "--plan" | "--roi" | "--zoom" | "--max-size" | "--since-token"
+            | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
+            | "--socket" | "--broker" | "--argos-socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
+            | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
+            | "--bleed-socket" | "--hyprland-socket" | "--wayland-display" => match given {
+                .Some(value) => value.clone()
+                .None => {
+                    if i == args.len() {
+                        fail invalid("option '$name' needs a value")
+                    }
+                    i += 1
+                    args[i - 1].clone()
+                }
+            }
+            _ => fail invalid("unknown option '$name'")
+        }
+        if name == "--slot" {
+            let prev: Vec<str> = if options.remove(name) is .Some(v) { std.json.decode<Vec<str>>(v) catch { _ => fail invalid("invalid slot") } } else { [] }
+            prev.push(value.clone())
+            value = std.json.encode(prev)
+        }
+        if name == "--redact-rect" {
+            let previous = options.remove(name)
+            if previous is .Some(rect) { value = "$rect;$value" }
+        }
+        if options.contains(name) {
+            fail invalid("option '$name' is given twice")
+        }
+        options.insert(name, value)
+    }
+    (options, words)
+}
+
+priv fn required(mut options: Map<str, str>, name: str) -> str fails { ReflexError } {
+    let value = options.remove(name) ?? ""
+    if value.is_empty() {
+        fail invalid("missing $name")
+    }
+    value
+}
+
+/// The option `name`, which may be left out but not be empty.
+priv fn optional(mut options: Map<str, str>, name: str) -> Option<str> fails { ReflexError } {
+    if options.contains(name) { .Some(required(mut options, name)?) } else { .None }
+}
+
+priv fn take_target(mut options: Map<str, str>) -> Option<TargetId> {
+    if options.remove("--target") is .Some(value) { .Some(TargetId { value: value.clone() }) } else { .None }
+}
+
+/// Leave options of other backends unconsumed so the parser refuses them.
+priv fn take_backend(mut options: Map<str, str>, default_backend: str) -> BackendChoice fails { ReflexError } {
+    let name = options.remove("--backend") ?? if options.contains("--broker") { "broker" }
+        else if options.contains("--socket") || options.contains("--argos-socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else if options.contains("--hyprland-socket") { "hyprland" } else { default_backend.clone() }
+    match name {
+        "win" => .Win
+        "macos" => .MacOS
+        "bleed" => .Bleed { socket: optional(mut options, "--bleed-socket")? }
+        "broker" => .Broker { socket: optional(mut options, "--broker")? }
+        "argos" => {
+            let option = if options.contains("--socket") { "--socket" } else { "--argos-socket" }
+            .Argos { socket: required(mut options, option)? }
+        }
+        "hyprland" => .Hyprland { socket: optional(mut options, "--hyprland-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
+        "niri" => .Niri { niri_socket: optional(mut options, "--niri-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
+        _ => fail invalid("a backend is argos, bleed, broker, hyprland, macos, niri or win, not '$name'")
+    }
+}
+
+/// Where the models are, and which one is asked first, which is `usual` unless the options name one.
+priv fn take_models(mut options: Map<str, str>, usual: ModelTier) -> (ModelAccess, ModelTier) fails { ReflexError } {
+    let offline = options.remove("--offline").is_some()
+    let rects: Vec<Rect> = []
+    if options.remove("--redact-rect") is .Some(values) {
+        for spec in values.split(";") { rects.push(parse_mask(spec)?) }
+    }
+    let access = ModelAccess {
+        endpoint: optional(mut options, "--endpoint")? ?? if offline { LOCAL_ENDPOINT.clone() } else { LIQUID_ENDPOINT.clone() },
+        local_endpoint: optional(mut options, "--local-endpoint")?,
+        openai_url: optional(mut options, "--openai-url")?,
+        openai_model: optional(mut options, "--openai-model")?,
+        auto: options.lookup("--local") == .Some("auto"),
+        offline, redact: options.remove("--redact").is_some(), rects,
+    }
+    if offline && access.local_endpoint.is_none() { access.local_endpoint = .Some(access.endpoint.clone()) }
+    let named = options.remove("--model")
+    if options.remove("--local") is .None {
+        return (access, if named is .Some(n) { parse_model(n)? } else if offline { .Local } else { usual })
+    }
+    if named is .Some(_) {
+        fail invalid("--local names the model already, so leave out --model")
+    }
+    if access.local_endpoint is .None { access.local_endpoint = .Some(LOCAL_ENDPOINT.clone()) }
+    (access, .Local)
+}
+
+priv fn invalid(detail: str) -> ReflexError {
+    ReflexError.InvalidInput { detail: detail.clone() }
+}
+
+priv fn parse_model(name: str) -> ModelTier fails { ReflexError } {
+    match name {
+        "local" => .Local
+        "small" => .Small
+        "ultra" => .Ultra
+        _ => fail invalid("a model is local, small or ultra, not '$name'")
+    }
+}
+
+priv fn parse_escalate(name: str) -> Option<ModelTier> fails { ReflexError } {
+    match name {
+        "none" => .None
+        "small" => .Some(.Small)
+        "ultra" => .Some(.Ultra)
+        _ => fail invalid("a model to escalate to is small, ultra or none, not '$name'")
+    }
+}
+
+priv fn parse_return_frame(name: str) -> ReturnFrameMode fails { ReflexError } {
+    match name {
+        "on-stop" => .OnStop
+        "always" => .Always
+        "never" => .Never
+        _ => fail invalid("a frame is returned on-stop, always or never, not '$name'")
+    }
+}
+
+/// `given`, or else the first target with the focus, or else the first there is.
+priv fn pick_target(given: Option<TargetId>) -> TargetId needs { Desktop } fails { ReflexError } {
+    if given is .Some(target) {
+        return target.clone()
+    }
+    let targets = Desktop.targets() catch { e => fail .Desktop { err: e } }
+    if targets.is_empty() {
+        fail .Desktop { err: .NotFound { detail: "there is no window to act on" } }
+    }
+    targets[targets.find_index({ t => t.focused }) ?? 0].id.clone()
+}
+
+/// What a script logged and how it ended, for people.
+priv fn eval_summary(result: DesktopEvalResult) -> str {
+    let told = ""
+    for line in result.logs { told.push("$line\n") }
+    let end = if result.error is .Some(e) { "failed: $e" } else { "done" }
+    "$told$end (${result.events_applied} events, ${result.decider_calls} decisions, ${result.elapsed_ms} ms)"
+}
+
+/// The steps that a run took and how it ended, one a line, for people.
+priv fn run_summary(result: DesktopRunResult) -> str {
+    let told = ""
+    for s in result.steps {
+        let sure = if s.postcond_prob is .Some(p) { ", yes ${two_places(p)}" } else { "" }
+        told.push("${s.index + 1}. ${s.summary}$sure, ${s.elapsed_ms} ms\n")
+    }
+    "$told${std.json.encode(result.status)}: ${result.reason} (${result.decider_calls} decisions, ${result.elapsed_ms} ms)"
+}
+
+// Steps in plain words.
+
+/// Reads one step as people write it, such as `click One way`, `type "Ada" into The Name field`, `press Ctrl+S`,
+/// `scroll down 30 on The list` or `drag 300,300 to The bin`, with ` | expect QUESTION` after it or not.
+///
+/// The first word tells the action, in any case. Text goes to what the last `into` names, and a drag ends at what the first
+/// `to` names. What is in quotes is taken as it is, without them. A point is one of the target as it is when the step comes.
+/// Anything else fails `InvalidInput`.
+pub fn parse_plain_step(raw: str) -> ReflexStep fails { ReflexError } {
+    let whole = raw.trim()
+    let (body, expect): (str, Option<str>) = match split_last(whole, " | expect ") {
+        .Some((left, asked)) => (left.clone(), .Some(step_part(asked, "question to expect", whole)?))
+        .None => (whole.clone(), .None)
+    }
+    let (verb, rest) = first_word(body)
+    let step = match ascii_lower(verb) {
+        "click" => aimed_step(.Click {}, rest, whole)?
+        "right-click" => aimed_step(.Click { button: "right" }, rest, whole)?
+        "middle-click" => aimed_step(.Click { button: "middle" }, rest, whole)?
+        "double-click" | "dblclick" => aimed_step(.DoubleClick {}, rest, whole)?
+        "move" => aimed_step(.Move, rest, whole)?
+        "type" => match split_last(" $rest", " into ") {
+            .Some((text, field)) => aimed_step(.Type { text: step_part(text, "text to type", whole)? }, field, whole)?
+            .None => ReflexStep { action: .Type { text: step_part(rest, "text to type", whole)? } }
+        }
+        "press" | "key" => ReflexStep { action: parse_chord(rest, whole)? }
+        "scroll" => parse_scroll(rest, whole)?
+        "drag" => parse_drag(rest, whole)?
+        "script" => ReflexStep { action: parse_script(rest, whole)? }
+        "hold" | "release" => {
+            let (kind, name) = first_word(rest)
+            let button: Option<str> = if kind == "button" { .Some(step_part(name, "button", whole)?) } else { .None }
+            let key: Option<str> = if button.is_some() { .None } else { .Some(step_part(if kind == "key" { name } else { rest }, "key", whole)?) }
+            let action: Action = if ascii_lower(verb) == "hold" { .Hold { key, button } } else { .Release { key, button } }
+            ReflexStep { action }
+        }
+        "wait-ready" => ReflexStep { action: parse_ready(rest, whole)? }
+        "wait" => ReflexStep { action: parse_wait(rest, whole)? }
+        _ => fail invalid(
+            "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll, drag, script or wait",
+        )
+    }
+    step.expect = expect
+    step
+}
+
+priv fn aimed_step(action: Action, referent: str, whole: str) -> ReflexStep fails { ReflexError } {
+    ReflexStep { action: action.clone(), referent: step_part(referent, "thing to act on", whole)? }
+}
+
+/// `text` without its quotes, which must leave something. `what` names it in the step `whole`.
+priv fn step_part(text: str, what: str, whole: str) -> str fails { ReflexError } {
+    let bare = text.trim()
+    if quoted_end(bare, 0) is .Some(end) && end == bare.len() {
+        bare = bare[1..end - 1].clone()
+    }
+    if bare.is_empty() {
+        fail invalid("step '$whole': the $what is missing")
+    }
+    bare
+}
+
+/// Names of keys that people write in other ways.
+pub const KEY_ALIASES: [(str, str); 36] = [
+    ("enter", "Return"), ("return", "Return"), ("esc", "Escape"), ("escape", "Escape"), ("del", "Delete"), ("delete", "Delete"),
+    ("ins", "Insert"), ("insert", "Insert"), ("space", "Space"), ("tab", "Tab"), ("backspace", "BackSpace"), ("home", "Home"),
+    ("end", "End"), ("pageup", "PageUp"), ("pagedown", "PageDown"), ("up", "Up"), ("down", "Down"), ("left", "Left"),
+    ("right", "Right"), ("menu", "Menu"), ("arrowup", "Up"), ("arrowdown", "Down"), ("arrowleft", "Left"), ("arrowright", "Right"),
+    ("f1", "F1"), ("f2", "F2"), ("f3", "F3"), ("f4", "F4"), ("f5", "F5"), ("f6", "F6"), ("f7", "F7"), ("f8", "F8"), ("f9", "F9"),
+    ("f10", "F10"), ("f11", "F11"), ("f12", "F12"),
+]
+
+/// Names of modifiers that people write in other ways.
+pub const MOD_ALIASES: [(str, str); 9] = [
+    ("ctrl", "Ctrl"), ("control", "Ctrl"), ("shift", "Shift"), ("alt", "Alt"), ("super", "Super"), ("meta", "Super"),
+    ("win", "Super"), ("cmd", "Super"), ("option", "Alt"),
+]
+
+/// The key and its modifiers in `chord`, such as `Ctrl+Shift+P`. A letter is the key it stands on, so its case tells nothing.
+priv fn parse_chord(chord: str, whole: str) -> Action fails { ReflexError } {
+    let parts = [p.trim() for p in step_part(chord, "key", whole)?.split("+")]
+    if parts.contains("") {
+        fail invalid("step '$whole': '${chord.trim()}' names no key")
+    }
+    let mods = [alias_of(parts[i], MOD_ALIASES) ?? parts[i].clone() for i in 0..parts.len() - 1]
+    .Key { key: known_key(parts[parts.len() - 1]), mods }
+}
+
+/// The key that people call `name`, or `name` itself when it has no other.
+priv fn known_key(name: str) -> str {
+    alias_of(name, KEY_ALIASES) ?? alias_of(name, MOD_ALIASES) ?? if name.len() == 1 { ascii_lower(name) } else { name.clone() }
+}
+
+pub fn alias_of(name: str, aliases: [(str, str)]) -> Option<str> {
+    let lower = ascii_lower(name)
+    for (alias, known) in aliases {
+        if alias == lower {
+            return .Some(known.clone())
+        }
+    }
+    .None
+}
+
+/// How far a scroll goes that does not tell: three notches of a wheel.
+priv const USUAL_SCROLL: f64 = 45.0
+
+/// Reads `down 30 on The list`, of which only the direction must be there.
+priv fn parse_scroll(rest: str, whole: str) -> ReflexStep fails { ReflexError } {
+    let (direction, tail) = first_word(rest)
+    let far = USUAL_SCROLL
+    let (word, after) = first_word(tail)
+    if !word.is_empty() && ascii_lower(word) != "on" {
+        far = std.num.parse_f64(word) catch { _ => fail invalid("step '$whole': '$word' is not how far to scroll") }
+        if !far.is_finite() || far <= 0.0 {
+            fail invalid("step '$whole': '$word' is not how far to scroll")
+        }
+        tail = after
+    }
+    let (dx, dy): (f64, f64) = match ascii_lower(direction) {
+        "down" => (0.0, far)
+        "up" => (0.0, -far)
+        "right" => (far, 0.0)
+        "left" => (-far, 0.0)
+        _ => fail invalid("step '$whole': scroll goes down, up, left or right, not '$direction'")
+    }
+    if tail.is_empty() {
+        return ReflexStep { action: .Scroll { dx, dy } }
+    }
+    let (on, referent) = first_word(tail)
+    if ascii_lower(on) != "on" {
+        fail invalid("step '$whole': 'on' comes before what to scroll, not '$on'")
+    }
+    aimed_step(.Scroll { dx, dy }, referent, whole)?
+}
+
+/// Reads `A to B`, where each is a point or what it looks like.
+priv fn parse_drag(rest: str, whole: str) -> ReflexStep fails { ReflexError } {
+    let at = veiled(rest).find(" to ") catch { _ => fail invalid("step '$whole': a drag goes from one thing 'to' another") }
+    let (from, onto) = (rest[0..at].clone(), rest[at + 4..rest.len()].clone())
+    let action: Action = if plain_point(onto) is .Some((x, y)) {
+        .Drag { to_x: .Some(x), to_y: .Some(y) }
+    } else {
+        .Drag { to_referent: step_part(onto, "end of the drag", whole)? }
+    }
+    if plain_point(from) is .Some((x, y)) {
+        return ReflexStep { action, at: .Some(DirectPoint { token: FrameToken { opaque: "" }, x, y }) }
+    }
+    aimed_step(action, from, whole)?
+}
+
+/// Reads `FILE ARGS`, where the arguments may be left out.
+priv fn parse_script(rest: str, whole: str) -> Action fails { ReflexError } {
+    let bare = rest.trim()
+    let end = quoted_end(bare, 0) ?? first_word(bare).0.len()
+    let given = bare[end..bare.len()].trim()
+    let args_json = json_args(if given.is_empty() { "{}" } else { given }) catch { e => fail invalid("step '$whole': ${error_text(e)}") }
+    .Script { path: .Some(step_part(bare[0..end], "file of the script", whole)?), args_json }
+}
+
+priv fn parse_ready(rest: str, whole: str) -> Action fails { ReflexError } {
+    let (timeout, after) = first_word(rest)
+    let (quiet, tail) = first_word(after)
+    let question = if timeout == "check" { rest.clone() } else if quiet == "check" { after } else { tail }
+    let (keyword, text) = first_word(question)
+    if !keyword.is_empty() && keyword != "check" { fail invalid("wait-ready expects timeout, quiet and check QUESTION") }
+    let check: Option<str> = if keyword == "check" { .Some(step_part(text, "readiness check", whole)?) } else { .None }
+    let timeout_ms = if timeout is "" | "check" { 5000 } else { std.num.parse_u64(timeout) ?? 0 }
+    if timeout_ms == 0 { fail invalid("wait-ready needs a positive timeout") }
+    let quiet_ms = if timeout == "check" || quiet is "" | "check" { 300 } else {
+        std.num.parse_u64(quiet) catch { _ => fail invalid("invalid quiet interval") }
+    }
+    .WaitReady { timeout_ms, quiet_ms, check }
+}
+
+/// Reads the milliseconds to wait at most, which may be left out.
+priv fn parse_wait(rest: str, whole: str) -> Action fails { ReflexError } {
+    if rest.is_empty() {
+        return .Wait {}
+    }
+    let refused = invalid("step '$whole': '$rest' is not how many milliseconds to wait")
+    let timeout_ms = std.num.parse_u64(rest) catch { _ => fail refused }
+    if timeout_ms == 0 {
+        fail refused
+    }
+    .Wait { timeout_ms }
+}
+
+/// The two numbers in `X,Y`.
+priv fn plain_point(text: str) -> Option<(f64, f64)> {
+    let parts = text.split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let x = std.num.parse_f64(parts[0].trim()) catch { std.Malformed { .. } => return .None }
+    let y = std.num.parse_f64(parts[1].trim()) catch { std.Malformed { .. } => return .None }
+    .Some((x, y))
+}
+
+/// The first word of `text`, and what comes after it. Both are trimmed, and may be empty.
+priv fn first_word(text: str) -> (str, str) {
+    let bare = text.trim()
+    let end = bare.find(" ") catch { std.NotFound {} => return (bare, "") }
+    (bare[0..end].clone(), bare[end..bare.len()].trim())
+}
+
+/// What is before and after the last `mark` in `text` outside of quotes. `mark` is in lower case.
+priv fn split_last(text: str, mark: str) -> Option<(str, str)> {
+    let at = veiled(text).rfind(mark) catch { std.NotFound {} => return .None }
+    .Some((text[0..at].clone(), text[at + mark.len()..text.len()].clone()))
+}
+
+/// `text` in lower case with all that is in quotes blotted out, byte for byte, to look for the words of a step in.
+priv fn veiled(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let end = quoted_end(text, i) ?? i
+        if end == i {
+            bytes.push_byte(lower_byte(text.byte(i)))
+            i += 1
+        }
+        while i < end {
+            bytes.push_byte('"')
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// The end of the quotation that begins at `start`, if one does. It begins and ends with a word, unlike the apostrophe in
+/// `don't`.
+priv fn quoted_end(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || (start > 0 && text.byte(start - 1) != ' ') {
+        return .None
+    }
+    let quote = text.byte(start)
+    if quote != '"' && quote != '\'' {
+        return .None
+    }
+    for i in start + 1..text.len() {
+        if text.byte(i) == quote && (i + 1 == text.len() || text.byte(i + 1) == ' ') {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() { bytes.push_byte(lower_byte(text.byte(i))) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Reads the JSON file at `path`.
+priv fn load_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { ReflexError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail invalid("cannot read '$path': ${kind.message()}")
+        std.Malformed { .. } => fail invalid("'$path' is not UTF-8")
+    }
+    std.json.decode<T>(text) catch { bad => fail invalid("'$path': ${bad.format()}") }
+}
+
+/// The code of the script that `source` names, and a name for it.
+priv fn load_script(source: ScriptSource) -> (str, str) needs { std.sys.Fs } fails { ReflexError } {
+    match source {
+        .File { path } => (path.clone(), read_script(path)?)
+        .Given { code } => ("<eval>", code.clone())
+    }
+}
+
+/// Tells how many records the journal at `path` holds, and how each of its runs ended.
+priv fn journal_summary(path: str) -> str needs { std.sys.Fs } fails { ReflexError } {
+    let records = read_journal(path) catch { e => fail .Journal { err: e } }
+    let started: u64 = 0
+    let ends = ""
+    for record in records {
+        match record.event {
+            .RunStarted { .. } => started += 1
+            .RunStopped { run_id, status, events_applied, reason, total_decider_calls, elapsed_ms, .. } => {
+                ends.push("$run_id ${std.json.encode(status)}: $events_applied events, $total_decider_calls decisions, $elapsed_ms ms: $reason\n")
+            }
+            _ => ()
+        }
+    }
+    "${records.len()} records, $started runs\n$ends"
+}
+
+/// `e` in a sentence for people.
+pub fn error_text(e: ReflexError) -> str {
+    match e {
+        .InvalidInput { detail } => detail.clone()
+        .Desktop { err: .Cancelled { .. } } => "Cancelled"
+        .Desktop { err: .NotFound { detail } } => detail.clone()
+        .Desktop { err: .Unsupported { detail } } => "not supported: $detail"
+        .Desktop { err: .InvalidToken { detail } } => "invalid token: $detail"
+        .Desktop { err: .Io { detail } | .Protocol { detail } } => detail.clone()
+        .Decider { err: .MissingApiKey } => "LIQUID_API_KEY is not set"
+        .Decider { err: .InvalidRequest { detail } } => "invalid decision request: $detail"
+        .Decider { err: .Http { status, detail } } => "the decision model answered with status $status: $detail"
+        .Decider { err: .Decode { detail } } => "the decision model answered in an unknown way: $detail"
+        .Journal { err: .Io { detail } } => detail.clone()
+        .Journal { err: .Decode { line, detail } } => "line $line of the journal: $detail"
+        .Encode { detail } => "cannot encode $detail"
+    }
+}
+
+priv fn take_slots(mut options: Map<str, str>) -> Map<str, str> fails { ReflexError } {
+    let .Some(s) = options.remove("--slot") else { return Map.new() }
+    plan_bindings(std.json.decode<Vec<str>>(s) catch { _ => fail invalid("invalid slots") })?
+}
+
+pub fn offline_output(command: CliCommand) -> str needs { std.sys.Fs } fails { ReflexError } {
+    match command {
+        .Report { journal, json } => {
+            let records = read_journal(journal) catch { e => fail .Journal { err: e } }
+            let r = journal_report(records)
+            if json { "${std.json.encode(r)}\n" } else { report_text(r) }
+        }
+        .Compile { journal, run_id, slots, format, out } => {
+            let records = read_journal(journal) catch { e => fail .Journal { err: e } }
+            let plan = compile_plan(records, slots, run_id)?
+            let text = if format == "ts" { plan_script(plan)? } else { "${std.json.encode(plan)}\n" }
+            if out is .Some(path) {
+                std.sys.write_text(path, text) catch { e => fail invalid("cannot write '$path': ${e.kind.message()}") }
+                return ""
+            }
+            text
+        }
+        _ => fail invalid("not an offline command")
+    }
+}

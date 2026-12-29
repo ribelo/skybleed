@@ -1,0 +1,590 @@
+/// The live [[Decider]]: Liquid AI's `d1.3` and `d1.3-ultra` over HTTPS, and `d1-2B` on this computer.
+namespace skybleed
+
+/// Liquid's decision endpoint.
+pub const LIQUID_ENDPOINT: str = "https://api.liquid.ai/decisions/v1/systemone"
+
+/// Phase 0 measured at most 1.1 s for a decision, so a much longer one is lost.
+priv const LIQUID_TIMEOUT_MS: u64 = 20_000
+
+/// How long to wait before a request that got no answer, or that the server failed on, is sent once more.
+priv const RETRY_AFTER_MS: i64 = 200
+
+/// The most passages that one question may ask for.
+priv const MAX_SPANS: u32 = 64
+
+/// How much of a refusal's body goes into an error.
+priv const MAX_ERROR_DETAIL: u64 = 512
+
+// The API's own JSON.
+
+@derive(std.Json)
+priv struct WireRequest {
+    model: str
+    state: str
+    images: Vec<str>
+    questions: Map<str, WireQuestion>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum WireQuestion {
+    Noul { instructions: str, @std.Json(omit_empty: true) criteria: Option<WireNoulCriteria> }
+    Choice {
+        instructions: str
+        criteria: Map<str, str>
+        @std.Json(omit_empty: true) multiple: Option<bool>
+        @std.Json(omit_empty: true) order: Option<bool>
+        @std.Json(omit_empty: true) top: Option<u32>
+    }
+    Box { instructions: str }
+    Boxes { instructions: str, max: u32 }
+    Text { instructions: str }
+    Spans { instructions: str, max: u32 }
+}
+
+/// What yes and no mean.
+@derive(std.Json)
+priv struct WireNoulCriteria {
+    @std.Json(rename: "true", omit_empty: true)
+    yes: Option<str>
+    @std.Json(rename: "false", omit_empty: true)
+    no: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireResponse {
+    model: str
+    answers: Map<str, WireAnswer>
+    usage: WireUsage
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum WireAnswer {
+    Noul { noul: f64 }
+    /// A question for several options is answered with `choices` alone, and any other with `choice` and `confidence`.
+    Choice {
+        choice: Option<str> = .None
+        confidence: Option<f64> = .None
+        probabilities: Map<str, f64> = Map.new()
+        choices: Option<Vec<str>> = .None
+        order: Option<Vec<str>> = .None
+    }
+    Box { @std.Json(rename: "box") rect: Option<NormBox>, found: f64, confidence: f64 }
+    Boxes { boxes: Vec<WireDetectedBox>, count: u32, at_least: bool }
+    Text { text: Option<str>, found: f64 }
+    Spans { spans: Vec<WireDetectedSpan>, count: u32, at_least: bool }
+}
+
+@derive(std.Json)
+priv struct WireDetectedSpan {
+    text: str
+    found: f64
+}
+
+@derive(Copy, std.Json)
+priv struct WireDetectedBox {
+    @std.Json(rename: "box")
+    rect: NormBox
+    found: f64
+    confidence: f64
+}
+
+@derive(Copy, std.Json)
+priv struct WireUsage {
+    input_tokens: u64
+    cost: f64
+}
+
+/// The API key in `LIQUID_API_KEY`, unless that is unset or empty.
+pub fn liquid_api_key_from_env() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("LIQUID_API_KEY")
+}
+
+/// Asks `endpoint` with `api_key`, which only a server on this computer can do without. A
+/// request without an answer, or with a status from 500 to 599, is sent once more, and then every failure is reported.
+pub layer Decider.Liquid(api_key: str, endpoint: str): Decider needs { http.Client, std.sys.Clock } {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } { ask_endpoint(endpoint, api_key, req)? }
+}
+
+/// Asks the server on this computer at `local_endpoint` what is for [[ModelTier.Local]], and `remote_endpoint` with
+/// `api_key` all else. The key never goes to `local_endpoint`.
+pub layer Decider.Tiered(local_endpoint: Option<str>, api_key: str, remote_endpoint: str): Decider
+    needs { http.Client, std.sys.Clock }
+{
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
+        if req.model != .Local {
+            return ask_endpoint(remote_endpoint, api_key, req)?
+        }
+        let .Some(endpoint) = local_endpoint else {
+            fail .InvalidRequest { detail: "the local model has no endpoint" }
+        }
+        ask_endpoint(endpoint, "", req)?
+    }
+}
+
+priv fn ask_endpoint(endpoint: str, api_key: str, req: DecideRequest) -> DecideResponse
+    needs { http.Client, std.sys.Clock }
+    fails { DeciderError }
+{
+    if api_key.is_empty() && !is_loopback(endpoint) {
+        fail .MissingApiKey
+    }
+    let body = encode_decide_request(req)?
+    let options = http.RequestOptions {
+        bearer: if api_key.is_empty() { .None } else { .Some(api_key.clone()) },
+        timeout: .Some(http.ClientTimeout {
+            headers_ms: LIQUID_TIMEOUT_MS, total_ms: LIQUID_TIMEOUT_MS, idle_ms: LIQUID_TIMEOUT_MS,
+        }),
+    }
+    let asked_ns = std.sys.Clock.now()
+    let answered = post_once(endpoint, body, options) catch {
+        DeciderError.Http { status, .. } if is_transient(status) => {
+            std.sys.Clock.sleep(std.time.Duration { ns: RETRY_AFTER_MS * 1_000_000 })
+            post_once(endpoint, body, options)?
+        }
+        e => fail e
+    }
+    let latency_ms = std.sys.Clock.now().saturating_sub(asked_ns) / 1_000_000
+    decode_decide_response(req.questions, answered, latency_ms)?
+}
+
+/// The body of the answer to one request. Anything but success fails.
+priv fn post_once(endpoint: str, body: str, options: http.RequestOptions) -> Vec<u8> needs { http.Client } fails { DeciderError } {
+    let reply = http.Client.post(endpoint, .Json { data: body.clone() }, options) catch {
+        // Status 0: there was no answer. The description names no header, so the key stays out of it.
+        e => fail .Http { status: e.status() ?? 0, detail: e.describe() }
+    }
+    if !reply.is_ok() {
+        fail .Http { status: reply.status, detail: excerpt(std.text.from_utf8_lossy(reply.bytes())) }
+    }
+    reply.bytes().to_vec()
+}
+
+/// Whether the same request may do better next time. One that the server refused does not.
+priv fn is_transient(status: u16) -> bool { status == 0 || (status >= 500 && status <= 599) }
+
+/// Whether `endpoint` is plain HTTP to this computer.
+pub fn is_loopback(endpoint: str) -> bool {
+    endpoint.starts_with("http://") && loopback_host(endpoint)
+}
+
+pub fn loopback_host(endpoint: str) -> bool {
+    let .Ok(url) = try http.parse_url(endpoint) else { return false }
+    url.host is "127.0.0.1" | "localhost" | "[::1]"
+}
+
+pub fn model_access(given: ModelAccess) -> ModelAccess needs { std.sys.Env } fails { DeciderError } {
+    let access = given.clone()
+    if !access.auto && access.openai_model.is_none() { access.openai_model = std.sys.Env.var_non_empty("OPENAI_MODEL") }
+    if !access.auto && (given.openai_model.is_some() || access.local_endpoint.is_none() || access.offline) {
+        if access.openai_url.is_none() { access.openai_url = std.sys.Env.var_non_empty("OPENAI_BASE_URL") }
+        if access.openai_url.is_none() && access.openai_model.is_some() && (access.local_endpoint.is_none() || given.openai_model.is_some()) {
+            access.openai_url = .Some("https://api.openai.com/v1")
+        }
+    }
+    if access.offline {
+        for endpoint in [Option.Some(access.endpoint.clone()), access.local_endpoint.clone(), access.openai_url.clone()] {
+            if endpoint is .Some(url) && !loopback_host(url) {
+                fail .InvalidRequest { detail: "--offline requires a loopback URL (127.0.0.1, localhost or [::1])" }
+            }
+        }
+    }
+    access
+}
+
+/// Resolve discovery only for a real question, and reuse its answer for this session.
+pub layer ConfiguredDecider(access: ModelAccess, liquid_key: str, chat_key: str): Decider needs { http.Client, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<Option<ModelAccess>>> = std.sync.Shared.new_mutex(Option<ModelAccess>.None)
+
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
+        if access.auto && (access.offline || req.model == .Local) {
+            let choice = cache.with_mutex(|mut selection: Option<ModelAccess>| -> ModelAccess {
+                if selection is .Some(found) { return found.clone() }
+                let found = auto_model(access.openai_model)?
+                selection = .Some(found.clone())
+                found
+            })
+            if choice.openai_url is .Some(base) { return ask_chat(base, choice.openai_model ?? "", "", req)? }
+            return ask_endpoint(LOCAL_ENDPOINT, "", DecideRequest { model: .Local, ..req.clone() })?
+        }
+        if access.openai_url is .Some(base) {
+            return ask_chat(base, access.openai_model ?? "", if access.offline { "" } else { chat_key }, req)?
+        }
+        if access.offline || req.model == .Local {
+            let .Some(local) = access.local_endpoint else { fail .InvalidRequest { detail: "the local model has no endpoint" } }
+            return ask_endpoint(local, "", DecideRequest { model: .Local, ..req.clone() })?
+        }
+        ask_endpoint(access.endpoint, liquid_key, req)?
+    }
+}
+
+priv fn excerpt(text: str) -> str {
+    if text.len() <= MAX_ERROR_DETAIL {
+        return text.clone()
+    }
+    "${text[0..text.floor_char_boundary(MAX_ERROR_DETAIL)]}..."
+}
+
+/// Refuses what the API would refuse, and what would lose an answer.
+priv fn check_decide_request(req: DecideRequest) fails { DeciderError } {
+    if req.questions.is_empty() {
+        fail .InvalidRequest { detail: "no question" }
+    }
+    let names: Set<str> = Set.new()
+    for asked in req.questions {
+        if !names.insert(asked.name.clone()) {
+            fail .InvalidRequest { detail: "two questions are named '${asked.name}'" }
+        }
+        if asked.question is .Box { .. } | .Boxes { .. } && req.images.len() != 1 {
+            fail .InvalidRequest {
+                detail: "question '${asked.name}' asks for a box, which needs exactly one image, not ${req.images.len()}",
+            }
+        }
+        match asked.question {
+            .Choice { multiple, order, .. } if multiple && order => {
+                fail .InvalidRequest { detail: "question '${asked.name}' asks for several options, which have no order" }
+            }
+            .Choice { order, top: .Some(top), .. } if !order || top == 0 => {
+                fail .InvalidRequest { detail: "question '${asked.name}' asks for the top $top, which needs an order and at least 1" }
+            }
+            .Spans { max, .. } if max == 0 || max > MAX_SPANS => {
+                fail .InvalidRequest { detail: "question '${asked.name}' asks for $max spans, not 1 to $MAX_SPANS" }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The request body for `req`.
+priv fn encode_decide_request(req: DecideRequest) -> str fails { DeciderError } {
+    check_decide_request(req)?
+    let questions: Map<str, WireQuestion> = Map.new()
+    for asked in req.questions {
+        questions.insert(asked.name.clone(), wire_question(asked.question))
+    }
+    std.json.encode(WireRequest {
+        model: req.model.slug(),
+        state: req.state.clone(),
+        images: ["data:${i.media_type};base64,${std.enc.base64_str(i.bytes, .Standard)}" for i in req.images],
+        questions,
+    })
+}
+
+priv fn wire_question(question: Question) -> WireQuestion {
+    match question {
+        .Noul { instructions, true_criteria, false_criteria } => {
+            let criteria: Option<WireNoulCriteria> = if true_criteria is .None && false_criteria is .None {
+                .None
+            } else {
+                .Some(WireNoulCriteria { yes: true_criteria.clone(), no: false_criteria.clone() })
+            }
+            .Noul { instructions: instructions.clone(), criteria }
+        }
+        .Choice { instructions, options, multiple, order, top } => {
+            let criteria: Map<str, str> = Map.new()
+            for option in options {
+                criteria.insert(option.name.clone(), option.description.clone())
+            }
+            .Choice {
+                instructions: instructions.clone(), criteria,
+                multiple: if multiple { .Some(true) } else { .None },
+                order: if order { .Some(true) } else { .None },
+                top,
+            }
+        }
+        .Box { instructions } => .Box { instructions: instructions.clone() }
+        .Boxes { instructions, max } => .Boxes { instructions: instructions.clone(), max }
+        .Text { instructions } => .Text { instructions: instructions.clone() }
+        .Spans { instructions, max } => .Spans { instructions: instructions.clone(), max }
+    }
+}
+
+/// Reads the answers to `questions`, in their order, out of the response `body`.
+priv fn decode_decide_response(questions: Vec<NamedQuestion>, body: [u8], latency_ms: u64) -> DecideResponse
+    fails { DeciderError }
+{
+    let wire = std.json.decode_bytes<WireResponse>(body) catch { bad => fail .Decode { detail: bad.format() } }
+    let answers: Vec<NamedAnswer> = []
+    for asked in questions {
+        let .Some(given) = wire.answers.get_view(asked.name) else {
+            fail .Decode { detail: "no answer to '${asked.name}'" }
+        }
+        answers.push(NamedAnswer { name: asked.name.clone(), answer: read_answer(asked, given)? })
+    }
+    DecideResponse {
+        model: wire.model.clone(),
+        answers,
+        input_tokens: wire.usage.input_tokens,
+        cost_usd: wire.usage.cost,
+        latency_ms,
+    }
+}
+
+/// `given` as the answer to `asked`. An answer of another kind, or a number that is none of a probability, fails.
+priv fn read_answer(asked: NamedQuestion, given: WireAnswer) -> Answer fails { DeciderError } {
+    let name = asked.name.clone()
+    match (asked.question, given) {
+        (.Noul { .. }, .Noul { noul }) => .Noul { prob: probability(name, noul)? }
+        (.Choice { options, multiple, order: ordered, .. }, .Choice { choice, confidence, probabilities, choices, order }) => {
+            let probs: Vec<ChoiceProb> = []
+            for (option, prob) in probabilities.entries() {
+                probs.push(ChoiceProb { name: option.clone(), prob: probability(name, prob)? })
+            }
+            if multiple {
+                let .Some(several) = choices else { fail .Decode { detail: "'$name' has no choices" } }
+                return .Choice { probs, choices: known_options(name, options, several)? }
+            }
+            let .Some(one) = choice else { fail .Decode { detail: "'$name' has no choice" } }
+            let .Some(sure) = confidence else { fail .Decode { detail: "'$name' has no confidence" } }
+            let ranked: Vec<str> = []
+            if ordered {
+                let .Some(told) = order else { fail .Decode { detail: "'$name' has no order" } }
+                ranked = known_options(name, options, told)?
+            }
+            .Choice {
+                choice: known_options(name, options, [one.clone()])?[0].clone(), confidence: probability(name, sure)?, probs, order: ranked,
+            }
+        }
+        (.Box { .. }, .Box { rect, found, confidence }) => {
+            if rect is .Some(r) {
+                check_norm_box(name, r)?
+            }
+            .Box { rect, found: probability(name, found)?, confidence: probability(name, confidence)? }
+        }
+        (.Boxes { .. }, .Boxes { boxes, count, at_least }) => {
+            let detected: Vec<DetectedBox> = []
+            for b in boxes {
+                check_norm_box(name, b.rect)?
+                detected.push(DetectedBox {
+                    rect: b.rect, found: probability(name, b.found)?, confidence: probability(name, b.confidence)?,
+                })
+            }
+            .Boxes { boxes: detected, count, at_least }
+        }
+        (.Text { .. }, .Text { text, found }) => .Text { text: text.clone(), found: probability(name, found)? }
+        (.Spans { .. }, .Spans { spans, count, at_least }) => {
+            .Spans { spans: [DetectedSpan { text: s.text.clone(), found: probability(name, s.found)? } for s in spans], count, at_least }
+        }
+        _ => fail .Decode { detail: "the answer to '$name' is of another type" }
+    }
+}
+
+/// `chosen`, once all of it is known to be among `options`.
+priv fn known_options(name: str, options: Vec<ChoiceOption>, chosen: Vec<str>) -> Vec<str> fails { DeciderError } {
+    for choice in chosen {
+        if !options.any(|o| o.name == choice) {
+            fail .Decode { detail: "'$name' chose '$choice', which is no option" }
+        }
+    }
+    chosen.clone()
+}
+
+priv fn probability(name: str, value: f64) -> f64 fails { DeciderError } {
+    if !(value >= 0.0 && value <= 1.0) {
+        fail .Decode { detail: "'$name' has the probability $value" }
+    }
+    value
+}
+
+/// Fails unless `b` lies in the image, so that no click made from it can miss the window.
+priv fn check_norm_box(name: str, b: NormBox) fails { DeciderError } {
+    let inside = b.left >= 0.0 && b.left <= b.right && b.right <= 1.0 && b.top >= 0.0 && b.top <= b.bottom && b.bottom <= 1.0
+    if !inside {
+        fail .Decode { detail: "'$name' has a box outside the image" }
+    }
+}
+
+// OpenAI-compatible vision: the response schema names exactly the requested
+// answers. Confidence fields are estimates, never token probabilities.
+priv const SCORE_SCHEMA: str = r#"{"type":"number","minimum":0,"maximum":1}"#
+priv const COORD_SCHEMA: str = r#"{"type":"number"}"#
+
+priv fn object_schema(fields: Vec<(str, str)>) -> str {
+    let properties = std.text.join(["${std.json.encode(k)}:$v" for (k, v) in fields], ",")
+    let required = std.json.encode([k.clone() for (k, _) in fields])
+    "{\"type\":\"object\",\"properties\":{$properties},\"required\":$required,\"additionalProperties\":false}"
+}
+
+priv fn enum_schema(names: Vec<str>) -> str {
+    "{\"type\":\"string\",\"enum\":${std.json.encode(names)}}"
+}
+
+priv fn answer_schema(question: Question) -> str {
+    let rect = object_schema([("left", COORD_SCHEMA), ("top", COORD_SCHEMA), ("right", COORD_SCHEMA), ("bottom", COORD_SCHEMA)])
+    match question {
+        .Noul { .. } => object_schema([("type", enum_schema(["noul"])), ("noul", SCORE_SCHEMA)])
+        .Choice { options, multiple, order, .. } => {
+            let option = enum_schema([o.name.clone() for o in options])
+            let list = "{\"type\":\"array\",\"items\":$option}"
+            let fields: Vec<(str, str)> = [("type", enum_schema(["choice"]))]
+            if multiple { fields.push(("choices", list)) } else {
+                fields.push(("choice", option))
+                fields.push(("confidence", SCORE_SCHEMA))
+                if order { fields.push(("order", list)) }
+            }
+            object_schema(fields)
+        }
+        .Box { .. } => object_schema([
+            ("type", enum_schema(["box"])), ("box", "{\"anyOf\":[$rect,{\"type\":\"null\"}]}"),
+            ("found", SCORE_SCHEMA), ("confidence", SCORE_SCHEMA),
+        ])
+        .Text { .. } => object_schema([
+            ("type", enum_schema(["text"])), ("text", r#"{"type":["string","null"]}"#), ("found", SCORE_SCHEMA),
+        ])
+        .Boxes { max, .. } | .Spans { max, .. } => {
+            let boxes = question is .Boxes { .. }
+            let kind = if boxes { "boxes" } else { "spans" }
+            let item = if boxes {
+                object_schema([("box", rect), ("found", SCORE_SCHEMA), ("confidence", SCORE_SCHEMA)])
+            } else { object_schema([("text", r#"{"type":"string"}"#), ("found", SCORE_SCHEMA)]) }
+            object_schema([
+                ("type", enum_schema([kind.clone()])), (kind, "{\"type\":\"array\",\"items\":$item,\"maxItems\":$max}"),
+                ("count", r#"{"type":"integer","minimum":0}"#), ("at_least", r#"{"type":"boolean"}"#),
+            ])
+        }
+    }
+}
+
+priv fn chat_body(req: DecideRequest, model: str) -> str fails { DeciderError } {
+    check_decide_request(req)?
+    let questions: Map<str, WireQuestion> = Map.new()
+    let fields: Vec<(str, str)> = []
+    for asked in req.questions {
+        questions.insert(asked.name.clone(), wire_question(asked.question))
+        fields.push((asked.name.clone(), answer_schema(asked.question)))
+    }
+    let schema = object_schema([("answers", object_schema(fields))])
+    let prompt = "Answer only the typed questions. noul is the probability of yes. Estimate found and confidence from 0 to 1. Use null for missing box or text. Give box edges in 0..1000 image coordinates. State: ${req.state}\nQuestions: ${std.json.encode(questions)}"
+    let content = "{\"type\":\"text\",\"text\":${std.json.encode(prompt)}}"
+    for img in req.images {
+        let url = "data:${img.media_type};base64,${std.enc.base64_str(img.bytes, .Standard)}"
+        content.push(",{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode(url)}}}")
+    }
+    """
+    {"model":${std.json.encode(model)},"messages":[{"role":"user","content":[$content]}],
+    "response_format":{"type":"json_schema","json_schema":{"name":"skybleed","strict":true,"schema":$schema}}}
+    """
+}
+
+@derive(std.Json)
+priv struct ChatReply {
+    model: str = ""
+    choices: Vec<ChatChoice>
+    usage: Option<ChatUsage> = .None
+}
+@derive(std.Json)
+priv struct ChatChoice { message: ChatMessage }
+@derive(std.Json)
+priv struct ChatMessage { content: str }
+@derive(Copy, std.Json)
+priv struct ChatUsage { prompt_tokens: u64 = 0 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatAnswers { answers: Map<str, WireAnswer> }
+
+/// The image may be a zoom crop, so use its PNG IHDR rather than the desktop size.
+priv fn image_extent(images: Vec<ImageBlob>) -> (f64, f64) {
+    if images.is_empty() || images[0].media_type != "image/png" || images[0].bytes.len() < 24 { return (1000.0, 1000.0) }
+    let width: u64 = 0
+    let height: u64 = 0
+    for i in 16..20 {
+        width = 256 * width + images[0].bytes[i].to_u64()
+        height = 256 * height + images[0].bytes[i + 4].to_u64()
+    }
+    (std.num.max(1, width).to_f64(), std.num.max(1, height).to_f64())
+}
+
+/// Prefer unit coordinates, then the requested 1000-grid. A fractional
+/// overshoot is ambiguous, not a subpixel target near the origin. Only use
+/// pixels when the grid cannot fit the box and both image dimensions can.
+priv fn normalize_rect(rect: NormBox, extent: (f64, f64)) -> NormBox fails { DeciderError } {
+    if !rect.left.is_finite() || !rect.top.is_finite() || !rect.right.is_finite() || !rect.bottom.is_finite()
+        || rect.left < 0.0 || rect.top < 0.0 || rect.left >= rect.right || rect.top >= rect.bottom {
+        fail .Decode { detail: "invalid box edges" }
+    }
+    let largest = std.num.max(rect.right, rect.bottom)
+    if largest <= 1.0 { return rect }
+    if largest < 2.0 { fail .Decode { detail: "ambiguous box scale" } }
+    let (w, h): (f64, f64) = if largest <= 1000.0 { (1000.0, 1000.0) } else { extent }
+    if rect.right > w || rect.bottom > h { fail .Decode { detail: "box outside the image" } }
+    NormBox { left: rect.left / w, top: rect.top / h, right: rect.right / w, bottom: rect.bottom / h }
+}
+
+priv fn chat_answer(asked: NamedQuestion, answer: WireAnswer, extent: (f64, f64)) -> Answer fails { DeciderError } {
+    match answer {
+        .Box { rect: .Some(r), found, confidence } => read_answer(asked, .Box { rect: .Some(normalize_rect(r, extent)?), found, confidence })?
+        .Boxes { boxes, count, at_least } => {
+            let normalized = [WireDetectedBox { rect: normalize_rect(b.rect, extent)?, ..b } for b in boxes]
+            read_answer(asked, .Boxes { boxes: normalized, count, at_least })?
+        }
+        _ => read_answer(asked, answer)?
+    }
+}
+
+priv fn ask_chat(base: str, model: str, key: str, req: DecideRequest) -> DecideResponse
+    needs { http.Client, std.sys.Clock } fails { DeciderError }
+{
+    if model.is_empty() { fail .InvalidRequest { detail: "set --openai-model or OPENAI_MODEL" } }
+    let url = if base.ends_with("/chat/completions") { base.clone() } else if base.ends_with("/") {
+        "${base}chat/completions"
+    } else { "$base/chat/completions" }
+    let body = chat_body(req, model)?
+    let start = monotonic_ms()
+    let bytes = post_once(url, body, http.RequestOptions {
+        bearer: if key.is_empty() { .None } else { .Some(key.clone()) },
+        timeout: .Some(http.ClientTimeout { headers_ms: 60_000, total_ms: 60_000, idle_ms: 60_000 }),
+    })?
+    let reply = std.json.decode_bytes<ChatReply>(bytes) catch { bad => fail .Decode { detail: bad.format() } }
+    let .Some(choice) = reply.choices.get_view(0) else { fail .Decode { detail: "no chat completion" } }
+    let result = std.json.decode<ChatAnswers>(choice.message.content) catch { bad => fail .Decode { detail: bad.format() } }
+    if result.answers.len() != req.questions.len() { fail .Decode { detail: "wrong number of answers" } }
+    let answers: Vec<NamedAnswer> = []
+    let extent = image_extent(req.images)
+    for asked in req.questions {
+        let .Some(value) = result.answers.get_view(asked.name) else { fail .Decode { detail: "missing answer to ${asked.name}" } }
+        answers.push(NamedAnswer { name: asked.name.clone(), answer: chat_answer(asked, value, extent)? })
+    }
+    DecideResponse {
+        model: if reply.model.is_empty() { model.clone() } else { reply.model.clone() }, answers, calibrated: false,
+        input_tokens: if reply.usage is .Some(u) { u.prompt_tokens } else { 0 }, cost_usd: 0.0,
+        latency_ms: monotonic_ms().saturating_sub(start),
+    }
+}
+
+pub layer Decider.OpenAICompat(base: str, model: str, api_key: str): Decider needs { http.Client, std.sys.Clock } {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } { ask_chat(base, model, api_key, req)? }
+}
+
+pub const HEALTH: str = "http://127.0.0.1:8712/health"
+
+pub const OLLAMA: str = "http://127.0.0.1:11434/v1"
+
+pub const LM_STUDIO: str = "http://127.0.0.1:1234/v1"
+
+@derive(std.Json)
+pub struct ModelListing { data: Vec<ListedModel> }
+
+@derive(std.Json)
+pub struct ListedModel { id: str }
+
+pub fn probe(url: str) -> Option<Vec<u8>> needs { http.Client } {
+    let .Ok(reply) = try http.Client.get(url, http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { headers_ms: 250, total_ms: 250, idle_ms: 250 }),
+    }) else { return .None }
+    if reply.is_ok() { .Some(reply.bytes().to_vec()) } else { .None }
+}
+
+pub fn auto_model(preferred: Option<str>) -> ModelAccess needs { http.Client } fails { DeciderError } {
+    if probe(HEALTH).is_some() { return ModelAccess { local_endpoint: .Some(LOCAL_ENDPOINT.clone()) } }
+    for base in [OLLAMA, LM_STUDIO] {
+        let .Some(bytes) = probe("$base/models") else { continue }
+        let .Ok(listing) = try std.json.decode_bytes<ModelListing>(bytes) else { continue }
+        if preferred is .Some(id) { return ModelAccess { openai_url: .Some(base.clone()), openai_model: .Some(id.clone()) } }
+        for model in listing.data {
+            if !model.id.is_empty() { return ModelAccess { openai_url: .Some(base.clone()), openai_model: .Some(model.id.clone()) } }
+        }
+    }
+    fail .InvalidRequest { detail: "--local auto found no model on ports 8712, 11434 or 1234; run skybleed doctor" }
+}

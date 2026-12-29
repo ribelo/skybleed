@@ -1,0 +1,125 @@
+/// Optional journal and image redaction. No inspection or change of input events.
+namespace skybleed
+
+priv fn parse_mask(spec: str) -> Rect fails { ReflexError } {
+    let parts = spec.split(",")
+    let bad = invalid("--redact-rect needs x,y,width,height in pixels")
+    if parts.len() != 4 { fail bad }
+    let values = [std.num.parse_i64(part) catch { _ => fail bad } for part in parts]
+    for i in 0..4 {
+        let n = values[i]
+        if i < 2 && (n < -2147483648 || n > 2147483647) { fail bad }
+        if i >= 2 && (n < 1 || n > 4294967295) { fail bad }
+    }
+    Rect { x: values[0].to_i32(), y: values[1].to_i32(), width: values[2].to_u32(), height: values[3].to_u32() }
+}
+
+/// Clip before indexing, including negative origins and rectangles wholly outside.
+pub fn redact_frame_rects(frame: DesktopFrame, rects: Vec<Rect>) -> DesktopFrame {
+    let masked = frame.clone()
+    let stride = frame.width.to_u64()
+    for r in rects {
+        let left = std.num.max(0, r.x.to_i64()).to_u64()
+        let top = std.num.max(0, r.y.to_i64()).to_u64()
+        let right = std.num.clamp(r.x.to_i64() + r.width.to_i64(), 0, stride.to_i64()).to_u64()
+        let bottom = std.num.clamp(r.y.to_i64() + r.height.to_i64(), 0, frame.height.to_i64()).to_u64()
+        if left >= right || top >= bottom { continue }
+        for y in top..bottom {
+            for x in left..right {
+                let offset = 4 * (y * stride + x)
+                if offset + 3 >= masked.rgba.len() { return masked }
+                masked.rgba[offset] = 0
+                masked.rgba[offset + 1] = 0
+                masked.rgba[offset + 2] = 0
+                masked.rgba[offset + 3] = 255
+            }
+        }
+    }
+    masked
+}
+
+/// Mask before any crops, PNG caches, script captures or model requests. The
+/// adapter still verifies freshness with its original pixels and token.
+pub layer MaskedDesktop(rects: Vec<Rect>): Desktop needs { Desktop } {
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let frame = Desktop.capture(target, include_popups)?
+        if rects.is_empty() { return frame }
+        redact_frame_rects(frame, rects)
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        Desktop.act(target, basis, events, guard)?
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }
+}
+
+pub fn sensitive_values() -> Vec<str> needs { std.sys.Env } {
+    let values: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? ""
+        if name.ends_with("_KEY") || name.ends_with("_TOKEN") || name.ends_with("_SECRET") {
+            let value = entry.value.to_str() ?? ""
+            if value.len() >= 8 { values.push(value) }
+        }
+    }
+    values
+}
+
+priv fn secret_prefix(rest: view str) -> u64 {
+    match rest.byte(0) {
+        's' if rest.starts_with("sk-") => 3
+        's' if rest.starts_with("sk_live_") || rest.starts_with("sk_test_") => 8
+        'g' if rest.starts_with("ghp_") || rest.starts_with("gho_") || rest.starts_with("ghu_") || rest.starts_with("ghs_") || rest.starts_with("ghr_") => 4
+        'g' if rest.starts_with("github_pat_") => 11
+        'A' if rest.starts_with("AIza") || rest.starts_with("AKIA") || rest.starts_with("ASIA") => 4
+        'l' if rest.starts_with("liquid_") => 7
+        'x' if rest.starts_with("xoxb-") || rest.starts_with("xoxp-") => 5
+        'B' if rest.starts_with("Bearer ") => 7
+        'B' if rest.starts_with("Basic ") => 6
+        'e' if rest.starts_with("eyJ") => 3
+        _ => 0
+    }
+}
+
+priv fn ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn token_byte(b: u8) -> bool {
+    ascii_alnum(b) || b is '-' | '_' | '.' | '/' | '+' | '=' | '~'
+}
+
+/// The byte scan consumes a whole token after each prefix match. Explicit
+/// values are literal strings, not expressions or restricted to token bytes.
+pub fn redact_text(text: str, values: Vec<str>) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if !text.is_char_boundary(i) { i += 1; continue }
+        let rest: view str = text[i..text.len()]
+        let prefix = if i == 0 || !ascii_alnum(text.byte(i - 1)) { secret_prefix(rest) } else { 0 }
+        let end = i
+        if prefix > 0 {
+            let cursor = i + prefix
+            while cursor < text.len() && token_byte(text.byte(cursor)) { cursor += 1 }
+            if cursor > i + prefix { end = cursor }
+        }
+        for value in values {
+            if !value.is_empty() && value.byte(0) == text.byte(i) && rest.starts_with(value) {
+                end = std.num.max(end, i + value.len())
+            }
+        }
+        if end == i { i += 1; continue }
+        out.push(text[start..i])
+        out.push("[REDACTED]")
+        start = end
+        i = end
+    }
+    out.push(text[start..text.len()])
+    out
+}

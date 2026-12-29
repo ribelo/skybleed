@@ -1,0 +1,171 @@
+/// The `skybleed` program: looks at the windows of a niri, bleed or argos session, takes planned steps in them, goes for a goal
+/// there, runs scripts, or serves that to MCP clients.
+namespace skybleed
+
+priv const NATIVE_ONLY: str = "win/macos backend is not available on Linux"
+
+priv fn unavailable_backend() -> u8 needs { std.sys.Stdio } {
+    report_failure(.Desktop { err: .Unsupported { detail: NATIVE_ONLY } })
+}
+
+/// Exits 0 on success, 1 when a run stopped before its last step or its goal, a script failed, or on a failure, 2 on bad usage.
+pub fn main() -> u8
+    needs {
+        std.sys.Threads, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Signals
+    }
+{
+    let control = RunControl.new()
+    defer control.close()
+    let args = std.os.args()
+    if args.len() > 0 && args[0] is "--help" | "-h" {
+        return print_out(cli_usage(), 0)
+    }
+    if args.len() > 0 && args[0] is "--version" | "-V" {
+        return print_out("skybleed ${version()}\n", 0)
+    }
+    let command = parse_cli_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed: ${error_text(e)}\n\n${cli_usage()}")
+            return EXIT_USAGE
+        }
+    }
+    let (backend, access) = match command {
+        .Replay { backend, access, .. } | .Look { backend, access, .. } | .Run { backend, access, .. } | .Do { backend, access, .. }
+        | .Eval { backend, access, .. } | .Mcp { backend, access, .. } => {
+            (backend.clone(), access.clone())
+        }
+        .Grid { backend, .. } | .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
+        .Serve { socket, backend } => {
+            if backend is .Win | .MacOS { return unavailable_backend() }
+            let signals = std.sys.Signals.open([.Int, .Term]) catch { e => return report_failure(.Desktop { err: broker_io(e) }) }
+            defer { std.sys.Signals.close(move signals) ?? () }
+            return provide { std.tasks.PoolTasks, bwl.ScmSys } {
+                run_broker(socket, backend, signals) catch { e => return report_failure(.Desktop { err: e }) }
+                0
+            }
+        }
+        .Doctor { json } => {
+            let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+            return provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), bwl.ScmSys } {
+                let (report, status) = doctor(json)
+                print_out(report, status)
+            }
+        }
+        .Connect { client, backend, path, dry_run } => {
+            if backend is .Win | .MacOS { return unavailable_backend() }
+            let text = connect_client(client, backend, path, dry_run) catch { e => return report_failure(e) }
+            return print_out(text, 0)
+        }
+        .Compile { .. } | .Report { .. } => return print_out(offline_output(command) catch { e => return report_failure(e) }, 0)
+        .Journal { path } => return print_journal(path)
+        .Types => return print_out(skybleed_dts(), 0)
+    }
+    if backend is .Win | .MacOS { return unavailable_backend() }
+    // Only a question to a hosted model needs the key, so a missing one fails there.
+    access = model_access(access) catch { e => return report_failure(.Decider { err: e }) }
+    let api_key = liquid_api_key_from_env() ?? ""
+    let chat_key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
+    // The client refuses plain HTTP and local addresses unless told otherwise.
+    let nearby = access.auto || (access.openai_url is .Some(url) && loopback_host(url)) || is_loopback(access.endpoint) || (access.local_endpoint is .Some(local) && is_loopback(local))
+    let secrets: Option<Vec<str>> = if access.redact { .Some(sensitive_values()) } else { .None }
+    let reach = http.ClientReactorConfig.default().with_allow_http(nearby).with_allow_private_ips(nearby)
+    provide {
+        std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reach), bwl.ScmSys,
+        ConfiguredDecider(access, api_key, chat_key)
+    } {
+        match backend {
+            .Win | .MacOS => unavailable_backend()
+            .Broker { socket } => provide { bwl.SocketIo.Live } {
+                let path = broker_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
+                let _ = broker_caps(path) catch { e => return report_failure(.Desktop { err: e }) }
+                provide { Desktop.Broker(path), MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+            }
+            .Bleed { socket } => {
+                let path = bleed_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
+                run_bleed_command(path, command, access.rects, secrets, control)
+            }
+            .Argos { socket } => match move (try ArgosLink.open(socket)) {
+                .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
+            }
+            .Hyprland { socket, wayland_display } => match move (try HyprlandLink.open(socket, wayland_display)) {
+                .Ok(link) => provide { HyprlandTransport.Live(move link), Desktop.Hyprland, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Err(e) => report_failure(.Desktop { err: wl_failed(e) })
+            }
+            .Niri { niri_socket, wayland_display } => match move (try NiriLink.open(niri_socket, wayland_display)) {
+                .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Err(e) => report_failure(.Desktop { err: wl_failed(e) })
+            }
+        }
+    }
+}
+
+priv fn run_bleed_command(path: str, command: CliCommand, rects: Vec<Rect>, secrets: Option<Vec<str>>, control: RunControl) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Env, bwl.ScmSys, Decider, std.tasks.Tasks }
+{
+    let requests = std.sync.Channel.new<BleedRequest>(1)
+    defer requests.close_drain({ move item => discard_bleed_request(move item) })
+    let state = control.state.share()
+    defer state.release_atomic()
+    scope {
+        let worker = fork { serve_bleed_requests(requests, state) }
+        let status = provide { BleedTransportLive(requests), Desktop.Bleed(path), MaskedDesktop(rects) } { run_command(command, secrets, control) }
+        requests.close()
+        worker.join_ok()
+        status
+    }
+}
+
+priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: RunControl) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.tasks.Tasks }
+{
+    let backend = match command {
+        .Grid { backend, ttl_ms, .. } if ttl_ms > 0 && !(backend is .Broker { .. }) => backend.clone()
+        .Run { backend, annotate: true, .. } | .Replay { backend, annotate: true, .. } | .Mcp { backend, annotate: true, .. } | .Eval { backend, annotate: true, .. } if !(backend is .Broker { .. }) => backend.clone()
+        _ => return provide { Annotate.Off } { execute_command(command, secrets, control) }
+    }
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let cursor = std.sync.Shared.new_mutex(SightCursor {})
+    defer cursor.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    if backend is .Hyprland { socket, wayland_display } {
+        let path = hypr_socket(socket) catch { e => return report_failure(.Desktop { err: wl_failed(e) }) }
+        backend = .Hyprland { socket: .Some(path), wayland_display: wayland_display.clone() }
+    }
+    // A standalone grid has no following command. Only hold the CLI open
+    // when the first buffer commit or native HUD acknowledgement succeeded.
+    if command is .Grid { .. } {
+        let status = run_sighted(backend, command, secrets, control, state, cursor, wake)
+        let first = sight_snapshot(state)
+        if !first.marks.is_empty() {
+            let _ = wake.try_recv()
+            let _ = show_until_empty(backend, state, wake, first, true)
+        }
+        return status
+    }
+    let env = std.sys.Env.snapshot()
+    scope {
+        let route = backend.clone()
+        let worker = provide { std.sys.Env.Fixed(env) } { fork { sight_worker(route, state, wake) } }
+        let status = run_sighted(backend, command, secrets, control, state, cursor, wake)
+        wake.close()
+        worker.join_ok()
+        status
+    }
+}
+
+priv fn run_sighted(backend: BackendChoice, command: CliCommand, secrets: Option<Vec<str>>, control: RunControl,
+    state: std.sync.Shared<std.sync.Mutex<SightState>>, cursor: std.sync.Shared<std.sync.Mutex<SightCursor>>, wake: std.sync.Channel<bool>) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
+{
+    let name = match backend { .Argos { .. } => "argos", .Bleed { .. } => "bleed", _ => "wayland" }
+    provide { Annotate.Live(name, state, wake), SightDesktop(cursor) } {
+        if backend is .Bleed { .. } {
+            return provide { BleedSightBasis(state) } { execute_command(command, secrets, control) }
+        }
+        execute_command(command, secrets, control)
+    }
+}

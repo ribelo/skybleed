@@ -1,0 +1,339 @@
+/// Reflex sight. Rasterize directly in the destination format, including on translucent frames.
+namespace skybleed
+
+pub struct Canvas {
+    width: i64
+    height: i64
+    pixels: Vec<u8>
+    shm: bool
+    scale: i64 = 120
+    horizontal: SightAxis = SightAxis {}
+    vertical: SightAxis = SightAxis {}
+}
+
+priv const INK: u32 = 0x121921df
+pub const MINT: u32 = 0x9de0caff
+pub const PAPER: u32 = 0xf2f6f7ff
+pub const OCHRE: u32 = 0xf4bf83ff
+
+pub fn canvas_len(w: u32, h: u32) -> u64 {
+    let area = w.to_u64() * h.to_u64()
+    if w > 32768 || h > 32768 || area > 67_108_864 { return 0 }
+    area * 4
+}
+
+priv fn canvas_dot(mut c: Canvas, x: i64, y: i64, color: u32) {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height { return }
+    let i = (4 * (y * c.width + x)).to_u64()
+    let a = color & 255
+    let old = c.pixels[i + 3].to_u32() * (255 - a)
+    let total = a * 255 + old
+    if total == 0 { return }
+    for k in 0..3 {
+        let src = (color >> (24 - 8 * k.to_u32())) & 255
+        let j = if c.shm { i + 2 - k } else { i + k }
+        let dst = c.pixels[j].to_u32()
+        let value = if c.shm { (src * a + dst * (255 - a) + 127) / 255 } else { (src * a * 255 + dst * old + total / 2) / total }
+        c.pixels[j] = value.to_u8()
+    }
+    c.pixels[i + 3] = ((total + 127) / 255).to_u8()
+}
+
+priv fn Canvas.fill(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, color: u32) {
+    let end_x = std.num.min(c.width, x + w)
+    let end_y = std.num.min(c.height, y + h)
+    let row = std.num.max(y, 0)
+    while row < end_y {
+        let col = std.num.max(x, 0)
+        while col < end_x { canvas_dot(mut c, col, row, color); col += 1 }
+        row += 1
+    }
+}
+
+// Five columns, low bit at the top. Fold lowercase to small caps.
+priv fn glyph(code: u32) -> u64 {
+    let key = if code >= 97 && code <= 122 { code - 32 } else { code }
+    match key {
+        32 => 0
+        33 => 0x00005f0000
+        34 => 0x0007000700
+        35 => 0x147f147f14
+        36 => 0x242a7f2a12
+        37 => 0x2313086462
+        38 => 0x3649552250
+        39 => 0x0003000000
+        40 => 0x001c224100
+        41 => 0x0041221c00
+        42 => 0x14083e0814
+        43 => 0x08083e0808
+        44 => 0x0050300000
+        45 => 0x0808080808
+        46 => 0x0060600000
+        47 => 0x2010080402
+        48 => 0x3e5149453e
+        49 => 0x00427f4000
+        50 => 0x4261514946
+        51 => 0x2141454b31
+        52 => 0x1814127f10
+        53 => 0x2745454539
+        54 => 0x3c4a494930
+        55 => 0x0171090503
+        56 => 0x3649494936
+        57 => 0x064949291e
+        58 => 0x0036360000
+        59 => 0x0056360000
+        60 => 0x0814224100
+        61 => 0x1414141414
+        62 => 0x0041221408
+        64 => 0x3e415d551e
+        65 => 0x7e0909097e
+        66 => 0x7f49494936
+        67 => 0x3e41414122
+        68 => 0x7f4141221c
+        69 => 0x7f49494941
+        70 => 0x7f09090901
+        71 => 0x3e4149497a
+        72 => 0x7f0808087f
+        73 => 0x00417f4100
+        74 => 0x2040413f01
+        75 => 0x7f08142241
+        76 => 0x7f40404040
+        77 => 0x7f020c027f
+        78 => 0x7f0408107f
+        79 => 0x3e4141413e
+        80 => 0x7f09090906
+        81 => 0x3e4151215e
+        82 => 0x7f09192946
+        83 => 0x2649494932
+        84 => 0x01017f0101
+        85 => 0x3f4040403f
+        86 => 0x1f2040201f
+        87 => 0x7f2018207f
+        88 => 0x6314081463
+        89 => 0x0304780403
+        90 => 0x6151494543
+        91 => 0x007f414100
+        92 => 0x0204081020
+        93 => 0x0041417f00
+        94 => 0x0402010204
+        95 => 0x4040404040
+        96 => 0x0001020000
+        123 => 0x0008364100
+        124 => 0x00007f0000
+        125 => 0x0041360800
+        126 => 0x0804081008
+        _ => 0x0201510906
+    }
+}
+
+priv fn Canvas.caption(mut c: Canvas, x: i64, y: i64, s: str, scale: i64) {
+    let n = std.num.min(s.len(), 48).to_i64()
+    let width = (6 * n + 7) * scale
+    let height = 13 * scale
+    let left = std.num.clamp(x, 0, std.num.max(0, c.width - width))
+    let top = std.num.clamp(y, 0, std.num.max(0, c.height - height))
+    let row: i64 = 0
+    while row < height {
+        let cut = std.num.max(0, 3 * scale - std.num.min(row, height - row - 1))
+        c.fill(left + cut, top + row, width - cut * 2, 1, INK)
+        row += 1
+    }
+    for i in 0..n.to_u64() {
+        let bits = glyph(s.byte(i).to_u32())
+        for col in 0..5 {
+            for r in 0..7 {
+                if (bits >> (32 - 8 * col + r)) & 1 == 1 {
+                    c.fill(left + (4 + 6 * i + col).to_i64() * scale, top + (3 + r).to_i64() * scale, scale, scale, PAPER)
+                }
+            }
+        }
+    }
+}
+
+// A logical output shot has one frame unit per logical pixel. Bleed instead
+// gives us a window inside a physical output, with independent frame extents.
+@derive(Copy)
+pub struct SightAxis {
+    origin: i64 = 0
+    extent: i64 = 1
+    frame: i64 = 0
+    units: i64 = 120
+}
+
+priv fn SightAxis.pixel(a: SightAxis, v: i64, scale: i64) -> i64 {
+    if a.frame == 0 { return v * scale / 120 }
+    let n = (a.origin * a.frame + v * a.extent) * scale
+    std.num.clamp(n / (a.frame * a.units), -2147483648, 2147483647)
+}
+
+priv fn Canvas.px(c: Canvas, n: i64) -> i64 { std.num.max(1, (n * c.scale + 60) / 120) }
+
+priv fn canvas_grid(mut c: Canvas, step: i64) {
+    if step < 8 { return }
+    let (a, b) = (c.horizontal, c.vertical)
+    let width = if a.frame > 0 { a.frame } else { (120 * c.width + c.scale - 1) / c.scale }
+    let height = if b.frame > 0 { b.frame } else { (120 * c.height + c.scale - 1) / c.scale }
+    let (left, top) = (a.pixel(0, c.scale), b.pixel(0, c.scale))
+    let (w, h) = (a.pixel(width, c.scale) - left, b.pixel(height, c.scale) - top)
+    let stroke = c.px(1)
+    let x: i64 = 0
+    while x < width {
+        let col = a.pixel(x, c.scale)
+        c.fill(col, top, stroke, h, 0x152634aa)
+        c.fill(col + stroke, top, stroke, h, 0xb9e8e077)
+        x += step
+    }
+    let y: i64 = 0
+    while y < height {
+        let row = b.pixel(y, c.scale)
+        c.fill(left, row, w, stroke, 0x152634aa)
+        c.fill(left, row + stroke, w, stroke, 0xb9e8e077)
+        y += step
+    }
+    let pitch = step * ((63 + step) / step)
+    let pad = c.px(4)
+    y = 0
+    while y < height {
+        x = 0
+        while x < width {
+            if x == 0 || y == 0 || (x % (pitch * 2) == 0 && y % (pitch * 2) == 0) {
+                let text = if x == 0 { "$y" } else if y == 0 { "$x" } else { "$x,$y" }
+                c.caption(a.pixel(x, c.scale) + pad, b.pixel(y, c.scale) + pad, text, stroke)
+            }
+            x += pitch
+        }
+        y += pitch
+    }
+}
+
+priv fn Canvas.trail(mut c: Canvas, x: i64, y: i64, dx: i64, dy: i64) {
+    let span = std.num.max(std.num.max(dx, -dx), std.num.max(dy, -dy))
+    let bend = std.num.min(c.px(100), span / 5)
+    let (wide, thin) = (c.px(3), c.px(1))
+    let steps = std.num.clamp(span * 2, 1, 65536)
+    // Paint the whole outline first so samples on the next segment never
+    // darken the previous segment's centerline.
+    for stroke in [wide, thin] {
+        let color = if stroke == wide { 0x18323f55 } else { MINT }
+        let i: i64 = 0
+        while i <= steps {
+            let px = x + dx * i / steps
+            let py = y + dy * i / steps - 4 * bend * i * (steps - i) / (steps * steps)
+            c.fill(px - stroke / 2, py - stroke / 2, stroke, stroke, color)
+            i += 1
+        }
+    }
+}
+
+pub fn canvas_draw(mut c: Canvas, m: AnnotateMark, elapsed: u64) {
+    let (a, b) = (c.horizontal, c.vertical)
+    let (x, y) = (a.pixel(m.x.to_i64(), c.scale), b.pixel(m.y.to_i64(), c.scale))
+    let w = a.pixel(m.x.to_i64() + m.w.to_i64(), c.scale) - x
+    let h = b.pixel(m.y.to_i64() + m.h.to_i64(), c.scale) - y
+    let (wide, thin) = (c.px(3), c.px(1))
+    match m.kind {
+        .Grid => canvas_grid(mut c, m.step.to_i64())
+        .Box => {
+            if w <= 0 || h <= 0 { return }
+            for stroke in [wide, thin] {
+                let p = (stroke - thin) / 2
+                let color = if stroke == wide { INK } else { MINT }
+                for edge in [x, x + w - thin] { c.fill(edge - p, y - p, stroke, h + p * 2, color) }
+                for edge in [y, y + h - thin] { c.fill(x - p, edge - p, w + p * 2, stroke, color) }
+            }
+        }
+        .Crosshair => {
+            let (arm, length) = (c.px(11), c.px(23))
+            for stroke in [wide, thin] {
+                let color = if stroke == wide { INK } else { PAPER }
+                c.fill(x - arm, y - stroke / 2, length, stroke, color)
+                c.fill(x - stroke / 2, y - arm, stroke, length, color)
+            }
+            c.fill(x - wide / 2, y - wide / 2, wide, wide, OCHRE)
+        }
+        .Ripple => {
+            let radius = c.px(12 + (std.num.min(elapsed, 600) / 16).to_i64())
+            let outer = c.px(2)
+            let dy = -radius - outer
+            while dy <= radius + outer {
+                let dx = -radius - outer
+                while dx <= radius + outer {
+                    let d = dx * dx + dy * dy
+                    if d >= (radius - outer) * (radius - outer) && d <= (radius + outer) * (radius + outer) {
+                        let core = d >= (radius - thin) * (radius - thin) && d <= (radius + thin) * (radius + thin)
+                        canvas_dot(mut c, x + dx, y + dy, if core { OCHRE } else { INK })
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+        }
+        .Trail => if m.to_x is .Some(tx) && m.to_y is .Some(ty) {
+            c.trail(x, y, a.pixel(tx.to_i64(), c.scale) - x, b.pixel(ty.to_i64(), c.scale) - y)
+        }
+        .Chip => if m.label is .Some(text) { c.caption(x, y, text, c.px(2)) }
+    }
+}
+
+pub fn paint_marks(mut frame: DesktopFrame, marks: Vec<AnnotateMark>, elapsed_ms: u64 = 0) {
+    let len = canvas_len(frame.width, frame.height)
+    if len == 0 || frame.rgba.len() != len { return }
+    let c = Canvas { width: frame.width.to_i64(), height: frame.height.to_i64(), shm: false, pixels: std.mem.replace(mut frame.rgba, []) }
+    for m in marks { if elapsed_ms < m.ttl_ms { canvas_draw(mut c, m, elapsed_ms) } }
+    frame.rgba = std.mem.replace(mut c.pixels, [])
+}
+
+pub struct TimedMark { mark: AnnotateMark, at: u64 }
+
+pub struct SightState {
+    basis: Option<(TargetId, ShotSize)> = .None
+    target: TargetId = TargetId { value: "" }
+    marks: Vec<TimedMark> = []
+}
+
+priv fn update_sight(state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 needs { std.sys.Clock } {
+    let now = monotonic_ms()
+    let count = state.with_mutex(|mut s: SightState| -> u64 {
+        if clear || target != s.target { s.marks.clear() }
+        s.target = target.clone()
+        s.marks.retain { t => now.saturating_sub(t.at) < t.mark.ttl_ms }
+        for mark in marks {
+            if mark.ttl_ms == 0 { continue }
+            if s.marks.len() == 128 { s.marks = s.marks.slice(1, 128) }
+            s.marks.push(TimedMark { mark: mark.clone(), at: now })
+        }
+        s.marks.len()
+    })
+    let _ = wake.try_send(true)
+    count
+}
+
+pub layer Annotate.Live(name: str, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>): Annotate needs { std.sys.Clock } {
+    fn backend() -> str { name.clone() }
+    fn show(target: TargetId, marks: Vec<AnnotateMark>, clear: bool) -> u64 { update_sight(state, wake, target, marks, clear) }
+}
+
+pub fn sight_snapshot(state: std.sync.Shared<std.sync.Mutex<SightState>>) -> SightState needs { std.sys.Clock } {
+    let now = monotonic_ms()
+    state.with_mutex(|mut s: SightState| -> SightState {
+        s.marks.retain { t => now.saturating_sub(t.at) < t.mark.ttl_ms }
+        s.clone()
+    })
+}
+
+@derive(Copy, std.Json)
+pub struct ShotSize { width: u32, height: u32 }
+
+/// Premultiplied ARGB8888 pixels of an overlay of w by h device pixels at scale_x120.
+pub fn sight_pixels(w: u64, h: u64, scale: u32, horizontal: SightAxis, vertical: SightAxis, marks: Vec<TimedMark>, now: u64) -> Vec<u8> {
+    if w > 32768 || h > 32768 || scale == 0 { return [] }
+    let size = canvas_len(w.to_u32(), h.to_u32())
+    if size == 0 { return [] }
+    let canvas = Canvas { width: w.to_i64(), height: h.to_i64(), pixels: Vec.filled<u8>(size, 0), shm: true,
+        scale: scale.to_i64(), horizontal, vertical }
+    for t in marks {
+        let age = now.saturating_sub(t.at)
+        if age < t.mark.ttl_ms { canvas_draw(mut canvas, t.mark, age) }
+    }
+    std.mem.replace(mut canvas.pixels, [])
+}

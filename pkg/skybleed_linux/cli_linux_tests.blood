@@ -1,0 +1,30 @@
+namespace skybleed
+
+test "cli: bleed session can precede command and resolves explicit, environment and runtime sockets" {
+    assert parse_cli_args(["--backend", "bleed", "--bleed-socket", "/b", "conformance"])? ==
+        .Conformance { backend: .Bleed { socket: .Some("/b") }, target: .None }
+    let env = std.sys.EnvMap.from([("BLEED_SOCKET", "/env"), ("XDG_RUNTIME_DIR", "/run")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert bleed_socket(.Some("/explicit"))? == "/explicit"
+        assert bleed_socket(.None)? == "/env"
+    }
+    let runtime = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run")])?
+    provide { std.sys.Env.Fixed(move runtime) } { assert bleed_socket(.None)? == "/run/bleed-ctl.sock" }
+}
+
+test "cli: doctor exits 1 without a reachable backend and 0 with one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("doctor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "niri.sock")
+        let vars = std.sys.EnvMap.from([("NIRI_SOCKET", path.clone())])?
+        provide { std.sys.Env.Fixed(move vars), bwl.ScmSys, http.Client.Stub(stub_replying(200, "{}")), std.sys.Stdio.Capture } {
+            let (missing, failure) = doctor(true)
+            assert print_out(missing, failure) == 1 && missing.contains(r#""niri":false"#)
+            let listener = std.sys.Unix.listen(path, 1)?
+            defer std.sys.Net.close_quiet(move listener)
+            let (ready, success) = doctor(false)
+            assert print_out(ready, success) == 0 && ready.contains("yes  niri")
+        }
+    }
+}

@@ -1,0 +1,171 @@
+namespace skybleed
+
+pub fn sight_sample() -> Vec<AnnotateMark> {
+    let cursor = SightCursor { target: "editor", previous: .Some((268, 472)) }
+    sight_marks(mut cursor, TargetId { value: "editor" }, [.Click { x: 460.0, y: 212.0 }])
+}
+
+test "sight: extremes are clipped before arithmetic, transparent fills preserve premultiplication" {
+    let frame = DesktopFrame { token: tok("a"), width: 8, height: 8, rgba: Vec.filled<u8>(256, 0) }
+    let before = frame.clone()
+    paint_marks(mut frame, [AnnotateMark { x: std.i32.MAX, y: std.i32.MIN, w: std.i32.MAX, h: std.i32.MAX },
+        AnnotateMark { x: 0, y: 0, kind: .Grid, step: 0 }, AnnotateMark { x: 0, y: 0, w: 0, h: -1 }])
+    assert frame == before
+    assert canvas_len(std.u32.MAX, std.u32.MAX) == 0
+    paint_marks(mut frame, [AnnotateMark { kind: .Crosshair, x: 0, y: 0 }])
+    assert frame.rgba[3] == 255
+
+}
+
+test "sight: Reflex Sight composited on DesktopReplay editor capture" {
+    let scenario = scene([0, 0])
+    scenario.targets[0].width = 1280
+    scenario.targets[0].height = 800
+    scenario.frames = [ReplayFrameSpec { width: 1280, height: 800, token: tok("start"), rgba: editor_pixels(true) }]
+    provide { std.sys.Host, DesktopReplay(scenario) } {
+        let frame = Desktop.capture(editor(), true)?
+        let marks = sight_sample()
+        assert marks.len() == 5
+        paint_marks(mut frame, marks, 260)
+        assert frame.rgba[(212 * 1280 + 460) * 4] == 244
+        if std.sys.Env.var("SKY_SIGHT_PROOFS") is .Some(dir) {
+            std.sys.Fs.write(std.path.join(dir, "reflex-sight-proof.png"), png_of(frame)?.bytes)?
+            let grid = Desktop.capture(editor(), true)?
+            paint_marks(mut grid, [AnnotateMark { kind: .Grid, x: 0, y: 0, step: 100 }])
+            std.sys.Fs.write(std.path.join(dir, "grid-editor.png"), png_of(grid)?.bytes)?
+        }
+    }
+}
+
+test "sight: validated grid, annotate flags and MCP mark dispatch" {
+    assert parse_cli_args(["grid"])? is .Grid { step: 100, ttl_ms: 2500, .. }
+    for value in ["0", "7", "-1", "bogus", "4294967296"] { assert (try parse_cli_args(["grid", "--step", value.clone()])).is_err() }
+    assert parse_cli_args(["eval", "--annotate", "--code", "return 1"])? is .Eval { annotate: true, .. }
+    assert parse_cli_args(["mcp"])? is .Mcp { annotate: false, .. }
+    assert parse_cli_args(["replay", "--annotate", "--plan", "x"])? is .Replay { annotate: true, .. }
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    provide { std.sys.Host, DesktopReplay(scene([0])), Annotate.Live("wayland", state, wake), MissingKeyModel } {
+        let args = r#"{"target":"editor","marks":[{"x":10,"y":9,"kind":"Crosshair"}],"grid_step":100}"#
+        let reply = mcp_annotate(decode_args(args)?)?
+        assert reply.active_marks == 2 && reply.backend == "wayland"
+        assert mcp_annotate(McpAnnotateArgs { clear: true })?.active_marks == 0
+        assert (try mcp_annotate(McpAnnotateArgs { grid_step: .Some(0) })).is_err()
+        let script = journaled_eval(.None, DesktopEvalRequest { target: .Some(editor()), code: "desktop.mark({x:1,y:2,kind:'Crosshair'}); return 1;" })?
+        assert script.ok && sight_snapshot(state).marks.len() == 1
+        assert !desktop_eval(DesktopEvalRequest { code: "desktop.mark({x:1,y:2,step:0});" })?.ok
+    }
+}
+
+priv layer UnexpectedSight: Annotate {
+    fn backend() -> str { assert false; "unexpected" }
+    fn show(_target: TargetId, _marks: Vec<AnnotateMark>, _clear: bool) -> u64 { assert false; 0 }
+}
+
+test "sight: default run and eval cannot reach any overlay operation" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 0])), MissingKeyModel, UnexpectedSight } {
+        let result = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code: "desktop.click(1,1); return 42;" })?
+        assert result.ok
+        let _ = desktop_run(run_of([ReflexStep { action: .Type { text: "test" } }]))?
+    }
+}
+
+test "sight: MCP dispatch validates malformed marks and reports disabled backend" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let good = call_tool(McpSetup {}, "desktop_annotate", r#"{"target":"editor","grid_step":100}"#)?
+        assert good.contains("active_marks") && good.contains("off")
+        let bad = call_tool(McpSetup {}, "desktop_annotate", r#"{"marks":[{"x":0,"y":0,"kind":"Trail"}]}"#)?
+        assert bad.contains("isError") && bad.contains("to_x")
+    }
+}
+
+pub fn sight_pixel(bytes: Vec<u8>, width: i64, x: i64, y: i64) -> u32 {
+    let at = (4 * (y * width + x)).to_u64()
+    bytes[at].to_u32() << 24 | bytes[at + 1].to_u32() << 16 | bytes[at + 2].to_u32() << 8 | bytes[at + 3].to_u32()
+}
+
+pub fn sample_pixel(c: Canvas, x: i64, y: i64) -> u32 { sight_pixel(c.pixels, c.width, x, y) }
+
+test "sight: exact fractional strokes, radii, glyphs and grid pixels" {
+    let cases: Vec<(i64, i64, i64, i64, i64, i64)> = [
+        (120, 1, 2, 3, 11, 23), (150, 1, 3, 4, 14, 29), (180, 2, 3, 5, 17, 35), (240, 2, 4, 6, 22, 46),
+    ]
+    for (scale, thin, font, stroke, arm, length) in cases {
+        let c = Canvas { width: 512, height: 512, pixels: Vec.filled<u8>(1048576, 0), shm: false, scale }
+        let x = 60 * scale / 120
+        canvas_draw(mut c, AnnotateMark { kind: .Crosshair, x: 60, y: 60 }, 0)
+        assert sample_pixel(c, x, x) == OCHRE && sample_pixel(c, x - arm, x) == PAPER
+        assert sample_pixel(c, x - arm - 1, x) == 0 && sample_pixel(c, x - arm + length, x) == 0
+        assert sample_pixel(c, x - arm + length - 1, x) == PAPER
+        for k in 0..stroke.to_u64() { assert sample_pixel(c, x - arm, x - stroke / 2 + k.to_i64()) != 0 }
+        assert sample_pixel(c, x - arm, x - stroke / 2 - 1) == 0 && sample_pixel(c, x - arm, x - stroke / 2 + stroke) == 0
+        canvas_draw(mut c, AnnotateMark { x: 120, y: 40, w: 60, h: 40 }, 0)
+        let left = scale - (stroke - thin) / 2
+        assert sample_pixel(c, scale, x) == MINT && sample_pixel(c, scale + thin - 1, x) == MINT
+        assert sample_pixel(c, left - 1, x) == 0 && sample_pixel(c, left, x) == INK
+        assert sample_pixel(c, left + stroke - 1, x) == INK && sample_pixel(c, left + stroke, x) == 0
+        canvas_draw(mut c, AnnotateMark { kind: .Ripple, x: 60, y: 120 }, 0)
+        let radius = scale / 10
+        assert sample_pixel(c, x + radius, scale) == OCHRE && sample_pixel(c, x + radius + font, scale) == INK
+        assert sample_pixel(c, x + radius + font + 1, scale) == 0 && sample_pixel(c, x + radius - font - 1, scale) == 0
+        canvas_draw(mut c, AnnotateMark { kind: .Trail, x: 120, y: 120, to_x: .Some(180), to_y: .Some(120) }, 0)
+        let end = 180 * scale / 120
+        assert sample_pixel(c, end, scale) == MINT && sample_pixel(c, end - stroke / 2 + stroke - 1, scale) != 0
+        assert sample_pixel(c, end - stroke / 2 + stroke, scale) == 0
+        canvas_draw(mut c, AnnotateMark { kind: .Chip, x: 60, y: 180, label: .Some("A") }, 0)
+        assert sample_pixel(c, x + 5 * font, end + 3 * font) == PAPER && sample_pixel(c, x + 5 * font - 1, end + 3 * font) == INK
+        assert sample_pixel(c, x + 13 * font - 1, end + 7 * font) == INK && sample_pixel(c, x + 13 * font, end + 7 * font) == 0
+        let g = Canvas { width: 512, height: 512, pixels: Vec.filled<u8>(1048576, 0), shm: false, scale }
+        canvas_grid(mut g, 100)
+        let line = 100 * scale / 120
+        assert sample_pixel(g, line - 1, x) == 0 && sample_pixel(g, line, x) == 0x152634aa
+        assert sample_pixel(g, line + thin - 1, x) == 0x152634aa && sample_pixel(g, x, line + thin) == 0xb9e8e077
+        assert sample_pixel(g, x, line + thin * 2) == 0
+        let pad = 4 * scale / 120
+        // The middle column of the 1 in the 100 label starts on its first row.
+        assert sample_pixel(g, line + pad + 6 * thin, pad + 3 * thin) == PAPER
+        assert sample_pixel(g, line + pad + 6 * thin - 1, pad + 3 * thin) == INK
+    }
+}
+
+test "sight: translucent premultiplied BGRA source-over and raster allocation limit" {
+    let c = Canvas { width: 1, height: 1, pixels: [64, 32, 16, 128], shm: true }
+    canvas_dot(mut c, 0, 0, 0xff800080)
+    assert c.pixels == [32, 80, 136, 192]
+    assert canvas_len(8192, 8192) == 268435456 && canvas_len(8193, 8192) == 0
+}
+
+test "sight: SightDesktop.act never copies text or key values into gesture labels" {
+    let cursor = std.sync.Shared.new_mutex(SightCursor {})
+    defer cursor.release_mutex()
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    provide { std.sys.Clock.Test, DesktopReplay(scene([0, 1])), Annotate.Live("wayland", state, wake), SightDesktop(cursor) } {
+        let events: Vec<DesktopEvent> = [
+            .Type { text: "secret-pw", redact: true }, .Key { key: "s" },
+            .Drag { x1: 1.0, y1: 2.0, x2: 3.0, y2: 4.0 }, .Path { points: [Pt { x: 5.0, y: 6.0 }, Pt { x: 8.0, y: 7.0 }] },
+            .Scroll { x: 9.0, y: 4.0, dx: 0.0, dy: 1.0 }, .Hold { button: .Some("left"), x: .Some(1.0), y: .Some(1.0) },
+            .Release { button: .Some("left"), x: .Some(1.0), y: .Some(1.0) },
+        ]
+        assert Desktop.act(editor(), tok("f0"), events, .None)? is .Applied { applied: 7, .. }
+        let labels: Vec<str> = []
+        for t in sight_snapshot(state).marks {
+            if t.mark.label is .Some(text) { labels.push(text.clone()) }
+        }
+        assert labels == ["1  Type", "2  Key", "3  Drag", "4  Path", "5  Scroll", "6  Button", "7  Button"]
+    }
+}
+
+test "sight: native overlays share premultiplied BGRA, expiration and size bounds" {
+    let axis = SightAxis {}
+    let marks: Vec<TimedMark> = [TimedMark { at: 4, mark: AnnotateMark { kind: .Crosshair, x: 0, y: 0, ttl_ms: 10 } }]
+    let pixels = sight_pixels(8, 8, 120, axis, axis, marks, 13)
+    assert pixels.len() == 256 && pixels[3] == 255
+    assert sight_pixels(8, 8, 120, axis, axis, marks, 14).all { v => v == 0 }
+    assert sight_pixels(std.u64.MAX, 8, 120, axis, axis, marks, 4).is_empty()
+    assert sight_pixels(8, 8, 0, axis, axis, marks, 4).is_empty()
+}

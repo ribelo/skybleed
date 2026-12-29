@@ -42,6 +42,7 @@
           src = self;
           filter = path: type:
             let base = baseNameOf path; in
+            base != "skybleed_win" && base != "skybleed_macos" &&
             base != ".reference" && base != ".blood" && base != "result" && !(pkgs.lib.hasSuffix ".log" base);
         };
 
@@ -68,7 +69,8 @@
           cat > "$TMPDIR/ws/workspace.blood" <<'WS'
 Workspace {
     members: [
-        "skybleed"
+        "skybleed/pkg/skybleed_core"
+        "skybleed/pkg/skybleed_linux"
         "skybleed/vendor/psychoscript"
         "bwl"
         "pkg/html"
@@ -85,11 +87,9 @@ Workspace {
         "pkg/xml"
     ]
 WS
-          # Blood 0.0.24 accepts transitive grants only at the workspace root.
-          manifest="$TMPDIR/ws/skybleed/package.blood"
-          sed -n '/^    grants: \[/,/^    \]/p' "$manifest" >> "$TMPDIR/ws/workspace.blood"
+          # Blood accepts transitive grants only at the workspace root: reuse the repository's own.
+          sed -n '/^    grants: \[/,/^    \]/p' "$TMPDIR/ws/skybleed/workspace.blood" >> "$TMPDIR/ws/workspace.blood"
           echo '}' >> "$TMPDIR/ws/workspace.blood"
-          sed -i '/^    grants: \[/,/^    \]/d' "$manifest"
 
           rewrite_pkg() {
             local file="$1"
@@ -111,7 +111,8 @@ WS
               "$file"
           }
 
-          rewrite_pkg "$TMPDIR/ws/skybleed/package.blood" "../"
+          rewrite_pkg "$TMPDIR/ws/skybleed/pkg/skybleed_core/package.blood" "../../../"
+          rewrite_pkg "$TMPDIR/ws/skybleed/pkg/skybleed_linux/package.blood" "../../../"
           rewrite_pkg "$TMPDIR/ws/skybleed/vendor/psychoscript/package.blood" "../../../"
           rewrite_pkg "$TMPDIR/ws/bwl/package.blood" "../"
           rewrite_pkg "$TMPDIR/ws/pkg/http/package.blood" "../../"
@@ -120,7 +121,7 @@ WS
           rewrite_pkg "$TMPDIR/ws/pkg/tls/io/package.blood" "../../../"
           rm -f "$TMPDIR/ws/skybleed/workspace.blood" "$TMPDIR/ws/skybleed/package.lock" "$TMPDIR/ws/bwl/package.lock"
 
-          (cd "$TMPDIR/ws/skybleed" && blood build --opt 3 -o "$TMPDIR/ws/skybleed/skybleed")
+          (cd "$TMPDIR/ws/skybleed/pkg/skybleed_linux" && blood build --opt 3 skybleed.main -o "$TMPDIR/ws/skybleed/skybleed")
           cp "$TMPDIR/ws/skybleed/skybleed" ./skybleed
           runHook postBuild
         '';

@@ -1,0 +1,346 @@
+/// Tests of embedded scripts over the scripted desktop and a scripted decision model.
+namespace skybleed
+
+/// The model of someone without a key.
+pub layer NoKey = { MissingKeyModel, Annotate.Off }
+
+pub layer MissingKeyModel: Decider {
+    fn decide(_req: DecideRequest) -> DecideResponse fails { DeciderError } { fail .MissingApiKey }
+}
+
+pub const CIRCLE: str = """
+const { cx, cy, r } = args as { cx: number; cy: number; r: number };
+const pts: Pt[] = [];
+for (let i = 0; i <= 32; i++) {
+  const a: number = (i / 32) * 2 * Math.PI;
+  pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
+}
+const out: InputOutcome = desktop.path(pts);
+return { n: pts.length, applied: out.Applied.applied };
+"""
+
+pub const FILL: str = """
+for (let i = 1; i <= 30; i++) {
+  desktop.type(String(i * i)); desktop.key("Return");
+}
+"""
+
+pub fn eval_of(code: str) -> DesktopEvalRequest { DesktopEvalRequest { target: .Some(editor()), code: code.clone() } }
+
+priv fn boxed(name: str, confidence: f64) -> NamedAnswer { NamedAnswer { name: name.clone(), ..found(0, confidence) } }
+
+test "desktop_eval: a circle and a column of squares need no model" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), NoKey } {
+        let result = desktop_eval(DesktopEvalRequest { args_json: r#"{"cx":16,"cy":8,"r":4}"#, ..eval_of(CIRCLE) })?
+        assert result.error is .None && result.ok && result.value_json == r#"{"n":33,"applied":1}"#
+        assert (result.host_calls, result.events_applied, result.decider_calls) == (1, 1, 0) && result.last_frame_png_base64 is .None
+        let calls = calls_of("act")
+        assert calls.len() == 1 && calls[0].starts_with(r#"act editor @f0 [{"Path":{"points":[{"x":20.0,"y":8.0},"#)
+        assert calls[0].split("{\"x\"").len() == 34 && calls[0].ends_with(r#""button":"left","duration_ms":0}}] "None""#)
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), NoKey } {
+        let result = desktop_eval(eval_of(FILL))?
+        assert result.ok && result.value_json == "null" && (result.host_calls, result.events_applied, result.decider_calls) == (60, 60, 0)
+        let calls = calls_of("act")
+        assert calls[0].contains(r#"[{"Type":{"text":"1","redact":false}}]"#) && calls[58].contains("\"900\"") && calls[59].contains("\"Return\"")
+        // Blind input needs no look in between.
+        assert calls_of("capture").len() == 1 && result.last_token == .Some(tok("replay-60"))
+    }
+}
+
+test "desktop_eval: every call of desktop becomes its event" {
+    let cases: Vec<(str, DesktopEvent)> = [
+        ("click(1, 2)", .Click { x: 1.0, y: 2.0 }),
+        ("click(1, 2, { button: 'right', clicks: 3 })", .Click { x: 1.0, y: 2.0, button: "right", clicks: 3 }),
+        ("doubleClick(1, 2)", .Click { x: 1.0, y: 2.0, clicks: 2 }),
+        ("drag(1, 2, 3, 4, { steps: 5 })", .Drag { x1: 1.0, y1: 2.0, x2: 3.0, y2: 4.0, steps: 5 }),
+        ("path([{ x: 1, y: 2 }, { x: 3, y: 4 }], { duration_ms: 50 })", .Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.0 }], duration_ms: 50 }),
+        ("move(1, 2.5)", .Move { x: 1.0, y: 2.5 }),
+        ("scroll(1, 2, 0, -15)", .Scroll { x: 1.0, y: 2.0, dx: 0.0, dy: -15.0 }),
+        ("type('a')", .Type { text: "a" }),
+        ("key('s', ['Ctrl'])", .Key { key: "s", mods: ["Ctrl"] }),
+    ]
+    for (call, event) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let result = desktop_eval(eval_of("return desktop.$call.Applied.applied"))?
+            assert result.error is .None && result.value_json == "1" && calls_of("act") == [act_call("f0", [event.clone()], .None)]
+        }
+    }
+    let guarded = "return desktop.act([{ Move: { x: 1, y: 2 } }, { Key: { key: 'a' } }], { Region: { rects: [{ x: 1, y: 2, width: 3, height: 4 }] } })"
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let result = desktop_eval(eval_of(guarded))?
+        assert result.value_json == r#"{"Applied":{"applied":2,"proof":"Atomic","now":{"opaque":"replay-1"}}}"# && result.events_applied == 2
+        assert calls_of("act") == [act_call("f0", [.Move { x: 1.0, y: 2.0 }, .Key { key: "a" }], .Region { rects: [Rect { x: 1, y: 2, width: 3, height: 4 }] })]
+    }
+}
+
+test "desktop_eval: pixel, targets, use and settle need no model" {
+    let other = TargetInfo { id: TargetId { value: "other" }, app_id: "o", title: "Other", width: 1, height: 1, focused: false }
+    let two = ReplayScenario { ..replay_scene(isolated_caps()) }
+    two.targets.push(other)
+    let code = """
+        const { caps, targets } = desktop.targets();
+        const p = desktop.pixel(0.9, 0), q = desktop.pixel(31, 15);
+        const used = desktop.use(targets[1]);
+        return [caps.freshness, targets.length, p, q.hex, used, desktop.pixel(0, 0)];
+    """
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(two), NoKey } {
+        let result = desktop_eval(eval_of(code))?
+        assert result.error is .None
+        assert result.value_json == r##"["Atomic",2,{"r":7,"g":7,"b":7,"a":7,"hex":"#070707"},"#070707",{"target":"other","width":1,"height":1},{"r":1,"g":2,"b":3,"a":4,"hex":"#010203"}]"##
+        assert ReplaySpy.snapshot().calls == ["capture editor true", "capture other true"]
+    }
+    // Without a target it is the one with the focus.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let ignore = "desktop.key('a'); return desktop.settle({ quiet_ms: 5, ignore: [{ x: 1, y: 2, width: 3, height: 4 }] }).quiet"
+        let result = desktop_eval(DesktopEvalRequest { target: .None, ..eval_of(ignore) })?
+        assert result.value_json == "true" && result.last_token == .Some(tok("replay-1"))
+        assert calls_of("settle") == [r#"settle editor @replay-1 5 2500 [{"x":1,"y":2,"width":3,"height":4}]"#]
+        assert desktop_eval(DesktopEvalRequest { target: .None, ..eval_of("return 1 + 1") })?.value_json == "2"
+    }
+    for bad in ["pixel(32, 0)", "pixel(-1, 0)", "pixel(0, NaN)", "pixel('0', 0)", "use('nobody')", "click(1)", "path([{ x: 1, y: 2 }], 1).x.y", "settle({ quiet: 1 })"] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let result = desktop_eval(eval_of("desktop.$bad"))?
+            assert !result.ok && result.error is .Some(_) && result.last_frame_png_base64 is .Some(_)
+        }
+    }
+}
+
+test "desktop_eval: without a key only a call of d1 fails, and the script may catch that" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let result = desktop_eval(eval_of("desktop.key('a');\nreturn d1.yes('Is it open?')"))?
+        let why = result.error ?? ""
+        assert !result.ok && why.contains("LIQUID_API_KEY is not set") && why.contains("<eval>:2:") && result.events_applied == 1
+        assert desktop_eval(eval_of("try { d1.p('x') } catch (e) { return String(e.message) }"))?.value_json == "\"LIQUID_API_KEY is not set\""
+    }
+}
+
+test "desktop_eval: boxes are pixels of the frame, and one frame serves until there is input" {
+    let two: Answer = .Boxes {
+        boxes: [DetectedBox { rect: NormBox { left: 0.0, top: 0.5, right: 0.25, bottom: 1.0 }, found: 0.9, confidence: 0.7 }], count: 1, at_least: false,
+    }
+    let replies: Vec<Vec<NamedAnswer>> = [
+        [boxed("it", 0.9)], [boxed("it", 0.9)], [NamedAnswer { name: "it", answer: two }], [boxed("it", 0.9)], [NamedAnswer { name: "it", ..absent(0) }],
+    ]
+    let code = """
+        const a = d1.box("A."), b = d1.find("B."), all = d1.boxes("C.", 3);
+        desktop.click(a.cx, a.cy);
+        return [a, b!.w === a.w, all, d1.find("D.")!.cx, d1.find("E.")];
+    """
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
+        let result = desktop_eval(eval_of(code))?
+        assert result.error is .None && (result.decider_calls, result.total_tokens, result.total_cost_usd) == (5, 5000, 2.5)
+        let a = r#"{"x":8,"y":4,"x2":24,"y2":12,"cx":16,"cy":8,"w":16,"h":8,"found":0.99,"conf":0.9}"#
+        let c = r#"{"x":0,"y":8,"x2":8,"y2":16,"cx":4,"cy":12,"w":8,"h":8,"found":0.9,"conf":0.7}"#
+        assert result.value_json == "[$a,true,[$c],16,null]"
+        assert ReplaySpy.snapshot().calls == ["capture editor true", act_call("f0", [middle_click()], .None), "capture editor true"]
+        let asked = ModelSpy.asked()
+        assert asked[0].images == asked[2].images && asked[2].images != asked[3].images && asked[3].images == asked[4].images
+        assert asked[2].questions[0].question == .Boxes { instructions: "C.", max: 3 }
+    }
+}
+
+test "desktop_eval: ask answers questions of every kind in one decision" {
+    let answers: Vec<NamedAnswer> = [
+        noul("a", 0.9), NamedAnswer { name: "b", answer: .Choice { choice: "x", confidence: 0.8, probs: [ChoiceProb { name: "x", prob: 0.8 }] } },
+        boxed("c", 0.3), NamedAnswer { name: "d", answer: .Text { text: .Some("Ada"), found: 0.9 } },
+    ]
+    let code = """
+        const seen = d1.ask([
+          { name: "a", kind: "noul", instructions: "A?" }, { name: "b", kind: "choice", instructions: "B?", options: [{ name: "x", description: "y" }] },
+          { name: "c", kind: "box", instructions: "C." }, { name: "d", kind: "text", instructions: "D." },
+        ], { model: "ultra", state: "S" });
+        return [seen.a, seen.b, seen.c.box.cx, seen.c.doubt, seen.d];
+    """
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([answers]) } {
+        let result = desktop_eval(eval_of(code))?
+        assert result.error is .None && result.value_json.starts_with(
+            r#"[{"type":"noul","p":0.9,"yes":true},{"type":"choice","choice":"x","conf":0.8,"probs":{"x":0.8}},16,"not sure enough of 'C.'"#,
+        ) && result.value_json.ends_with(r#"{"type":"text","text":"Ada","found":0.9}]"#)
+        assert asked_models() == ["d1.3-ultra"] && ModelSpy.asked()[0].state == "S"
+    }
+    let replies: Vec<Vec<NamedAnswer>> = [
+        [noul("it", 0.6)], [noul("it", 0.6)], [NamedAnswer { name: "it", answer: .Choice { choice: "y", confidence: 0.8, probs: [] } }],
+        [NamedAnswer { name: "it", answer: .Text { text: .None, found: 0.1 } }],
+    ]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel(replies) } {
+        let result = desktop_eval(eval_of("return [d1.yes('A?'), d1.p('A?'), d1.pick('B?', ['x', { name: 'y', description: 'z' }]), d1.text('C.')]"))?
+        assert result.value_json == "[false,0.6,\"y\",null]" && ModelSpy.asked()[0].state == "A 32x16 application window."
+        assert ModelSpy.asked()[2].questions[0].question == .Choice {
+            instructions: "B?", options: [ChoiceOption { name: "x", description: "x" }, ChoiceOption { name: "y", description: "z" }],
+        }
+    }
+}
+
+test "desktop_eval: two images are the frames from before the last input and after, and never for a box" {
+    let replies: Vec<Vec<NamedAnswer>> = [[noul("it", 0.9)], [noul("it", 0.9)]]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
+        let code = "d1.p('A?'); desktop.key('a'); desktop.key('b'); desktop.settle(); return d1.yes('Did it open?', { two_images: true })"
+        assert desktop_eval(eval_of(code))?.value_json == "true"
+        let asked = ModelSpy.asked()
+        assert asked[1].images.len() == 2 && asked[1].images[0] == asked[0].images[0] && asked[1].images[1] != asked[0].images[0]
+        assert asked[1].state.contains("Image 1 is the window BEFORE") && calls_of("capture").len() == 2
+    }
+    for call in ["box('A.', { two_images: true })", "boxes('A.', 2, { two_images: true })", "p('A?', { two_images: true })", "p('A?', { two: true })"] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[noul("it", 0.9)]]) } {
+            let result = desktop_eval(eval_of("d1.$call"))?
+            assert !result.ok && result.decider_calls == 0 && ModelSpy.asked().is_empty()
+            assert (result.error ?? "").contains(if call.contains("p(") { "two" } else { "one image" })
+        }
+    }
+}
+
+test "desktop_eval: an unsure box gets one look by the stronger model, unless the script names one" {
+    let cases: Vec<(f64, f64, str, Vec<str>, str)> = [
+        (0.55, 0.9, "{}", ["d1.3", "d1.3-ultra"], "0.9"),
+        (0.55, 0.6, "{}", ["d1.3", "d1.3-ultra"], "null"),
+        (0.49, 0.9, "{}", ["d1.3"], "null"),
+        (0.65, 0.9, "{}", ["d1.3"], "0.65"),
+        (0.55, 0.9, "{ model: 'small' }", ["d1.3"], "null"),
+    ]
+    for (first, second, opts, models, conf) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[boxed("it", first)], [boxed("it", second)]]) } {
+            let result = desktop_eval(eval_of("return d1.find('A.', $opts)?.conf ?? null"))?
+            assert result.error is .None && result.value_json == conf && asked_models() == models
+        }
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[boxed("it", 0.55)], [boxed("it", 0.9)]]) } {
+        let limits = ScriptLimits { max_decider_calls: 1 }
+        let result = desktop_eval(DesktopEvalRequest { limits, ..eval_of("d1.find('A.'); d1.find('A.')") })?
+        assert result.decider_calls == 1 && (result.error ?? "").contains("all 1 decider calls are used")
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[NamedAnswer { name: "it", ..absent(0) }]]) } {
+        assert (desktop_eval(eval_of("d1.box('The bin.')"))?.error ?? "").contains("'The bin.' is not there")
+    }
+}
+
+test "desktop_eval: a script ends at its limits, and its errors tell where" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let endless = desktop_eval(eval_of("console.log('on'); while (true) {}"))?
+        assert !endless.ok && (endless.error ?? "").contains("maxSteps") && endless.logs == ["on"] && endless.value_json == "null"
+        let caught = desktop_eval(eval_of("while (true) { try { desktop.key('a') } catch {} }"))?
+        assert !caught.ok && caught.events_applied == 128
+        let limits = ScriptLimits { max_host_calls: 2 }
+        let many = desktop_eval(DesktopEvalRequest { limits, ..eval_of(FILL) })?
+        assert (many.host_calls, many.events_applied) == (2, 2) && (many.error ?? "").contains("all 2 calls of desktop and d1 are used")
+        let thrown = desktop_eval(DesktopEvalRequest { name: "a.ts", ..eval_of("const x: number = 1;\n\nthrow new Error('boom ' + x)") })?
+        assert (thrown.error ?? "").starts_with("Error: boom 1") && (thrown.error ?? "").contains("a.ts:3:")
+        assert (desktop_eval(eval_of("let x = ;"))?.error ?? "").contains("SyntaxError")
+        assert desktop_eval(eval_of("return 1 // one"))?.value_json == "1" && desktop_eval(eval_of("return () => 1"))?.value_json == "null"
+        assert (try desktop_eval(eval_of(" "))) is .Err(.InvalidInput { .. })
+        assert (try desktop_eval(DesktopEvalRequest { args_json: "{", ..eval_of("1") })) is .Err(.InvalidInput { .. })
+        assert (try desktop_eval(DesktopEvalRequest { limits: ScriptLimits { max_source_bytes: 3 }, ..eval_of("1234") })) is .Err(.InvalidInput { .. })
+        assert desktop_eval(DesktopEvalRequest { limits: ScriptLimits { max_source_bytes: 4 }, ..eval_of("1234") })?.ok
+        std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 10_000_000_000 })
+        assert (desktop_eval(eval_of("while (true) {}"))?.error ?? "").contains("timeoutMs")
+    }
+}
+
+test "desktop_eval: input that was not applied throws, and act tells of it" {
+    let stale: ActFault = .Stale { applied: 0, changed: [], next_token: tok("n") }
+    let cases: Vec<(ActFault, str)> = [
+        (stale, "changed after 0 of 1"), (.TargetLost { applied: 0, why: "it closed" }, "it closed"), (.Locked { applied: 0, reason: "a viewer has it" }, "a viewer"),
+    ]
+    for (fault, why) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(ReplayScenario { act_faults: [fault.clone(), fault.clone()], ..scene([0]) }), NoKey } {
+            assert (desktop_eval(eval_of("desktop.key('a', []); return 1"))?.error ?? "").contains(why)
+            let told = desktop_eval(eval_of("return desktop.act([{ Key: { key: 'a' } }])"))?
+            assert told.ok && !told.value_json.contains("Applied") && told.events_applied == 0
+        }
+    }
+}
+
+test "desktop_eval: the journal tells when a script began and ended, and the last frame comes when asked for" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), NoKey } {
+        let ok = desktop_eval(DesktopEvalRequest { journal_path: .Some("/j"), return_frame: .Always, ..eval_of("desktop.key('a')") })?
+        let bad = desktop_eval(DesktopEvalRequest { journal_path: .Some("/j"), return_frame: .Never, name: "b.ts", ..eval_of("d1.p('x')") })?
+        assert ok.last_frame_png_base64 is .Some(_) && ok.last_token == .Some(tok("f1")) && bad.last_frame_png_base64 is .None
+        let events = [r.event.clone() for r in read_journal("/j")?]
+        assert events == [
+            .ScriptStarted { run_id: ok.run_id.clone(), name: "<eval>", target_id: "editor", code_bytes: 16, timestamp_ms: 0 },
+            .ScriptEnded { steps: [PlanStep { action: .Key { key: "a" }, width: 32, height: 16 }], run_id: ok.run_id, name: "<eval>", ok: true, host_calls: 1, decider_calls: 0, cost_usd: 0.0, elapsed_ms: 0, timestamp_ms: 0 },
+            .ScriptStarted { run_id: bad.run_id.clone(), name: "b.ts", target_id: "editor", code_bytes: 9, timestamp_ms: 0 },
+            .ScriptEnded {
+                run_id: bad.run_id, name: "b.ts", ok: false, host_calls: 1, decider_calls: 1, cost_usd: 0.0, elapsed_ms: 0, error: bad.error,
+                timestamp_ms: 0,
+            },
+        ]
+    }
+}
+
+test "desktop_eval: a key may be a chord, and goes by the names that the desktop knows" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("'ctrl+shift+t'", "t", ["Ctrl", "Shift"]),
+        ("'Ctrl+Shift+T'", "t", ["Ctrl", "Shift"]),
+        ("'Ctrl+Home'", "Home", ["Ctrl"]),
+        ("'Alt+F4'", "F4", ["Alt"]),
+        ("'alt+f4'", "F4", ["Alt"]),
+        ("'f12'", "F12", []),
+        ("'Ctrl+Shift+4'", "4", ["Ctrl", "Shift"]),
+        ("'Return'", "Return", []),
+        ("'enter'", "Return", []),
+        ("'ctrl+t', ['Shift']", "t", ["Ctrl", "Shift"]),
+        ("'ctrl+shift+t', ['Shift', 'control']", "t", ["Ctrl", "Shift"]),
+        ("'t', ['ctrl', 'shift']", "t", ["Ctrl", "Shift"]),
+        ("'T'", "t", []),
+        (" 'cmd + option + arrowleft'", "Left", ["Super", "Alt"]),
+        ("'ArrowUp'", "Up", []), ("'arrowdown'", "Down", []), ("'ARROWRIGHT'", "Right", []),
+        ("'super'", "Super", []),
+        ("'ctrl+minus'", "minus", ["Ctrl"]),
+        ("'+'", "+", []), ("' '", " ", []),
+    ]
+    for (call, key, mods) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let result = desktop_eval(eval_of("desktop.key($call)"))?
+            assert result.error is .None && calls_of("act") == [act_call("f0", [.Key { key: key.clone(), mods: mods.clone() }], .None)]
+        }
+    }
+    // Events of act are read alike.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let code = "desktop.act([{ Move: { x: 1, y: 2 } }, { Key: { key: 'ctrl+a' } }, { Key: { key: 'DEL', mods: ['shift'] } }])"
+        assert desktop_eval(eval_of(code))?.events_applied == 3
+        let events: Vec<DesktopEvent> = [.Move { x: 1.0, y: 2.0 }, .Key { key: "a", mods: ["Ctrl"] }, .Key { key: "Delete", mods: ["Shift"] }]
+        assert calls_of("act") == [act_call("f0", events, .None)]
+    }
+}
+
+test "desktop_eval: a chord without a key or with an unknown modifier fails, and nothing is sent" {
+    let cases: Vec<(str, str)> = [
+        ("key('')", "names no key"), ("key('  ')", "names no key"), ("key('Ctrl+')", "'Ctrl+' names no key"), ("key('+a')", "'+a' names no key"),
+        ("key('ctrl++a')", "names no key"), ("key('++')", "names no key"), ("key('hyper+a')", "'hyper' is no modifier"),
+        ("key('a+b')", "'a' is no modifier"), ("key('a', ['hyper'])", "'hyper' is no modifier"), ("key('a', [''])", "is no modifier"),
+        ("act([{ Key: { key: 'a' } }, { Key: { key: 'Ctrl+' } }])", "names no key"),
+    ]
+    for (call, why) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let result = desktop_eval(eval_of("desktop.$call"))?
+            assert !result.ok && (result.error ?? "").contains(why) && result.events_applied == 0 && calls_of("act").is_empty()
+        }
+    }
+}
+
+test "skybleed_dts: declares all that a script can call" {
+    let told = skybleed_dts()
+    for name in ["click", "doubleClick", "drag", "path", "move", "scroll", "type", "key", "act", "settle", "pixel", "targets", "use"] {
+        assert told.contains("  $name(") && SCRIPT_END.contains("  $name(")
+    }
+    for name in ["box", "find", "boxes", "yes", "p", "pick", "text", "ask"] {
+        assert told.contains("  $name(") && SCRIPT_END.contains("  $name(")
+    }
+    for name in ["Box", "Pt", "Pixel", "Settled", "TargetInfo", "DesktopCaps"] { assert told.contains("interface $name {") }
+    assert told.contains("key(\"ctrl+shift+t\")")
+    assert told.contains("type InputOutcome =") && told.contains("declare const args: any;")
+}
+
+test "M2 desktop.hold and release clean up remaining inputs on script error" {
+    for finish in ["return 1", "throw new Error('failed')"] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+            let code = "desktop.hold({key:'Shift'}); desktop.hold({button:'right',x:3,y:4}); desktop.hold({key:'Alt'}); desktop.release({key:'Alt'}); $finish"
+            let r = desktop_eval(DesktopEvalRequest { target: .Some(editor()), code })?
+            assert r.ok == (finish == "return 1") && r.events_applied == 4 && r.decider_calls == 0
+            assert r.released_holds == ["right", "Shift"]
+            let acts = calls_of("act")
+            assert acts.len() == 6 && acts[4].contains("right") && acts[5].contains("Shift")
+        }
+    }
+}

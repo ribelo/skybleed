@@ -1,0 +1,615 @@
+/// Lockstep newline-framed JSON requests and replies on a persistent Unix session. A Frame always
+/// has one sealed RGBA8 memfd attached to the first byte of the reply.
+namespace skybleed
+
+priv const BROKER_LINE_LIMIT: u64 = 16_777_216
+
+@derive(std.Json)
+priv struct BrokerRequest {
+    method: str
+    target: TargetId = TargetId { value: "" }
+    include_popups: bool = true
+    basis: FrameToken = FrameToken { opaque: "" }
+    quiet_ms: u64 = 0
+    timeout_ms: u64 = 0
+    ignore: Vec<Rect> = []
+    events: Vec<DesktopEvent> = []
+    guard: InputGuard = .WholeTarget
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv enum BrokerReply {
+    Caps(DesktopCaps)
+    Targets(Vec<TargetInfo>)
+    Frame { token: FrameToken, width: u32, height: u32 }
+    Settled(Settled)
+    Outcome(InputOutcome)
+    Handoff(bool)
+    Status(BrokerStatus)
+    Error(DesktopError)
+}
+
+@derive(std.Json)
+priv struct BrokerStatus {
+    active_lanes: Vec<str> = []
+    generations: Map<str, u64> = Map.new()
+    queued_clients: u64 = 0
+    seat_busy: bool = false
+    failed_replies: u64 = 0
+}
+
+priv fn broker_io(e: std.sys.IoError) -> DesktopError { .Io { detail: "broker: ${e.kind.message()}" } }
+priv fn wrong_reply() -> DesktopError { .Protocol { detail: "unexpected broker response" } }
+
+/// The caller owns any attachments even if the envelope is malformed.
+priv fn broker_exchange(fd: std.os.Fd, req: BrokerRequest, mut files: Vec<i32>) -> BrokerReply
+    needs { std.sys.Net, bwl.SocketIo } fails { DesktopError }
+{
+    std.sys.Net.send(fd, "${std.json.encode(req)}\n") catch { e => fail broker_io(e) }
+    let buf = Vec.filled<u8>(READ_CHUNK, 0)
+    let arrived = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
+    let line = std.bytes.Bytes.new()
+    loop {
+        let step = bwl.SocketIo.recv_scm(fd.borrow().raw_fd(), mut buf, mut arrived) catch { e => fail broker_io(e) }
+        let .Data { bytes, fds } = step else { fail .Io { detail: "broker closed before replying" } }
+        for i in 0..fds { files.push(arrived[i]) }
+        if line.len() + bytes > BROKER_LINE_LIMIT || files.len() > 1 { fail wrong_reply() }
+        let end = std.bytes.find_byte(buf, 0, bytes, '\n')
+        line.push_bytes(buf.view_of()[0..end])
+        if end < bytes { break }
+    }
+    let reply = std.json.decode_bytes<BrokerReply>(line) catch { e => fail .Protocol { detail: e.format() } }
+    if (reply is .Frame { .. }) != (files.len() == 1) { fail wrong_reply() }
+    reply
+}
+
+priv fn broker_call(path: str, req: BrokerRequest) -> BrokerReply
+    needs { std.sys.Unix, std.sys.Net, bwl.SocketIo } fails { DesktopError }
+{
+    let files: Vec<i32> = []
+    defer close_bleed_files(files)
+    let fd = std.sys.Unix.connect(path) catch { e => fail .Io { detail: "broker '$path': ${e.kind.message()}" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let reply = broker_exchange(fd, req, mut files)?
+    if reply is .Error(err) { fail err.clone() }
+    reply
+}
+
+/// A transport failure ends the session. Never replay a possibly committed
+/// action, or silently resume a stroke after the server unwound its holds.
+priv linear struct BrokerSession { socket: Option<std.os.Fd> = .None, broken: bool = false }
+
+priv fn close_session(move session: std.sync.Shared<std.sync.Mutex<BrokerSession>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move session) { move client =>
+        let BrokerSession { socket, .. } = move client
+        if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+priv fn session_call(session: std.sync.Shared<std.sync.Mutex<BrokerSession>>, path: str, req: BrokerRequest, mut files: Vec<i32>) -> BrokerReply
+    needs { std.sys.Unix, std.sys.Net, bwl.SocketIo } fails { DesktopError }
+{
+    session.with_mutex(|mut client: BrokerSession| -> BrokerReply {
+        if client.broken { fail DesktopError.Io { detail: "broker session lost" } }
+        let fd = match move std.mem.replace(mut client.socket, .None) {
+            .Some(sock) => move sock
+            .None => std.sys.Unix.connect(path) catch { e => fail broker_io(e) }
+        }
+        let reply = broker_exchange(fd, req, mut files) catch { e => {
+            client.broken = true
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        } }
+        if move std.mem.replace(mut client.socket, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        if reply is .Error(err) { fail err.clone() }
+        reply
+    })
+}
+
+priv fn session_rpc(session: std.sync.Shared<std.sync.Mutex<BrokerSession>>, path: str, req: BrokerRequest) -> BrokerReply
+    needs { std.sys.Unix, std.sys.Net, bwl.SocketIo } fails { DesktopError }
+{
+    let files: Vec<i32> = []
+    defer close_bleed_files(files)
+    session_call(session, path, req, mut files)?
+}
+
+/// Same enforcement probes as bleed_sealed. No local FFI grant for F_GET_SEALS.
+priv fn broker_sealed(fd: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let byte = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 1, mut byte)? != 1 { return false }
+    let written = try std.sys.Fs.write_at(fd, 0, byte.view_of())
+    written is .Err(e) && e.kind is .NotPermitted && is_denied(try std.sys.Fs.truncate(fd, size - 1)) &&
+        is_denied(try std.sys.Fs.truncate(fd, size + 1))
+}
+
+priv fn broker_frame(session: std.sync.Shared<std.sync.Mutex<BrokerSession>>, path: str, req: BrokerRequest) -> DesktopFrame
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, bwl.SocketIo } fails { DesktopError }
+{
+    let files: Vec<i32> = []
+    defer close_bleed_files(files)
+    let .Frame { width, height, token } = move session_call(session, path, req, mut files)? else { fail wrong_reply() }
+    let size = width.to_u64() * height.to_u64()
+    if size == 0 || size > 67_108_864 { fail wrong_reply() }
+    let fd = std.os.from_raw(files[0])
+    defer { let _ = std.os.into_raw(move fd) }
+    let bytes = std.bytes.Bytes.new()
+    try {
+        if std.sys.Fs.stat_fd(fd)?.len != size * 4 { fail wrong_reply() }
+        if !broker_sealed(fd, size * 4)? { fail DesktopError.Protocol { detail: "unsealed broker frame" } }
+        while bytes.len() < size * 4 {
+            if std.sys.Fs.read_at(fd, bytes.len(), size * 4 - bytes.len(), mut bytes)? == 0 { fail wrong_reply() }
+        }
+    } catch { std.sys.IoError { kind, .. } => fail .Io { detail: kind.message() }, _ => ? }
+    DesktopFrame { token, width, height, rgba: bytes.into_vec() }
+}
+
+/// caps cannot fail in Desktop. The CLI probes it before entering the layer;
+/// if the server disappears later, every fallible call reports the socket error.
+priv fn broker_caps(path: str) -> DesktopCaps needs { std.sys.Unix, std.sys.Net, bwl.SocketIo } fails { DesktopError } {
+    let .Caps(caps) = broker_call(path, BrokerRequest { method: "caps" })? else { fail wrong_reply() }
+    caps
+}
+
+pub layer Desktop.Broker(socket_path: str): Desktop needs { std.sys.Unix, std.sys.Net, std.sys.Fs, bwl.SocketIo } {
+    let session: std.sync.Shared<std.sync.Mutex<BrokerSession>> = std.sync.Shared.new_mutex(BrokerSession {})
+    defer close_session(move session)
+    fn caps() -> DesktopCaps { broker_caps(socket_path) ?? DesktopCaps { max_concurrent_targets: 0, ..seat_caps() } }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        let .Targets(items) = move session_rpc(session, socket_path, BrokerRequest { method: "targets" })? else { fail wrong_reply() }
+        items
+    }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        broker_frame(session, socket_path, BrokerRequest { method: "capture", target: target.clone(), include_popups })?
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        let req = BrokerRequest { method: "settle", target: target.clone(), basis: since.clone(), quiet_ms, timeout_ms, ignore: ignore.clone() }
+        let .Settled(result) = move session_rpc(session, socket_path, req)? else { fail wrong_reply() }
+        result
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let req = BrokerRequest { method: "act", target: target.clone(), basis: basis.clone(), events: events.clone(), guard: guard.clone() }
+        let .Outcome(result) = move session_rpc(session, socket_path, req)? else { fail wrong_reply() }
+        result
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
+        let req = BrokerRequest { method: "handoff", target: target.clone(), reason: reason.clone() }
+        let .Handoff(ok) = session_rpc(session, socket_path, req)? else { fail wrong_reply() }
+        ok
+    }
+}
+
+/// The mutex only protects bookkeeping, never a backend call or a socket write.
+/// None is the physical seat. A target turn always precedes a seat turn.
+priv linear struct LaneWaiter { key: Option<str>, wake: std.sync.Sink<bool> }
+priv linear struct Lanes {
+    status: BrokerStatus = BrokerStatus {}
+    waiting: Vec<LaneWaiter> = []
+    latest: Map<str, FrameToken> = Map.new()
+    stopping: bool = false
+}
+
+priv fn close_lanes(move lanes: Lanes) {
+    let Lanes { waiting, .. } = move lanes
+    cancel_waiters(move waiting)
+}
+
+priv fn cancel_waiters(move waiting: Vec<LaneWaiter>) {
+    for waiter in move waiting {
+        let LaneWaiter { wake, .. } = move waiter
+        let _ = wake.send(false)
+        wake.release()
+    }
+}
+
+priv fn enter_lane(lanes: std.sync.Shared<std.sync.Mutex<Lanes>>, key: Option<str>) fails { DesktopError } {
+    let wait = std.sync.Channel.new<bool>(1)
+    defer wait.release()
+    let acquired = lanes.with_mutex(|mut state: Lanes| -> bool {
+        if state.stopping { fail DesktopError.Cancelled {} }
+        let busy = match key {
+            .None => state.status.seat_busy
+            .Some(id) => state.status.active_lanes.contains(id)
+        }
+        if busy {
+            state.waiting.push(LaneWaiter { key: key.clone(), wake: wait.sink() })
+            state.status.queued_clients += 1
+        } else if key is .Some(id) {
+            state.status.active_lanes.push(id.clone())
+        } else { state.status.seat_busy = true }
+        !busy
+    })
+    if !acquired && !((try wait.recv()) is .Ok(true)) { fail .Cancelled {} }
+}
+
+priv fn leave_lane(lanes: std.sync.Shared<std.sync.Mutex<Lanes>>, key: Option<str>) {
+    lanes.with_mutex { mut state =>
+        for i in 0..state.waiting.len() {
+            if state.waiting[i].key != key { continue }
+            // Pass ownership directly. A new arrival cannot overtake the waiter.
+            let waiter = state.waiting.remove(i) catch { std.NotFound { .. } => break }
+            let LaneWaiter { wake, .. } = move waiter
+            state.status.queued_clients -= 1
+            let _ = wake.send(true)
+            wake.release()
+            return
+        }
+        if key is .Some(id) { state.status.active_lanes.retain { value => value != id } }
+        else { state.status.seat_busy = false }
+    }
+}
+
+/// Include the window identity as well as the generation. The remainder is
+/// arbitrary backend text; neither target nor token has to be colon-free.
+priv fn stamped(id: str, generation: u64, raw: FrameToken) -> FrameToken {
+    FrameToken { opaque: "broker:$generation:${id.len()}:$id:${raw.opaque}" }
+}
+
+priv fn unstamped(id: str, token: FrameToken) -> (u64, FrameToken) needs { Desktop } fails { DesktopError } {
+    let invalid = DesktopError.InvalidToken { detail: "expected a broker frame of '$id'" }
+    let parts = token.opaque.split(":")
+    if parts.len() < 5 || parts[0] != "broker" { fail invalid }
+    let generation = std.num.parse_u64(parts[1]) catch { _ => fail invalid }
+    let prefix = stamped(id, generation, FrameToken { opaque: "" }).opaque
+    if !token.opaque.starts_with(prefix) {
+        if !Desktop.targets()?.any(|t| t.id.value == id) { fail .NotFound { detail: "unknown target '$id'" } }
+        fail invalid
+    }
+    (generation, FrameToken { opaque: token.opaque[prefix.len()..token.opaque.len()].clone() })
+}
+
+priv fn remember_frame(lanes: std.sync.Shared<std.sync.Mutex<Lanes>>, id: str, generation: u64, token: FrameToken) {
+    lanes.with_mutex { mut state =>
+        state.status.generations.insert(id.clone(), generation)
+        state.latest.insert(id.clone(), token.clone())
+    }
+}
+
+priv fn broker_act(lanes: std.sync.Shared<std.sync.Mutex<Lanes>>, req: BrokerRequest, generation: u64, mut held: Holds, peer: std.os.Fd) -> InputOutcome
+    needs { Desktop, std.sys.Net } fails { DesktopError }
+{
+    let id = req.target.value.clone()
+    let (basis_gen, raw) = unstamped(id, req.basis)?
+    if !(req.guard is .None) && basis_gen != generation {
+        let now = lanes.with_mutex { mut state => state.latest.lookup(id) } ?? stamped(id, generation, raw)
+        return .Stale { applied: 0, changed: [], now }
+    }
+    check_holds(req.events)?
+    // The peer is nonblocking and the protocol is lockstep. Only WouldBlock
+    // means the client is still waiting, not EOF or a pipelined request.
+    let probe = std.bytes.Bytes.new()
+    if !((try std.sys.Net.recv_upto(peer, mut probe, 1)) is .Err(e) && e.kind is .WouldBlock) { fail .Cancelled {} }
+    let result = Desktop.act(req.target, raw, req.events, req.guard)?
+    let count = match result {
+        .Applied { applied, .. } | .Stale { applied, .. } | .Locked { applied, .. } | .TargetLost { applied, .. } => applied
+    }
+    if !Desktop.caps().batch_scoped_input { record_holds(mut held, req.target, raw, req.events, count) }
+    let committed = match result {
+        .Applied { .. } => true
+        .Stale { applied, .. } | .Locked { applied, .. } | .TargetLost { applied, .. } => applied > 0
+    }
+    let next = if committed { generation + 1 } else { generation }
+    let latest = match result {
+        .Applied { now, .. } | .Stale { now, .. } => stamped(id, next, now)
+        _ => stamped(id, next, raw)
+    }
+    remember_frame(lanes, id, next, latest)
+    match move result {
+        .Applied { applied, proof, .. } => .Applied { applied, proof, now: latest }
+        .Stale { applied, changed, .. } => .Stale { applied, changed, now: latest }
+        other => other
+    }
+}
+
+priv fn broker_dispatch(lanes: std.sync.Shared<std.sync.Mutex<Lanes>>, req: BrokerRequest, mut pixels: Vec<u8>, mut held: Holds, peer: std.os.Fd) -> BrokerReply
+    needs { Desktop, std.sys.Net } fails { DesktopError }
+{
+    match req.method {
+        "broker_status" => return .Status(lanes.with_mutex { mut state => state.status.clone() })
+        "caps" => return .Caps(Desktop.caps())
+        "targets" => return .Targets(Desktop.targets()?)
+        "capture" | "settle" | "act" | "handoff" => ()
+        _ => fail .Protocol { detail: "unknown broker method '${req.method}'" }
+    }
+    let id = req.target.value.clone()
+    let key = Option<str>.Some(id.clone())
+    let pinned = !held.down.is_empty()
+    if pinned && held.down[0].target != req.target {
+        fail .Protocol { detail: "release held input before switching targets" }
+    }
+    if !pinned { enter_lane(lanes, key)? }
+    defer { if held.down.is_empty() { leave_lane(lanes, key) } }
+    let generation = lanes.with_mutex { mut state => state.status.generations.lookup(id) ?? 0 }
+    let caps = Desktop.caps()
+    let seat = caps.seat is .SharedPhysical && (req.method == "act" || caps.capture is .OutputCrop)
+    if seat && !pinned { enter_lane(lanes, .None)? }
+    defer { if seat && held.down.is_empty() { leave_lane(lanes, .None) } }
+    if req.method == "act" { return .Outcome(broker_act(lanes, req, generation, mut held, peer)?) }
+    if req.method == "handoff" { return .Handoff(Desktop.handoff(req.target, req.reason)?) }
+    if req.method == "settle" {
+        let (_, raw) = unstamped(id, req.basis)?
+        let result = Desktop.settle(req.target, raw, req.quiet_ms, req.timeout_ms, req.ignore)?
+        result.token = stamped(id, generation, result.token)
+        remember_frame(lanes, id, generation, result.token)
+        return .Settled(move result)
+    }
+    let DesktopFrame { token, width, height, rgba } = move Desktop.capture(req.target, req.include_popups)?
+    pixels = move rgba
+    let issued = stamped(id, generation, token)
+    remember_frame(lanes, id, generation, issued)
+    .Frame { token: issued, width, height }
+}
+
+priv fn read_broker_request(peer: std.os.Fd, lanes: std.sync.Shared<std.sync.Mutex<Lanes>>) -> BrokerRequest
+    needs { std.sys.Net, std.sys.Poll } fails { DesktopError }
+{
+    let poller = std.sys.Poll.open() catch { e => fail broker_io(e) }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, peer.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail broker_io(e) }
+    let ready: Vec<std.sys.PollEvent> = []
+    let line = std.bytes.Bytes.new()
+    while line.len() < BROKER_LINE_LIMIT {
+        if lanes.with_mutex({ mut state => state.stopping }) { fail .Cancelled {} }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(25_000_000)) catch { e => fail broker_io(e) }
+        if ready.is_empty() { continue }
+        let n = std.sys.Net.recv_upto(peer, mut line, READ_CHUNK) catch { e => fail broker_io(e) }
+        if n == 0 { fail .Cancelled {} }
+        if line.view_of()[line.len() - 1] == '\n' {
+            return std.json.decode_bytes<BrokerRequest>(line) catch { e => fail .Protocol { detail: e.format() } }
+        }
+    }
+    fail .Protocol { detail: "broker request too long" }
+}
+
+priv fn broker_peer(raw: i32, lanes: std.sync.Shared<std.sync.Mutex<Lanes>>)
+    needs { Desktop, std.sys.Net, std.sys.Clock, std.sys.Poll, bwl.ScmSys } fails { std.sys.IoError, std.os.Errno }
+{
+    let peer = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    let held = Holds {}
+    defer {
+        if !held.down.is_empty() {
+            let id = held.down[0].target.value.clone()
+            let _ = try release_holds(mut held)
+            if Desktop.caps().seat is .SharedPhysical { leave_lane(lanes, .None) }
+            leave_lane(lanes, .Some(id))
+        }
+    }
+    loop {
+        let pixels: Vec<u8> = []
+        let req = read_broker_request(peer, lanes) catch {
+            DesktopError.Cancelled { .. } => return
+            e => { send_broker_reply(peer, .Error(e.clone()), pixels)?; return }
+        }
+        let reply = broker_dispatch(lanes, req, mut pixels, mut held, peer) catch { e => BrokerReply.Error(e.clone()) }
+        send_broker_reply(peer, reply, pixels)?
+    }
+}
+
+priv fn send_broker_reply(peer: std.os.Fd, reply: BrokerReply, pixels: Vec<u8>)
+    needs { std.sys.Net, std.sys.Clock, bwl.ScmSys } fails { std.sys.IoError, std.os.Errno }
+{
+    let raw = peer.borrow().raw_fd()
+    let line = std.bytes.of_str("${std.json.encode(reply)}\n")
+    let sent: u64 = 0
+    if reply is .Frame { .. } {
+        let fd = bwl.memfd_from_bytes(c"skybleed-frame", pixels.view_of(), true)?
+        defer std.sys.Net.close_quiet(move fd)
+        sent = bwl.scm_send_raw(raw, line.view_of(), [fd.borrow().raw_fd()])?
+    }
+    send_bytes(peer, std.bytes.Bytes.from_vec(move line), sent)?
+}
+
+priv fn unlink_socket(path: str, inode: u64) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(info) && info.inode == inode && (info.mode & 0o170000) == 0o140000 {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+/// Linux gives the open socket a sockfs inode distinct from its directory
+/// entry. Capture both under the same directory lock used by stale recovery.
+priv linear struct BrokerListener { fd: std.os.Fd, socket_inode: u64, entry_inode: u64 }
+
+priv fn close_listener(move listener: BrokerListener) needs { std.sys.Net } {
+    let BrokerListener { fd, .. } = move listener
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn bind_broker(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    match move (try std.sys.Unix.listen_with_mode(path, 128, 0o600)) {
+        .Ok(fd) => return move fd
+        .Err(e) => if e.kind != std.sys.io_of(std.os.EADDRINUSE, path).kind { fail e }
+    }
+    let info = std.sys.Fs.stat(path)?
+    if (info.mode & 0o170000) != 0o140000 { fail std.sys.io_of(std.os.EADDRINUSE, path) }
+    match move (try std.sys.Unix.connect(path)) {
+        .Ok(peer) => {
+            std.sys.Net.close_quiet(move peer)
+            fail std.sys.io_of(std.os.EADDRINUSE, path)
+        }
+        .Err(e) => if e.kind != std.sys.io_of(std.os.ECONNREFUSED, path).kind { fail e }
+    }
+    unlink_socket(path, info.inode)
+    std.sys.Unix.listen_with_mode(path, 128, 0o600)?
+}
+
+priv fn listen_broker(path: str) -> BrokerListener needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open(std.path.parent(path) ?? ".", .Read)?
+    defer { std.sys.Fs.close(move dir) ?? () }
+    std.sys.Fs.lock(dir, .Exclusive)?
+    let fd = bind_broker(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let socket_inode = std.sys.Fs.stat_fd(fd)?.inode
+    let entry_inode = std.sys.Fs.stat(path)?.inode
+    BrokerListener { fd: move fd, socket_inode, entry_inode }
+}
+
+priv fn remove_listener(path: str, listener: std.os.Fd, socket_inode: u64, entry_inode: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open(std.path.parent(path) ?? ".", .Read)?
+    defer { std.sys.Fs.close(move dir) ?? () }
+    std.sys.Fs.lock(dir, .Exclusive)?
+    if std.sys.Fs.stat_fd(listener)?.inode == socket_inode { unlink_socket(path, entry_inode) }
+}
+
+priv fn reap_peers(mut workers: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < workers.len() {
+        if !workers[i].is_finished() { i += 1; continue }
+        let done = workers.swap_remove(i) catch { std.NotFound { .. } => break }
+        done.join_ok()
+    }
+}
+
+priv fn serve_broker(path: str, listener: std.os.Fd, socket_inode: u64, entry_inode: u64, stop: std.sync.WaitFlag, signal: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { Desktop, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, bwl.ScmSys }
+    fails { std.sys.IoError }
+{
+    defer { remove_listener(path, listener, socket_inode, entry_inode) ?? () }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let lanes = std.sync.Shared.new_mutex(Lanes {})
+    defer std.sync.Shared.release_mutex_with(move lanes, { move state => close_lanes(move state) })
+    let ready: Vec<std.sys.PollEvent> = []
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let served = try {
+            while !stop.is_set() {
+                ready.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(25_000_000))?
+                reap_peers(mut workers)
+                if ready.is_empty() { continue }
+                let raw = std.os.into_raw(move std.sys.Unix.accept(listener)?)
+                workers.push(fork {
+                    let written: Option<()> = try broker_peer(raw, lanes)
+                    if written.is_none() { lanes.with_mutex { mut state => state.status.failed_replies += 1 } }
+                })
+            }
+        }
+        let control = RunControl.over(signal.share())
+        let _ = control.cancel()
+        control.close()
+        lanes.with_mutex { mut state =>
+            state.stopping = true
+            cancel_waiters(std.mem.replace(mut state.waiting, []))
+            state.status.queued_clients = 0
+        }
+        for task in move workers { task.join_ok() }
+        served?
+    }
+}
+
+priv fn listen_path(explicit: Option<str>) -> str needs { std.sys.Env } fails { DesktopError } {
+    if explicit is .Some(path) { return path.clone() }
+    let .Some(dir) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { fail .Io { detail: "pass --socket or set XDG_RUNTIME_DIR" } }
+    std.path.join(dir, "skybleed.sock")
+}
+
+priv fn broker_socket(explicit: Option<str>) -> str needs { std.sys.Env } fails { DesktopError } {
+    if explicit is .Some(path) { return path.clone() }
+    if std.sys.Env.var_non_empty("SKYBLEED_BROKER_SOCKET") is .Some(path) { return path.clone() }
+    listen_path(.None) catch { _ => fail .Io { detail: "pass --broker or set SKYBLEED_BROKER_SOCKET or XDG_RUNTIME_DIR" } }
+}
+
+priv fn broker_until_signal(path: str, signals: std.sys.SignalWatcher, control: RunControl)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, bwl.ScmSys, Desktop }
+    fails { DesktopError }
+{
+    let listener = listen_broker(path) catch { e => fail .Io { detail: "listen '$path': ${e.kind.message()}" } }
+    let BrokerListener { fd: listener_fd, socket_inode, entry_inode } = move listener
+    defer std.sys.Net.close_quiet(move listener_fd)
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    scope {
+        let gen = control.begin_run()
+        let signal = control.state.share()
+        defer signal.release_atomic()
+        let server = fork { provide { ControlledDesktop(signal, gen) } { serve_broker(path, listener_fd, socket_inode, entry_inode, stop, signal)? } }
+        let watched = try {
+            while !server.is_finished() {
+                if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+            }
+        }
+        stop.notify_all()
+        server.join() catch { e => fail broker_io(e) }
+        match watched { .Ok(_) => (), .Err(e) => fail broker_io(e) }
+    }
+}
+
+priv fn run_broker(listen_at: Option<str>, backend: BackendChoice, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, bwl.ScmSys }
+    fails { DesktopError }
+{
+    let path = listen_path(listen_at)?
+    let control = RunControl.new()
+    defer control.close()
+    match backend {
+        .Win | .MacOS => fail .Unsupported { detail: NATIVE_ONLY }
+        .Broker { .. } => fail .Unsupported { detail: "cannot serve another broker" }
+        .Niri { niri_socket, wayland_display } => {
+            let link = NiriLink.open(niri_socket, wayland_display) catch { e => fail wl_failed(e) }
+            provide { NiriTransport.Live(move link), DesktopNiri } { broker_until_signal(path, signals, control)? }
+        }
+        .Hyprland { socket, wayland_display } => {
+            let link = HyprlandLink.open(socket, wayland_display) catch { e => fail wl_failed(e) }
+            provide { HyprlandTransport.Live(move link), Desktop.Hyprland } { broker_until_signal(path, signals, control)? }
+        }
+        .Argos { socket } => {
+            let link = ArgosLink.open(socket) catch { e => fail desktop_failed(e) }
+            provide { ArgosTransport.Live(move link), BrokerArgosWaits(socket), DesktopArgos } { broker_until_signal(path, signals, control)? }
+        }
+        .Bleed { socket } => {
+            let remote = bleed_socket(socket)?
+            let requests = std.sync.Channel.unbounded<BleedRequest>()
+            defer requests.close_drain({ move item => discard_bleed_request(move item) })
+            let state = control.state.share()
+            defer state.release_atomic()
+            scope {
+                let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for _ in 0..8 { workers.push(fork { serve_bleed_requests(requests, state) }) }
+                let result = provide { BleedTransportLive(requests), Desktop.Bleed(remote) } { try broker_until_signal(path, signals, control) }
+                requests.close()
+                for worker in move workers { worker.join_ok() }
+                result?
+            }
+        }
+    }
+}
+
+/// The ordinary Argos transport holds its link mutex until a reply arrives.
+/// Long waits need no frame mapping or input lease. Put each on an independent
+/// control connection so a quiet window cannot stall another window's frame.
+priv layer BrokerArgosWaits(path: str): ArgosTransport needs { ArgosTransport, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError } {
+        let params = WireIdleParams { win_id, quiet_ms, timeout_ms, ignore_rects: ignore_rects.clone() }
+        result_of<IdleStatus>("wait_idle", independent_wait(path, "wait_idle", std.json.encode(params), timeout_ms)?)?
+    }
+    fn wait_damage(win_id: u64, since_seq: u64, timeout_ms: u64) -> bool fails { ArgosClientError } {
+        let params = WireDamageWait { win_id, since_seq, timeout_ms }
+        let reply = independent_wait(path, "wait_damage", std.json.encode(params), timeout_ms)?
+        let .Some(e) = reply.error() else { return true }
+        if e.code != WAIT_TIMED_OUT { fail rpc_error(e) }
+        false
+    }
+    ..
+}
+
+priv fn independent_wait(path: str, method: str, params: str, timeout_ms: u64) -> jsonrpc.Response
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ArgosClientError }
+{
+    let sock = std.sys.Unix.connect(path) catch { e => fail link_io("connect to '$path'", e) }
+    defer std.sys.Net.close_quiet(move sock)
+    let poller = std.sys.Poll.open() catch { e => fail link_io("open poller", e) }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail link_io("set nonblocking", e) }
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: ARGOS_LINK_TOKEN }, std.sys.Interest.of(.Readable)) catch { e => fail link_io("watch wait", e) }
+    let deadline = monotonic_ms().saturating_add(ARGOS_REPLY_LIMIT_MS).saturating_add(timeout_ms)
+    send_request(sock, 1, method, params, deadline)?
+    let rx = std.bytes.Bytes.new()
+    while !receive_some(sock, mut rx)? { await_readable(mut poller, method, deadline)? }
+    parse_reply(rx, 1, method)?
+}

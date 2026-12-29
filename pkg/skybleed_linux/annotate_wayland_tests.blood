@@ -1,0 +1,291 @@
+namespace skybleed
+
+@timeout(ms: 20000)
+test "sight: live click-through overlay respects fractional outputs and expires without another command" {
+    provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sight")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let proofs = std.sys.Env.var("SKY_SIGHT_PROOFS")
+        let scales: Vec<u32> = [120, 150, 180, 240]
+        for scale in scales {
+            let path = std.path.join(dir.path(), "wl-$scale")
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = bwl.Compositor.new(bwl.CompositorConfig { desktop_protocols: true })?
+            defer bwl.Compositor.close(move c, mut poller)
+            c.add_world(mut poller, bwl.WorldConfig {
+                id: bwl.DEFAULT_WORLD, kind: .Human, socket_name: path.clone(), seat_name: "seat-sight",
+                globals: bwl.GlobalScopePolicy.human(), focus_policy: .PerClientSpoofed, hidden_pacing: .HiddenHuman {},
+                initial_outputs: [bwl.OutputDescriptor { id: 1, name: "other", width: 800, height: 600, physical_w_mm: 300, physical_h_mm: 200, scale_x120: scale },
+                    bwl.OutputDescriptor { id: 2, name: "sight", width: 1280, height: 800, physical_w_mm: 300, physical_h_mm: 200, scale_x120: scale }],
+            })?
+            let state = std.sync.Shared.new_mutex(SightState {})
+            defer state.release_mutex()
+            let wake = std.sync.Channel.new<bool>(1)
+            defer wake.close_drain({ move _ => () })
+            let ipc = std.path.join(dir.path(), "ipc-$scale")
+            let listener = std.sys.Unix.listen(ipc, 8)?
+            defer std.sys.Net.close_quiet(move listener)
+            let backend: BackendChoice = match scale {
+                120 => .Niri { niri_socket: .Some(ipc.clone()), wayland_display: .Some(path.clone()) }
+                150 => .Hyprland { socket: .Some(ipc.clone()), wayland_display: .Some(path.clone()) }
+                _ => .Bleed { socket: .Some(ipc.clone()) }
+            }
+            let target = TargetId { value: if scale == 120 { "niri:7" } else if scale == 150 { "hyprland:0x7" } else { "7" } }
+            let marks = sight_sample()
+            if scale >= 180 {
+                sight_basis(state, target, bleed_token(7, 1, 320, 240))
+                let cursor = SightCursor { target: "7", previous: .Some((24, 200)) }
+                marks = sight_marks(mut cursor, target, [.Click { x: 120.0, y: 80.0 }])
+            }
+            let alive = false
+            let cleared = false
+            let drawn = false
+            let gone = false
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?), Annotate.Live("wayland", state, wake) } {
+                scope {
+                    let routes = fork { try sight_routes(listener, scale, path) }
+                    defer { assert routes.join_ok() is .Ok(true) }
+                    let user = fork { try underlay(path) }
+                    defer { assert user.join_ok() is .Ok(true) }
+                    let worker = fork { sight_worker(backend, state, wake); true }
+                    defer { wake.close(); assert worker.join_ok() }
+                    let start = monotonic_ms()
+                    let _ = Annotate.show(target, marks, false)
+                    let seen: Vec<bwl.CompositorEvent> = []
+                    let deadline = monotonic_ms() + 3000
+                    while monotonic_ms() < deadline {
+                        c.step(mut poller, .Some(30_000_000), monotonic_ms().to_u32(), mut seen)?
+                        let layers = c.layer_surfaces(bwl.DEFAULT_WORLD)
+                        if layers.is_empty() {
+                            if drawn { gone = true; break }
+                            if seen.any(|e| e is .ClientDisconnected { .. }) { break }
+                            continue
+                        }
+                        if drawn {
+                            let elapsed = monotonic_ms() - start
+                            if elapsed >= 350 && elapsed < 750 { alive = true }
+                            if elapsed >= 800 && !cleared {
+                                let final = c.capture_surface(layers[0].state.surface, false)?
+                                cleared = final.canvas.rgba.all { v => v == 0 }
+                            }
+                            continue
+                        }
+                        if c.windows().is_empty() { continue }
+                        let layer = layers[0].clone()
+                        assert layer.output == 2
+                        assert layer.name == "skybleed-annotate" && layer.state.level is .Overlay
+                        assert layer.state.keyboard is .None && layer.state.exclusive_zone == -1
+                        let a = layer.state.anchor
+                        assert a.top && a.bottom && a.left && a.right
+                        let surface = layer.state.surface
+                        let (right, bottom) = (layer.rect.width - 1, layer.rect.height - 1)
+                        for px in [0i32, right / 2, right, 460] {
+                            for py in [0i32, bottom / 2, bottom, 212] {
+                                assert !c.surface_accepts_input(surface, bwl.Fixed { raw: px * 256 }, bwl.Fixed { raw: py * 256 })
+                            }
+                        }
+                        let viewport = c.surface_layers(surface)[0].viewport
+                        assert viewport.has_dest && viewport.dst_w == right + 1 && viewport.dst_h == bottom + 1
+                        let under = c.windows()[0].surface_id
+                        if c.surface_buffer(under).is_none() { continue }
+                        let (x, y) = (bwl.Fixed { raw: 460 * 256 }, bwl.Fixed { raw: 212 * 256 })
+                        assert c.surface_accepts_input(under, x, y)
+                        c.inject_pointer_move(under, 1, x, y)?
+                        c.inject_pointer_button(under, 2, 272, true, x, y)?
+                        c.inject_pointer_button(under, 3, 272, false, x, y)?
+                        let .Some(.Shm { width, height, .. }) = c.surface_buffer(surface) else { assert false; break }
+                        assert width == (layer.rect.width.to_u32() * scale + 60) / 120
+                        assert height == (layer.rect.height.to_u32() * scale + 60) / 120
+                        let shot = c.capture_surface(surface, false)?
+                        let stride = shot.canvas.width.to_i64()
+                        let k = scale.to_i64()
+                        assert stride == layer.rect.width.to_i64()
+                        assert sight_pixel(shot.canvas.rgba, stride, 0, 0) == 0
+                        if scale >= 180 {
+                            // (320,180) + (120,80) * (640/320,360/240).
+                            assert sight_pixel(shot.canvas.rgba, stride, 560 * 120 / k, 300 * 120 / k) == OCHRE
+                            assert sight_pixel(shot.canvas.rgba, stride, 120, 80) == 0
+                            assert sight_pixel(shot.canvas.rgba, stride, (512 * 120 + k - 1) / k, 300 * 120 / k) == MINT
+                            let place = SightPlace {
+                                horizontal: SightAxis { origin: 320, extent: 640, frame: 320, units: k },
+                                vertical: SightAxis { origin: 180, extent: 360, frame: 240, units: k } }
+                            let image = Canvas { width: 1280, height: 800, scale: k, shm: false, pixels: Vec.filled<u8>(4096000, 0),
+                                horizontal: place.horizontal, vertical: place.vertical }
+                            for m in marks { canvas_draw(mut image, m, 0) }
+                            assert sample_pixel(image, 560, 300) == OCHRE && sample_pixel(image, 512, 300) == MINT
+                        } else {
+                            assert sight_pixel(shot.canvas.rgba, stride, 460, 212) == OCHRE
+                            assert sight_pixel(shot.canvas.rgba, stride, 436, 194) == MINT
+                            assert sight_pixel(shot.canvas.rgba, stride, 268, 472) == MINT
+                            let chip = sight_pixel(shot.canvas.rgba, stride, 500, 172)
+                            assert chip & 255 == 223
+                            // The ring moves one pixel every 16ms. Its positive
+                            // horizontal radius, unlike the center, is outside
+                            // the crosshair. Neither box nor trail is ochre.
+                            let ring = false
+                            for radius in 12..=49 {
+                                if sight_pixel(shot.canvas.rgba, stride, 460 + radius.to_i64(), 212) == OCHRE { ring = true }
+                            }
+                            assert ring
+                            if scale == 120 { assert sight_pixel(shot.canvas.rgba, stride, 504, 170) == PAPER }
+                        }
+                        drawn = true
+                        if proofs is .Some(root) && scale == 120 {
+                            let image = DesktopFrame { token: tok("overlay"), width: shot.canvas.width, height: shot.canvas.height, rgba: shot.canvas.rgba.clone() }
+                            std.sys.Fs.write(std.path.join(root, "wayland-overlay-surface.png"), png_of(image)?.bytes)?
+                        }
+                    }
+                }
+            }
+            assert drawn && alive && cleared && gone
+        }
+    }
+}
+
+priv fn underlay(path: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Unix, bwl.ScmSys, std.sys.Clock } fails { bwl.ClientError } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let client = bwl.WaylandWindow.connect_path(path, bwl.ClientWindowConfig {}, mut poller, std.sys.Token { raw: 11 })?
+    defer bwl.WaylandWindow.close(move client, mut poller)
+    let (width, height) = client.size()
+    client.present_rgba(bwl.PixelCanvas { width, height, rgba: Vec.filled<u8>(4 * width.to_u64() * height.to_u64(), 255) })?
+    let stop = monotonic_ms() + 2000
+    let events: Vec<bwl.ClientEvent> = []
+    while monotonic_ms() < stop {
+        client.step(mut poller, .Some(50_000_000), mut events)?
+        if events.any(|e| e is .PointerButton { pressed: true, button: 272, .. }) { return true }
+    }
+    false
+}
+
+test "sight: 8192 square buffer fallback" {
+    let o = Overlay { width: 5120, height: 2880, viewport: 1, scale: 240 }
+    assert overlay_dimensions(o)? == (10240, 5760, 240)
+    o.width = 6144
+    o.height = 3456
+    assert overlay_dimensions(o)? == (6144, 3456, 120)
+    o.scale = 180
+    assert overlay_dimensions(o)? == (9216, 5184, 180)
+}
+
+priv fn sight_exchange(listener: std.os.Fd, answer: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(peer, mut got, 4096)? == 0 { break }
+        let text = got.to_str() ?? ""
+        if text.ends_with("\n") || text == "j/clients" || text == "j/monitors" { break }
+    }
+    std.sys.Net.send(peer, "$answer\n")?
+    got.to_str() ?? ""
+}
+
+priv fn hud_answer(listener: std.os.Fd, result: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    sight_exchange(listener, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}")?
+}
+
+@timeout(ms: 6000)
+test "sight: Argos HUD frame, TTL and shutdown clear retry after transient rejection" {
+    provide { std.sys.Host, bwl.ScmSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("hud")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.sock")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let backend = BackendChoice.Argos { socket: path.clone() }
+        for shutdown in [false, true] {
+            let state = std.sync.Shared.new_mutex(SightState {})
+            defer state.release_mutex()
+            let wake = std.sync.Channel.new<bool>(1)
+            defer wake.close_drain({ move _ => () })
+            let ttl_ms: u64 = if shutdown { 60000 } else { 250 }
+            let marks = sight_sample()
+            marks.push(AnnotateMark { x: 0, y: 0, kind: .Grid, step: 128 })
+            for m in mut marks { m.ttl_ms = ttl_ms }
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?), Annotate.Live("argos", state, wake) } {
+                scope {
+                    let worker = fork { sight_worker(backend, state, wake); true }
+                    defer { wake.close(); assert worker.join_ok() }
+                    assert Annotate.show(TargetId { value: "win:7" }, marks, true) == 6
+                    let set = hud_answer(listener, r#"{"changed":true}"#)?
+                    let frame = hud_answer(listener, r#"{"active_marks":6}"#)?
+                    if shutdown { wake.close() }
+                    let clear = sight_exchange(listener, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"transient"}}"#)?
+                    let empty = hud_answer(listener, r#"{"active_marks":0}"#)?
+                    let retry = hud_answer(listener, r#"{"changed":true}"#)?
+                    assert set.contains("set_window_status") && set.contains(r#""win_id":7,"status":"1  Click""#)
+                    assert clear.contains("set_window_status") && clear.contains(r#""win_id":7,"status":null"#) && retry == clear
+                    assert empty.contains("set_hud_marks") && empty.contains(r#""win_id":7,"clear":true,"marks":[]"#)
+                    assert frame.contains(r#""method":"set_hud_marks""#)
+                    let params = std.json.Cursor.new(std.bytes.of_str(frame)).field("params")?.decode<HudFrame>()?
+                    assert params.win_id == 7 && params.clear && params.marks.len() == 6
+                    let remaining = params.marks[0].ttl_ms
+                    assert remaining > 0 && remaining <= ttl_ms
+                    for m in mut marks { m.ttl_ms = remaining }
+                    assert params.marks == marks
+                    assert frame.contains(std.json.encode(HudFrame { win_id: 7, clear: true, marks }))
+                    assert sight_snapshot(state).marks.is_empty() == !shutdown
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "sight: legacy Argos -32601 retains status only and grid never waits for TTL" {
+    provide { std.sys.Host, std.sys.Threads.Live, bwl.ScmSys, std.tasks.PoolTasks, DesktopReplay(scene([0])), MissingKeyModel } {
+        let dir = std.r#test.TempDir.with_prefix("legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.sock")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let control = RunControl.new()
+        defer RunControl.close(move control)
+        let unsupported = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}}"#
+        let state = std.sync.Shared.new_mutex(SightState {})
+        defer state.release_mutex()
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.close_drain({ move _ => () })
+        let backend = BackendChoice.Argos { socket: path.clone() }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?), Annotate.Live("argos", state, wake) } {
+            scope {
+                let worker = fork { sight_worker(backend, state, wake); true }
+                defer { wake.close(); assert worker.join_ok() }
+                let _ = Annotate.show(TargetId { value: "win:7" }, sight_sample(), false)
+                let set = hud_answer(listener, r#"{"changed":true}"#)?
+                let hud = sight_exchange(listener, unsupported)?
+                wake.close()
+                let clear = hud_answer(listener, r#"{"changed":true}"#)?
+                assert set.contains("1  Click") && hud.contains("set_hud_marks") && clear.contains(r#""status":null"#)
+            }
+        }
+        scope {
+            let cmd = parse_cli_args(["grid", "--socket", path.clone(), "--target", "win:7", "--step", "100", "--ttl-ms", "60000"])?
+            let server = fork { try sight_exchange(listener, unsupported) }
+            assert run_command(cmd, .None, control) == 0
+            let line = server.join_ok()?
+            assert line.contains("set_hud_marks") && line.contains(r#""kind":"Grid""#)
+        }
+    }
+}
+
+priv fn sight_routes(listener: std.os.Fd, scale: u32, path: str) -> bool needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if scale == 120 {
+        let windows = sight_exchange(listener, r#"{"Ok":{"Windows":[{"id":1,"workspace_id":1},{"id":7,"workspace_id":3}]}}"#)?
+        let spaces = sight_exchange(listener, r#"{"Ok":{"Workspaces":[{"id":1,"output":"other"},{"id":3,"output":"sight"}]}}"#)?
+        return windows.trim() == "\"Windows\"" && spaces.trim() == "\"Workspaces\""
+    }
+    if scale == 150 {
+        let clients = sight_exchange(listener, r#"[{"address":"0x7","class":"","title":"","at":[0,0],"size":[300,200],"monitor":2,"mapped":true,"hidden":false}]"#)?
+        let monitors = sight_exchange(listener, r#"[{"id":1,"name":"other","x":0,"y":0,"width":800,"height":600,"scale":1,"transform":0,"focused":true},{"id":2,"name":"sight","x":800,"y":0,"width":1280,"height":800,"scale":1.25,"transform":0,"focused":false}]"#)?
+        return clients == "j/clients" && monitors == "j/monitors"
+    }
+    let status = r#"{"principal_world_id":1,"worlds":[{"world_id":1,"socket_path":"/absent"},{"world_id":3,"socket_path":"PATH"}],"outputs":[{"output_id":1,"name":"other","width":800,"height":600,"scale_x120":120},{"output_id":2,"name":"sight","width":1280,"height":800,"scale_x120":SCALE}]}"#
+    let a = hud_answer(listener, status.replace("PATH", path).replace("SCALE", "$scale"))?
+    let b = hud_answer(listener, r#"[{"win_id":1,"world_id":1,"output_id":1,"rect":{"x":0,"y":0,"w":300,"h":200}},{"win_id":7,"world_id":3,"output_id":2,"rect":{"x":320,"y":180,"w":640,"h":360}}]"#)?
+    let set = hud_answer(listener, r#"{"changed":true}"#)?
+    let clear = hud_answer(listener, r#"{"changed":true}"#)?
+    return a.contains("status") && b.contains("windows") && set.contains("set_window_status") && set.contains(r#""win_id":7"#) && clear.contains(r#""status":null"#)
+}
