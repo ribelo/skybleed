@@ -61,8 +61,10 @@ jobs:
           nix develop --accept-flake-config -c blood lint skybleed_core
           nix develop --accept-flake-config -c blood lint skybleed_linux
 
-      - name: Release build smoke check
+      - name: Build smoke check
         run: |
-          nix develop --accept-flake-config -c blood build --release --opt 3 --lto off skybleed.main -o ./skybleed
+          # --release with full bwl peaks >16 GiB RSS on 4-vCPU ubuntu-latest;
+          # release binaries are built via flake.nix (`nix build .#skybleed`).
+          nix develop --accept-flake-config -c blood build --dev skybleed.main -o ./skybleed
           ./skybleed types > /dev/null
           ls -lh ./skybleed

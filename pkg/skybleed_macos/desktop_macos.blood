@@ -53,7 +53,7 @@ priv fn mac_shot(place: MacPlace) -> DesktopFrame needs { MacWire } fails { Desk
 }
 
 // Test pixels, not a bounding box spanning two unrelated changes on either side of a guard.
-priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regions: [Rect]) -> Vec<Rect> {
+priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regions: [Rect], allow_caret: bool) -> Vec<Rect> {
     if before.width != after.width || before.height != after.height { return mac_whole(after) }
     let max_noise = after.width.to_u64() * after.height.to_u64() / 3
     let noise: u64 = 0
@@ -83,7 +83,7 @@ priv fn mac_diff(before: DesktopFrame, after: DesktopFrame, ignore: [Rect], regi
     if right == 0 { return [] }
     let area = Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }
     // Same caret envelope as Windows and Wayland, after masking and region filtering.
-    if area.width <= 4 && area.height >= 8 && area.height <= 48 && area.height >= area.width * 4 { return [] }
+    if allow_caret && area.width <= 4 && area.height >= 8 && area.height <= 48 && area.height >= area.width * 4 { return [] }
     [area]
 }
 
@@ -100,7 +100,7 @@ priv fn mac_settle(mut h: MacHistory, target: TargetId, since: FrameToken, quiet
     let still = start
     let latest = mac_shot(p)?
     let ignored: u64 = 0
-    let changed = if before is .Some(old) { mac_diff(old, latest, ignore, []) } else { mac_whole(latest) }
+    let changed = if before is .Some(old) { mac_diff(old, latest, ignore, [], true) } else { mac_whole(latest) }
     if changed.is_empty() && before is .Some(old) && old.rgba != latest.rgba { ignored += 1 }
     if !changed.is_empty() { still = monotonic_ms() }
     loop {
@@ -111,7 +111,7 @@ priv fn mac_settle(mut h: MacHistory, target: TargetId, since: FrameToken, quiet
         }
         std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(40, deadline - now).to_i64() * 1_000_000 })
         let next = mac_shot(mac_place(target)?)?
-        let diff = mac_diff(latest, next, ignore, [])
+        let diff = mac_diff(latest, next, ignore, [], true)
         if !diff.is_empty() {
             still = monotonic_ms()
             changed.append_copy(diff)
@@ -127,9 +127,9 @@ priv fn mac_guard(before: Option<DesktopFrame>, fresh: DesktopFrame, guard: Inpu
         for r in rects {
             padded.push(Rect { x: r.x.saturating_sub(16), y: r.y.saturating_sub(16), width: r.width.saturating_add(32), height: r.height.saturating_add(32) })
         }
-        return mac_diff(old, fresh, ignore, padded)
+        return mac_diff(old, fresh, ignore, padded, !rects.is_empty())
     }
-    mac_diff(old, fresh, [], [])
+    mac_diff(old, fresh, [], [], false)
 }
 
 priv fn mac_act(mut h: MacHistory, target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome

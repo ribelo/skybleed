@@ -253,14 +253,16 @@ test "macOS: shifted hold and release reject the entire batch before any post" {
     }
 }
 
-test "macOS: caret blink neither resets quiet nor stales a guarded action" {
+test "macOS: caret blink settles cleanly, passes region guard, and stales strict guards" {
     let caret = Rect { x: 12, y: 8, width: 2, height: 16 }
     provide { std.sys.Clock.Test, ScriptedMacOS(MacScript { change_at: 4, damage: caret }), Desktop.MacOS } {
         let a = Desktop.capture(mac_window(), true)?
         let result = Desktop.settle(mac_window(), a.token, 60, 80, [])?
         assert result.quiet && result.changed_rects.is_empty() && result.ignored_updates == 1
         let events: Vec<DesktopEvent> = [.Key { key: "x" }]
-        assert Desktop.act(mac_window(), a.token, events, .WholeTarget)? is .Applied { applied: 1, .. }
+        assert Desktop.act(mac_window(), a.token, events, .WholeTarget)? is .Stale { applied: 0, .. }
+        assert Desktop.act(mac_window(), a.token, events, .Region { rects: [] })? is .Stale { applied: 0, .. }
+        assert MacSpy.snapshot().posted.is_empty()
         assert Desktop.act(mac_window(), a.token, events, .Region { rects: [caret] })? is .Applied { applied: 1, .. }
     }
 }
