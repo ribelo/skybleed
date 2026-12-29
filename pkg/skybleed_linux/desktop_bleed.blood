@@ -356,21 +356,21 @@ priv fn sight_basis(state: std.sync.Shared<std.sync.Mutex<SightState>>, target: 
 }
 
 /// Records the frame a bleed token stands for, so the HUD scales marks to it.
-priv layer BleedSightBasis(state: std.sync.Shared<std.sync.Mutex<SightState>>): Desktop needs { Desktop } {
+priv layer BleedSightBasis(enabled: bool, state: std.sync.Shared<std.sync.Mutex<SightState>>): Desktop needs { Desktop } {
     fn caps() -> DesktopCaps { Desktop.caps() }
     fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
     fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
         let frame = Desktop.capture(target, include_popups)?
-        sight_basis(state, target, frame.token)
+        if enabled { sight_basis(state, target, frame.token) }
         frame
     }
     fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
         let settled = Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
-        sight_basis(state, target, settled.token)
+        if enabled { sight_basis(state, target, settled.token) }
         settled
     }
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
-        sight_basis(state, target, basis)
+        if enabled { sight_basis(state, target, basis) }
         Desktop.act(target, basis, events, guard)?
     }
     fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } { Desktop.handoff(target, reason)? }

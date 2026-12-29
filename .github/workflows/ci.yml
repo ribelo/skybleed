@@ -18,6 +18,9 @@ jobs:
     name: Check, test, scrub, lint, build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      BLOOD_JOBS: "4"
+      BLOOD_TOOLCHAIN: local
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,7 +57,7 @@ jobs:
         run: BLOOD_NO_VERDICT_CACHE=1 nix develop --accept-flake-config -c blood test pkg/skybleed_core pkg/skybleed_linux vendor/psychoscript
 
       - name: Memory-scrubbed native tests
-        run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test pkg/skybleed_core pkg/skybleed_linux vendor/psychoscript
+        run: BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test pkg/skybleed_core pkg/skybleed_linux vendor/psychoscript
 
       - name: Lint
         run: |
@@ -63,8 +66,6 @@ jobs:
 
       - name: Build smoke check
         run: |
-          # --release with full bwl peaks >16 GiB RSS on 4-vCPU ubuntu-latest;
-          # release binaries are built via flake.nix (`nix build .#skybleed`).
           nix develop --accept-flake-config -c blood build --dev skybleed.main -o ./skybleed
           ./skybleed types > /dev/null
           ls -lh ./skybleed

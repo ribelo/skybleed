@@ -79,22 +79,22 @@ pub fn main() -> u8
             .Broker { socket } => provide { bwl.SocketIo.Live } {
                 let path = broker_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
                 let _ = broker_caps(path) catch { e => return report_failure(.Desktop { err: e }) }
-                provide { Desktop.Broker(path), MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                provide { Desktop.Broker(path) } { run_linux(command, access.rects, secrets, control) }
             }
             .Bleed { socket } => {
                 let path = bleed_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
                 run_bleed_command(path, command, access.rects, secrets, control)
             }
             .Argos { socket } => match move (try ArgosLink.open(socket)) {
-                .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos } { run_linux(command, access.rects, secrets, control) }
                 .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
             }
             .Hyprland { socket, wayland_display } => match move (try HyprlandLink.open(socket, wayland_display)) {
-                .Ok(link) => provide { HyprlandTransport.Live(move link), Desktop.Hyprland, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Ok(link) => provide { HyprlandTransport.Live(move link), Desktop.Hyprland } { run_linux(command, access.rects, secrets, control) }
                 .Err(e) => report_failure(.Desktop { err: wl_failed(e) })
             }
             .Niri { niri_socket, wayland_display } => match move (try NiriLink.open(niri_socket, wayland_display)) {
-                .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri, MaskedDesktop(access.rects) } { run_command(command, secrets, control) }
+                .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri } { run_linux(command, access.rects, secrets, control) }
                 .Err(e) => report_failure(.Desktop { err: wl_failed(e) })
             }
         }
@@ -110,10 +110,153 @@ priv fn run_bleed_command(path: str, command: CliCommand, rects: Vec<Rect>, secr
     defer state.release_atomic()
     scope {
         let worker = fork { serve_bleed_requests(requests, state) }
-        let status = provide { BleedTransportLive(requests), Desktop.Bleed(path), MaskedDesktop(rects) } { run_command(command, secrets, control) }
+        let status = provide { BleedTransportLive(requests), Desktop.Bleed(path) } { run_linux(command, rects, secrets, control) }
         requests.close()
         worker.join_ok()
         status
+    }
+}
+
+priv fn run_linux(command: CliCommand, rects: Vec<Rect>, secrets: Option<Vec<str>>, control: RunControl) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.tasks.Tasks }
+{
+    let calls = std.sync.Channel.new<LinuxCall>(1)
+    defer calls.close_drain({ move item => discard_linux_call(move item) })
+    scope {
+        let worker = fork { serve_linux(calls) }
+        let status = provide { LinuxDesktop(calls), MaskedDesktop(rects) } { run_command(command, secrets, control) }
+        calls.close()
+        worker.join_ok()
+        status
+    }
+}
+
+test "Linux desktop dispatch preserves a session across the full conformance sequence" {
+    let target = TargetId { value: "test" }
+    let scene = ReplayScenario {
+        caps: seat_caps(),
+        targets: [TargetInfo { id: target.clone(), app_id: "ed", title: "Editor", width: 32, height: 16, focused: true }],
+        frames: [ReplayFrameSpec { token: FrameToken { opaque: "first" }, width: 32, height: 16 }],
+    }
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, DesktopReplay(scene) } {
+        let calls = std.sync.Channel.new<LinuxCall>(1)
+        defer calls.close_drain({ move item => discard_linux_call(move item) })
+        scope {
+            let worker = fork { serve_linux(calls) }
+            let result = provide { LinuxDesktop(calls), MaskedDesktop([]) } { try verify_desktop_conformance(target) }
+            calls.close()
+            worker.join_ok()
+            result?
+        }
+    }
+}
+
+// Keep the selected transport and its frame cache alive for the entire command.
+// Only the small receive loop specializes per backend, not the script engine.
+priv linear enum LinuxCall {
+    Caps { reply: std.sync.Sink<DesktopCaps> }
+    Targets { reply: std.sync.Sink<Result<Vec<TargetInfo>, DesktopError>> }
+    Capture { target: TargetId, include_popups: bool, reply: std.sync.Sink<Result<DesktopFrame, DesktopError>> }
+    Settle { target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>, reply: std.sync.Sink<Result<Settled, DesktopError>> }
+    Act { target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard, reply: std.sync.Sink<Result<InputOutcome, DesktopError>> }
+    Handoff { target: TargetId, reason: str, reply: std.sync.Sink<Result<bool, DesktopError>> }
+}
+
+priv fn serve_linux(calls: std.sync.Channel<LinuxCall>) needs { Desktop } {
+    loop {
+        let call = calls.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match move call {
+            .Caps { reply } => {
+                let _ = reply.send(Desktop.caps())
+                reply.release()
+            }
+            .Targets { reply } => {
+                let _ = reply.send(try Desktop.targets())
+                reply.release()
+            }
+            .Capture { target, include_popups, reply } => {
+                let _ = reply.send(try Desktop.capture(target, include_popups))
+                reply.release()
+            }
+            .Settle { target, since, quiet_ms, timeout_ms, ignore, reply } => {
+                let _ = reply.send(try Desktop.settle(target, since, quiet_ms, timeout_ms, ignore))
+                reply.release()
+            }
+            .Act { target, basis, events, guard, reply } => {
+                let _ = reply.send(try Desktop.act(target, basis, events, guard))
+                reply.release()
+            }
+            .Handoff { target, reason, reply } => {
+                let _ = reply.send(try Desktop.handoff(target, reason))
+                reply.release()
+            }
+        }
+    }
+}
+
+priv fn discard_linux_call(move call: LinuxCall) {
+    match move call {
+        .Caps { reply } => reply.release()
+        .Targets { reply } => reply.release()
+        .Capture { reply, .. } => reply.release()
+        .Settle { reply, .. } => reply.release()
+        .Act { reply, .. } => reply.release()
+        .Handoff { reply, .. } => reply.release()
+    }
+}
+
+priv fn submit_linux(calls: std.sync.Channel<LinuxCall>, move call: LinuxCall) fails { DesktopError } {
+    match move calls.send(move call) {
+        .Ok(_) => ()
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            discard_linux_call(move item)
+            fail .Io { detail: "desktop worker unavailable" }
+        }
+    }
+}
+
+priv layer LinuxDesktop(calls: std.sync.Channel<LinuxCall>): Desktop {
+    fn caps() -> DesktopCaps {
+        let ch = std.sync.Channel.new<DesktopCaps>(1)
+        defer ch.release()
+        let unavailable = DesktopCaps { max_concurrent_targets: 0, ..seat_caps() }
+        if (try submit_linux(calls, .Caps { reply: ch.sink() })) is .Err(_) { return unavailable }
+        ch.recv() ?? unavailable
+    }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<Vec<TargetInfo>, DesktopError>>(1)
+        defer ch.release()
+        submit_linux(calls, .Targets { reply: ch.sink() })?
+        let result = ch.recv() catch { _ => fail .Io { detail: "desktop worker closed" } }
+        result?
+    }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<DesktopFrame, DesktopError>>(1)
+        defer ch.release()
+        submit_linux(calls, .Capture { target: target.clone(), include_popups, reply: ch.sink() })?
+        let result = ch.recv() catch { _ => fail .Io { detail: "desktop worker closed" } }
+        result?
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<Settled, DesktopError>>(1)
+        defer ch.release()
+        submit_linux(calls, .Settle { target: target.clone(), since: since.clone(), quiet_ms, timeout_ms, ignore: ignore.clone(), reply: ch.sink() })?
+        let result = ch.recv() catch { _ => fail .Io { detail: "desktop worker closed" } }
+        result?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<InputOutcome, DesktopError>>(1)
+        defer ch.release()
+        submit_linux(calls, .Act { target: target.clone(), basis: basis.clone(), events: events.clone(), guard: guard.clone(), reply: ch.sink() })?
+        let result = ch.recv() catch { _ => fail .Io { detail: "desktop worker closed" } }
+        result?
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<bool, DesktopError>>(1)
+        defer ch.release()
+        submit_linux(calls, .Handoff { target: target.clone(), reason: reason.clone(), reply: ch.sink() })?
+        let result = ch.recv() catch { _ => fail .Io { detail: "desktop worker closed" } }
+        result?
     }
 }
 
@@ -162,10 +305,7 @@ priv fn run_sighted(backend: BackendChoice, command: CliCommand, secrets: Option
     needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
 {
     let name = match backend { .Argos { .. } => "argos", .Bleed { .. } => "bleed", _ => "wayland" }
-    provide { Annotate.Live(name, state, wake), SightDesktop(cursor) } {
-        if backend is .Bleed { .. } {
-            return provide { BleedSightBasis(state) } { execute_command(command, secrets, control) }
-        }
+    provide { Annotate.Live(name, state, wake), SightDesktop(cursor), BleedSightBasis(backend is .Bleed { .. }, state) } {
         execute_command(command, secrets, control)
     }
 }
