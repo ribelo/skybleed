@@ -114,7 +114,6 @@ priv fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control:
                 }
                 if ttl_ms > 0 && Annotate.backend() != "off" {
                     let _ = Annotate.show(picked, [grid], true)
-                    std.sys.Clock.sleep(std.time.Duration { ns: ttl_ms.to_i64() * 1_000_000 })
                 }
                 0
             }
@@ -126,7 +125,7 @@ priv fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control:
                 let ask: Vec<NamedQuestion> = if ask_json is .Some(path) { load_json(path)? } else { [] }
                 print_json(desktop_look(DesktopLookRequest { target: pick_target(target)?, ask, include_image: image, model, roi, zoom, max_size, since_token: since_token.clone() })?, 0)
             }
-            .Run { annotate, target, steps, budget, journal, model, escalate, return_frame, .. } => {
+            .Run { target, steps, budget, journal, model, escalate, return_frame, .. } => {
                 let picked = pick_target(target)?
                 let planned: Vec<ReflexStep> = match steps {
                     .Stream => return stream_steps(DesktopRunRequest {
@@ -145,7 +144,7 @@ priv fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control:
                     return_frame,
                     journal_path: journal.clone(),
                 }
-                print_run(if annotate { sight_run(request, secrets)? } else { desktop_run(request, secrets)? })
+                print_run(desktop_run(request, secrets)?)
             }
             .Do { target, goal, budget, journal, model, escalate, return_frame, .. } => print_run(desktop_do(DesktopDoRequest {
                 target: pick_target(target)?,
@@ -156,7 +155,7 @@ priv fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control:
                 return_frame,
                 journal_path: journal.clone(),
             }, secrets)?)
-            .Eval { annotate, target, script, args_json, journal, model, escalate, return_frame, .. } => {
+            .Eval { target, script, args_json, journal, model, escalate, return_frame, .. } => {
                 let (name, code) = load_script(script)?
                 let request = DesktopEvalRequest {
                     target: target.clone(),
@@ -168,7 +167,7 @@ priv fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control:
                     return_frame,
                     journal_path: journal.clone(),
                 }
-                let result = if annotate { sight_eval(secrets, request)? } else { journaled_eval(secrets, request)? }
+                let result = journaled_eval(secrets, request)?
                 std.sys.Stdio.eprintln(eval_summary(result))
                 print_json(result, if result.ok { 0 } else { EXIT_FAILURE })
             }
@@ -259,7 +258,7 @@ priv fn stream_steps(req: DesktopRunRequest, secrets: Option<Vec<str>>) -> u8
         let .Some(raw) = move line else { return status }
         let result = try {
             let step = std.json.decode_bytes<ReflexStep>(raw) catch { e => fail invalid(e.format()) }
-            sight_run(DesktopRunRequest { steps: [step], ..req.clone() }, secrets)?
+            desktop_run(DesktopRunRequest { steps: [step], ..req.clone() }, secrets)?
         }
         match result {
             .Ok(done) => {
@@ -327,19 +326,40 @@ priv fn run_command(command: CliCommand, secrets: Option<Vec<str>>, control: Run
     let cursor = std.sync.Shared.new_mutex(SightCursor {})
     defer cursor.release_mutex()
     let wake = std.sync.Channel.new<bool>(1)
-    let env = std.sys.Env.snapshot()
     defer wake.close_drain({ move _ => () })
+    if backend is .Hyprland { socket, wayland_display } {
+        let path = hypr_socket(socket) catch { e => return report_failure(.Desktop { err: wl_failed(e) }) }
+        backend = .Hyprland { socket: .Some(path), wayland_display: wayland_display.clone() }
+    }
+    // A standalone grid has no following command. Only hold the CLI open
+    // when the first buffer commit or native HUD acknowledgement succeeded.
+    if command is .Grid { .. } {
+        let status = run_sighted(backend, command, secrets, control, state, cursor, wake)
+        let first = sight_snapshot(state)
+        if !first.marks.is_empty() {
+            let _ = wake.try_recv()
+            let _ = show_until_empty(backend, state, wake, first, true)
+        }
+        return status
+    }
+    let env = std.sys.Env.snapshot()
     scope {
         let route = backend.clone()
         let worker = provide { std.sys.Env.Fixed(env) } { fork { sight_worker(route, state, wake) } }
-        let status = match backend {
-            .Argos { .. } => provide { Annotate.Argos(state, wake), SightDesktop(cursor) } { execute_command(command, secrets, control) }
-            .Bleed { .. } => provide { Annotate.Bleed(state, wake), SightDesktop(cursor) } { execute_command(command, secrets, control) }
-            .Broker { .. } => provide { Annotate.Off } { execute_command(command, secrets, control) }
-            _ => provide { Annotate.Wayland(state, wake), SightDesktop(cursor) } { execute_command(command, secrets, control) }
-        }
+        let status = run_sighted(backend, command, secrets, control, state, cursor, wake)
         wake.close()
         worker.join_ok()
         status
+    }
+}
+
+priv fn run_sighted(backend: BackendChoice, command: CliCommand, secrets: Option<Vec<str>>, control: RunControl,
+    state: std.sync.Shared<std.sync.Mutex<SightState>>, cursor: std.sync.Shared<std.sync.Mutex<SightCursor>>, wake: std.sync.Channel<bool>) -> u8
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
+{
+    match backend {
+        .Argos { .. } => provide { Annotate.Argos(state, wake), SightDesktop(cursor, state) } { execute_command(command, secrets, control) }
+        .Bleed { .. } => provide { Annotate.Bleed(state, wake), SightDesktop(cursor, state) } { execute_command(command, secrets, control) }
+        _ => provide { Annotate.Wayland(state, wake), SightDesktop(cursor, state) } { execute_command(command, secrets, control) }
     }
 }

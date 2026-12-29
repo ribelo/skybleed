@@ -116,7 +116,7 @@ priv fn scrub_record(line: str, values: Vec<str>) -> str fails { JournalError } 
 /// Append the scrubbed start before entering the VM. Desktop capture must
 /// retain the caller's filesystem, including raw descriptor operations.
 priv fn journaled_script(mut recorded: Vec<PlanStep>, secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
     if req.code.trim().is_empty() {
         fail .InvalidInput { detail: "the script is empty" }
@@ -148,7 +148,7 @@ priv fn journaled_script(mut recorded: Vec<PlanStep>, secrets: Option<Vec<str>>,
 }
 
 priv fn journaled_eval(secrets: Option<Vec<str>>, req: DesktopEvalRequest) -> DesktopEvalResult
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
     if req.journal_path.is_none() { return desktop_eval(req)? }
     if (try std.json.Value.parse(req.args_json)) is .Err(bad) { fail invalid(bad.format()) }

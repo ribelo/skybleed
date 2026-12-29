@@ -27,11 +27,16 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     ]
     let commands: Vec<Vec<str>> = [
         ["targets"], ["look"], ["run", "press a"], ["do", "g"], ["eval", "--code", "1"], ["handoff", "--reason", "r"],
-        ["conformance"], ["mcp"],
+        ["conformance"], ["mcp"], ["grid"],
     ]
     for (options, backend) in cases {
         for command in commands {
-            let got: Option<BackendChoice> = match parse_cli_args(args_of(command, options))? {
+            let args = args_of(command, options)
+            if command == ["grid"] && backend is .Broker { .. } {
+                assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. })
+                args = args_of(args, ["--out", "/grid.png"])
+            }
+            let got: Option<BackendChoice> = match parse_cli_args(args)? {
                 .Grid { backend, .. } | .Serve { backend, .. } | .Replay { backend, .. } | .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
                 | .Handoff { backend, .. } | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
                 .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } | .Journal { .. } | .Types => .None
@@ -420,4 +425,24 @@ test "cli: broker listener and native upstream have distinct socket flags" {
     assert (try parse_cli_args(["serve", "--broker", "recursive"])) is .Err(_)
     assert (try parse_cli_args(["targets", "--socket", "agent", "--broker", "seat"])) is .Err(_)
     assert parse_cli_args(["mcp", "--backend", "broker"])? is .Mcp { backend: .Broker { socket: .None }, .. }
+}
+
+test "sight: broker rejects live annotations but grid --step 100 --out writes PNG without delay" {
+    let commands: Vec<Vec<str>> = [["mcp"], ["run", "press a"], ["eval", "--code", "1"], ["replay", "--plan", "/p"]]
+    for cmd in commands {
+        let args = args_of(cmd, ["--broker", "/seat", "--annotate"])
+        assert (try parse_cli_args(args)) is .Err(.InvalidInput { detail: "--annotate requires a local compositor backend, not --broker" })
+    }
+    assert (try parse_cli_args(["grid", "--broker", "/seat"])) is .Err(.InvalidInput { .. })
+    let command = parse_cli_args(["grid", "--broker", "/seat", "--step", "100", "--out", "/grid.png", "--target", "editor"])?
+    assert command is .Grid { step: 100, ttl_ms: 0, .. }
+    let control = RunControl.new()
+    defer RunControl.close(move control)
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        let before = monotonic_ms()
+        assert execute_command(command, .None, control) == 0
+        assert monotonic_ms() == before
+        let png = std.sys.Fs.read("/grid.png")?
+        assert png.len() > 8 && png.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+    } }
 }

@@ -340,7 +340,7 @@ priv fn mcp_run(mut cache: GroundingCache, setup: McpSetup, a: McpRunArgs, progr
     }
     let result = provide { MaskedDesktop(a.redact_rects) } {
         check_steps(steps)?
-        run_with_sight(mut cache, DesktopRunRequest {
+        run_to_halt(mut cache, DesktopRunRequest {
             target: TargetId { value: a.target.clone() },
             steps,
             budget: a.budget,
@@ -363,7 +363,7 @@ priv fn mcp_eval(setup: McpSetup, a: McpEvalArgs) -> mcp.Tool.Result
     fails { ReflexError, mcp.Error }
 {
     let result = provide { MaskedDesktop(a.redact_rects) } {
-        sight_eval(setup.secrets, DesktopEvalRequest {
+        journaled_eval(setup.secrets, DesktopEvalRequest {
             target: if a.target is .Some(id) { .Some(TargetId { value: id.clone() }) } else { .None },
             name: a.name.clone(),
             code: a.code.clone(),

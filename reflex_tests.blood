@@ -12,8 +12,12 @@ priv service ModelSpy {
     fn asked() -> Vec<DecideRequest>
 }
 
-priv layer ScriptedModel(move replies: Vec<Vec<NamedAnswer>>): Decider, ModelSpy {
+priv layer ScriptedModel(move replies: Vec<Vec<NamedAnswer>>): Decider, ModelSpy, Annotate {
     let held: std.sync.Shared<std.sync.Mutex<ModelScript>> = model_start(move replies)
+
+    // Blood tests must wire the service explicitly, even with a default layer.
+    fn backend() -> str { "off" }
+    fn show(_target: TargetId, _marks: Vec<AnnotateMark>, _clear: bool) -> u64 { 0 }
 
     fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
         held.with_mutex(|mut m: ModelScript| -> DecideResponse {

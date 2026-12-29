@@ -175,3 +175,43 @@ test "R2 a verified static readiness witness replays without a model" {
         }
     }
 }
+
+test "sight: direct and MCP replay deliver a real click only to an active sight" {
+    let step = PlanStep { action: .Click {}, referent: "Save", rect: .Some(NormBox { left: 0.0, top: 0.0, right: 0.25, bottom: 0.5 }) }
+    let plan = CompiledPlan { steps: [step] }
+    for via_mcp in [false, true] {
+        for active in [false, true] {
+            let state = std.sync.Shared.new_mutex(SightState {})
+            defer state.release_mutex()
+            let cursor = std.sync.Shared.new_mutex(SightCursor {})
+            defer cursor.release_mutex()
+            let wake = std.sync.Channel.new<bool>(1)
+            defer wake.close_drain({ move _ => () })
+            provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), MissingKeyModel } {
+                if active {
+                    provide { Annotate.Wayland(state, wake), SightDesktop(cursor, state) } { replay_sight_case(plan, via_mcp)? }
+                } else {
+                    provide { Annotate.Off, SightDesktop(cursor, state) } { replay_sight_case(plan, via_mcp)? }
+                }
+                assert calls_of("act").len() == 1
+                let marks = sight_snapshot(state).marks
+                if active {
+                    assert marks.len() == 4 && marks[1].mark.kind == .Crosshair && marks[2].mark.kind == .Ripple
+                    assert marks[3].mark.label == .Some("1  Click")
+                } else { assert marks.is_empty() }
+            }
+        }
+    }
+}
+
+priv fn replay_sight_case(plan: CompiledPlan, via_mcp: bool)
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError, mcp.Error }
+{
+    if via_mcp {
+        let encoded = std.json.encode(plan)
+        let answer = call_tool(McpSetup {}, "desktop_replay", "{\"target\":\"editor\",\"plan\":$encoded}")?
+        assert answer.contains(r#""status":"Done""#)
+    } else {
+        assert desktop_replay(DesktopReplayRequest { target: editor(), plan: plan.clone() })?.status == .Done
+    }
+}

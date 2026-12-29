@@ -7,10 +7,10 @@ priv const MCP_LIST: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
 
 /// Feeds one line and returns the one line that answers it, or "".
 priv fn mcp_exchange(setup: McpSetup, mut session: mcp.Session, line: str) -> str
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     if session.feed(line) is .Some(event) {
-        provide { Annotate.Off } { answer_mcp_event(setup, mut session, move event) }
+        answer_mcp_event(setup, mut session, move event)
     }
     let frames = session.take_outbound()
     if frames.is_empty() {
@@ -22,7 +22,7 @@ priv fn mcp_exchange(setup: McpSetup, mut session: mcp.Session, line: str) -> st
 
 /// What a session that has shaken hands answers to one tool call.
 priv fn call_tool(setup: McpSetup, name: str, args: str) -> str
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { mcp.Error }
 {
     let session = mcp_session()?
@@ -419,5 +419,27 @@ test "R2 progress queued before a stop cannot flush after its receipt" {
         assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
         let frames = shared.with_mutex { mut c => c.session.take_outbound() }
         assert frames.len() == 2
+    }
+}
+
+test "sight: active MCP desktop_annotate records marks, grid and TTL, rejects bounds and clears" {
+    let state = std.sync.Shared.new_mutex(SightState {})
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer wake.close_drain({ move _ => () })
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), MissingKeyModel, Annotate.Wayland(state, wake) } {
+        let args = r#"{"target":"editor","marks":[{"x":9,"y":7,"kind":"Crosshair"}],"grid_step":100,"ttl_ms":350}"#
+        let response = call_tool(McpSetup {}, "desktop_annotate", args)?
+        assert response.contains(r#""active_marks":2"#) && response.contains("wayland")
+        let got = sight_snapshot(state)
+        assert got.target == editor() && got.marks.len() == 2
+        assert got.marks[0].mark == AnnotateMark { x: 9, y: 7, kind: .Crosshair, ttl_ms: 350 }
+        assert got.marks[1].mark == AnnotateMark { x: 0, y: 0, kind: .Grid, step: 100, ttl_ms: 350 }
+        for bad in [r#"{"grid_step":7}"#, r#"{"grid_step":8,"ttl_ms":0}"#, r#"{"grid_step":8,"ttl_ms":86400001}"#, r#"{"marks":[{"x":0,"y":0,"w":-1}]}"#] {
+            assert call_tool(McpSetup {}, "desktop_annotate", bad)?.contains(r#""isError":true"#)
+            assert sight_snapshot(state).marks.len() == 2
+        }
+        assert call_tool(McpSetup {}, "desktop_annotate", r#"{"clear":true}"#)?.contains(r#""active_marks":0"#)
+        assert sight_snapshot(state).marks.is_empty()
     }
 }

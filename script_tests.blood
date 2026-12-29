@@ -2,7 +2,9 @@
 namespace skybleed
 
 /// The model of someone without a key.
-priv layer NoKey: Decider {
+priv layer NoKey = { MissingKeyModel, Annotate.Off }
+
+priv layer MissingKeyModel: Decider {
     fn decide(_req: DecideRequest) -> DecideResponse fails { DeciderError } { fail .MissingApiKey }
 }
 

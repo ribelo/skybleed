@@ -207,6 +207,9 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
         let tier = parse_escalate(options.remove("--escalate") ?? "ultra")?
         if access.offline || access.openai_url.is_some() || access.openai_model.is_some() { .None } else { tier }
     } else { .None }
+    if options.contains("--annotate") && (options.contains("--broker") || options.lookup("--backend") == .Some("broker")) {
+        fail invalid("--annotate requires a local compositor backend, not --broker")
+    }
     let command: CliCommand = match name {
         "serve" => {
             let socket = optional(mut options, "--socket")?
@@ -229,7 +232,13 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             let ttl_ms = std.num.parse_u64(options.remove("--ttl-ms") ?? "2500") catch { _ => fail invalid("invalid --ttl-ms") }
             if step < 8 || step > 4294967295 { fail invalid("--step must be 8..4294967295") }
             if ttl_ms > 86400000 { fail invalid("--ttl-ms must be at most 86400000") }
-            .Grid { backend: take_backend(mut options)?, target: take_target(mut options), step: step.to_u32(), ttl_ms, out: optional(mut options, "--out")? }
+            let backend = take_backend(mut options)?
+            let out = optional(mut options, "--out")?
+            if backend is .Broker { .. } {
+                if out.is_none() { fail invalid("grid with --broker requires --out FILE") }
+                ttl_ms = 0
+            }
+            .Grid { backend, target: take_target(mut options), step: step.to_u32(), ttl_ms, out }
         }
         "targets" => .Targets { backend: take_backend(mut options)? }
         "plan" => {

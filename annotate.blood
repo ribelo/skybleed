@@ -6,6 +6,9 @@ priv struct Canvas {
     height: i64
     pixels: Vec<u8>
     shm: bool
+    scale: i64 = 120
+    horizontal: SightAxis = SightAxis {}
+    vertical: SightAxis = SightAxis {}
 }
 
 priv const INK: u32 = 0x121921df
@@ -15,11 +18,11 @@ priv const OCHRE: u32 = 0xf4bf83ff
 
 priv fn canvas_len(w: u32, h: u32) -> u64 {
     let area = w.to_u64() * h.to_u64()
-    if w > 32768 || h > 32768 || area > 33_554_432 { return 0 }
+    if w > 32768 || h > 32768 || area > 67_108_864 { return 0 }
     area * 4
 }
 
-priv fn Canvas.dot(mut c: Canvas, x: i64, y: i64, color: u32) {
+priv fn canvas_dot(mut c: Canvas, x: i64, y: i64, color: u32) {
     if x < 0 || y < 0 || x >= c.width || y >= c.height { return }
     let i = (4 * (y * c.width + x)).to_u64()
     let a = color & 255
@@ -42,7 +45,7 @@ priv fn Canvas.fill(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, color: u32) {
     let row = std.num.max(y, 0)
     while row < end_y {
         let col = std.num.max(x, 0)
-        while col < end_x { c.dot(col, row, color); col += 1 }
+        while col < end_x { canvas_dot(mut c, col, row, color); col += 1 }
         row += 1
     }
 }
@@ -147,30 +150,55 @@ priv fn Canvas.caption(mut c: Canvas, x: i64, y: i64, s: str, scale: i64) {
     }
 }
 
-priv fn Canvas.grid(mut c: Canvas, step: i64, scale: i64 = 120) {
-    if step < 8 || scale < 1 { return }
-    let width = (120 * c.width + scale - 1) / scale
-    let height = (120 * c.height + scale - 1) / scale
+// A logical output shot has one frame unit per logical pixel. Bleed instead
+// gives us a window inside a physical output, with independent frame extents.
+@derive(Copy)
+priv struct SightAxis {
+    origin: i64 = 0
+    extent: i64 = 1
+    frame: i64 = 0
+    units: i64 = 120
+}
+
+priv fn SightAxis.pixel(a: SightAxis, v: i64, scale: i64) -> i64 {
+    if a.frame == 0 { return v * scale / 120 }
+    let n = (a.origin * a.frame + v * a.extent) * scale
+    std.num.clamp(n / (a.frame * a.units), -2147483648, 2147483647)
+}
+
+priv fn Canvas.px(c: Canvas, n: i64) -> i64 { std.num.max(1, (n * c.scale + 60) / 120) }
+
+priv fn canvas_grid(mut c: Canvas, step: i64) {
+    if step < 8 { return }
+    let (a, b) = (c.horizontal, c.vertical)
+    let width = if a.frame > 0 { a.frame } else { (120 * c.width + c.scale - 1) / c.scale }
+    let height = if b.frame > 0 { b.frame } else { (120 * c.height + c.scale - 1) / c.scale }
+    let (left, top) = (a.pixel(0, c.scale), b.pixel(0, c.scale))
+    let (w, h) = (a.pixel(width, c.scale) - left, b.pixel(height, c.scale) - top)
+    let stroke = c.px(1)
     let x: i64 = 0
     while x < width {
-        c.fill(x * scale / 120, 0, 1, c.height, 0x152634aa)
-        c.fill(x * scale / 120 + 1, 0, 1, c.height, 0xb9e8e077)
+        let col = a.pixel(x, c.scale)
+        c.fill(col, top, stroke, h, 0x152634aa)
+        c.fill(col + stroke, top, stroke, h, 0xb9e8e077)
         x += step
     }
     let y: i64 = 0
     while y < height {
-        c.fill(0, y * scale / 120, c.width, 1, 0x152634aa)
-        c.fill(0, y * scale / 120 + 1, c.width, 1, 0xb9e8e077)
+        let row = b.pixel(y, c.scale)
+        c.fill(left, row, w, stroke, 0x152634aa)
+        c.fill(left, row + stroke, w, stroke, 0xb9e8e077)
         y += step
     }
     let pitch = step * ((63 + step) / step)
+    let pad = c.px(4)
     y = 0
     while y < height {
         x = 0
         while x < width {
             if x == 0 || y == 0 || (x % (pitch * 2) == 0 && y % (pitch * 2) == 0) {
                 let text = if x == 0 { "$y" } else if y == 0 { "$x" } else { "$x,$y" }
-                c.caption(x * scale / 120 + 4, y * scale / 120 + 4, text, 1)
+                c.caption(a.pixel(x, c.scale) + pad, b.pixel(y, c.scale) + pad, text, stroke)
             }
             x += pitch
         }
@@ -180,58 +208,70 @@ priv fn Canvas.grid(mut c: Canvas, step: i64, scale: i64 = 120) {
 
 priv fn Canvas.trail(mut c: Canvas, x: i64, y: i64, dx: i64, dy: i64) {
     let span = std.num.max(std.num.max(dx, -dx), std.num.max(dy, -dy))
-    let bend = std.num.min(100, span / 5)
+    let bend = std.num.min(c.px(100), span / 5)
+    let (wide, thin) = (c.px(3), c.px(1))
     let steps = std.num.clamp(span * 2, 1, 65536)
-    let i: i64 = 0
-    while i <= steps {
-        let px = x + dx * i / steps
-        let py = y + dy * i / steps - 4 * bend * i * (steps - i) / (steps * steps)
-        c.fill(px - 1, py - 1, 3, 3, 0x18323f55)
-        c.dot(px, py, MINT)
-        i += 1
+    // Paint the whole outline first so samples on the next segment never
+    // darken the previous segment's centerline.
+    for stroke in [wide, thin] {
+        let color = if stroke == wide { 0x18323f55 } else { MINT }
+        let i: i64 = 0
+        while i <= steps {
+            let px = x + dx * i / steps
+            let py = y + dy * i / steps - 4 * bend * i * (steps - i) / (steps * steps)
+            c.fill(px - stroke / 2, py - stroke / 2, stroke, stroke, color)
+            i += 1
+        }
     }
 }
 
-priv fn Canvas.draw(mut c: Canvas, m: AnnotateMark, elapsed: u64) {
-    let (x, y) = (m.x.to_i64(), m.y.to_i64())
-    let (w, h) = (m.w.to_i64(), m.h.to_i64())
+priv fn canvas_draw(mut c: Canvas, m: AnnotateMark, elapsed: u64) {
+    let (a, b) = (c.horizontal, c.vertical)
+    let (x, y) = (a.pixel(m.x.to_i64(), c.scale), b.pixel(m.y.to_i64(), c.scale))
+    let w = a.pixel(m.x.to_i64() + m.w.to_i64(), c.scale) - x
+    let h = b.pixel(m.y.to_i64() + m.h.to_i64(), c.scale) - y
+    let (wide, thin) = (c.px(3), c.px(1))
     match m.kind {
-        .Grid => c.grid(m.step.to_i64())
+        .Grid => canvas_grid(mut c, m.step.to_i64())
         .Box => {
             if w <= 0 || h <= 0 { return }
-            for pad in 0..2 {
-                let p = 1 - pad.to_i64()
-                let color = if p == 1 { INK } else { MINT }
-                for edge in [x, x + w - 1] { c.fill(edge - p, y - p, 1 + p * 2, h + p * 2, color) }
-                for edge in [y, y + h - 1] { c.fill(x - p, edge - p, w + p * 2, 1 + p * 2, color) }
+            for stroke in [wide, thin] {
+                let p = (stroke - thin) / 2
+                let color = if stroke == wide { INK } else { MINT }
+                for edge in [x, x + w - thin] { c.fill(edge - p, y - p, stroke, h + p * 2, color) }
+                for edge in [y, y + h - thin] { c.fill(x - p, edge - p, w + p * 2, stroke, color) }
             }
         }
         .Crosshair => {
-            for pad in 0..2 {
-                let p = 1 - pad.to_i64()
-                let color = if p == 1 { INK } else { PAPER }
-                c.fill(x - 11, y - p, 23, 1 + p * 2, color)
-                c.fill(x - p, y - 11, 1 + p * 2, 23, color)
+            let (arm, length) = (c.px(11), c.px(23))
+            for stroke in [wide, thin] {
+                let color = if stroke == wide { INK } else { PAPER }
+                c.fill(x - arm, y - stroke / 2, length, stroke, color)
+                c.fill(x - stroke / 2, y - arm, stroke, length, color)
             }
-            c.fill(x - 1, y - 1, 3, 3, OCHRE)
+            c.fill(x - wide / 2, y - wide / 2, wide, wide, OCHRE)
         }
         .Ripple => {
-            let radius = 12 + (std.num.min(elapsed, 600) / 16).to_i64()
-            let dy = -radius - 2
-            while dy <= radius + 2 {
-                let dx = -radius - 2
-                while dx <= radius + 2 {
-                    let d = dx * dx + dy * dy - radius * radius
-                    if d >= -4 * radius && d <= 4 * radius {
-                        c.dot(x + dx, y + dy, if d >= -2 * radius && d <= 2 * radius { OCHRE } else { INK })
+            let radius = c.px(12 + (std.num.min(elapsed, 600) / 16).to_i64())
+            let outer = c.px(2)
+            let dy = -radius - outer
+            while dy <= radius + outer {
+                let dx = -radius - outer
+                while dx <= radius + outer {
+                    let d = dx * dx + dy * dy
+                    if d >= (radius - outer) * (radius - outer) && d <= (radius + outer) * (radius + outer) {
+                        let core = d >= (radius - thin) * (radius - thin) && d <= (radius + thin) * (radius + thin)
+                        canvas_dot(mut c, x + dx, y + dy, if core { OCHRE } else { INK })
                     }
                     dx += 1
                 }
                 dy += 1
             }
         }
-        .Trail => if m.to_x is .Some(tx) && m.to_y is .Some(ty) { c.trail(x, y, tx.to_i64() - x, ty.to_i64() - y) }
-        .Chip => if m.label is .Some(text) { c.caption(x, y, text, 2) }
+        .Trail => if m.to_x is .Some(tx) && m.to_y is .Some(ty) {
+            c.trail(x, y, a.pixel(tx.to_i64(), c.scale) - x, b.pixel(ty.to_i64(), c.scale) - y)
+        }
+        .Chip => if m.label is .Some(text) { c.caption(x, y, text, c.px(2)) }
     }
 }
 
@@ -239,7 +279,7 @@ pub fn paint_marks(mut frame: DesktopFrame, marks: Vec<AnnotateMark>, elapsed_ms
     let len = canvas_len(frame.width, frame.height)
     if len == 0 || frame.rgba.len() != len { return }
     let c = Canvas { width: frame.width.to_i64(), height: frame.height.to_i64(), shm: false, pixels: std.mem.replace(mut frame.rgba, []) }
-    for m in marks { if elapsed_ms < m.ttl_ms { c.draw(m, elapsed_ms) } }
+    for m in marks { if elapsed_ms < m.ttl_ms { canvas_draw(mut c, m, elapsed_ms) } }
     frame.rgba = std.mem.replace(mut c.pixels, [])
 }
 
@@ -370,13 +410,13 @@ priv fn Overlay.start(mut o: Overlay, mut l: SightWire, output_name: str)
     o.sync(mut l, false)?
     let chosen: Option<u32> = .None
     for out in l.outputs {
-        if output_name == out.name || (output_name.is_empty() && l.outputs.len() == 1) {
+        if !output_name.is_empty() && output_name == out.name {
             chosen = .Some(out.obj)
             if o.compositor_version >= 3 { o.scale = 120 * std.num.clamp(out.scale, 1, 16) }
             break
         }
     }
-    if !output_name.is_empty() && chosen.is_none() { fail .Io { detail: "output disappeared" } }
+    if chosen.is_none() { fail .Io { detail: "output disappeared" } }
     o.surface = SightWire.new_id(mut l)
     o.role = SightWire.new_id(mut l)
     let empty = SightWire.new_id(mut l)
@@ -404,18 +444,23 @@ priv fn Overlay.start(mut o: Overlay, mut l: SightWire, output_name: str)
 
 priv struct TimedMark { mark: AnnotateMark, at: u64 }
 
-priv fn Overlay.present(mut o: Overlay, mut l: SightWire, marks: Vec<TimedMark>, now: u64, logical: bool)
-    needs { std.sys.Net, bwl.ScmSys } fails { WlClientError }
-{
+priv fn overlay_dimensions(o: Overlay) -> (u64, u64, u32) fails { WlClientError } {
     let w = (o.width.to_u64() * o.scale.to_u64() + 60) / 120
     let h = (o.height.to_u64() * o.scale.to_u64() + 60) / 120
-    if w > 32768 || h > 32768 || canvas_len(w.to_u32(), h.to_u32()) == 0 { fail .Io { detail: "invalid overlay dimensions" } }
-    let canvas = Canvas { width: w.to_i64(), height: h.to_i64(), pixels: Vec.filled<u8>(w * h * 4, 0), shm: true }
+    if w <= 32768 && h <= 32768 && canvas_len(w.to_u32(), h.to_u32()) > 0 { return (w, h, o.scale) }
+    if canvas_len(o.width, o.height) == 0 { fail .Io { detail: "invalid overlay dimensions" } }
+    (o.width.to_u64(), o.height.to_u64(), 120)
+}
+
+priv fn Overlay.present(mut o: Overlay, mut l: SightWire, marks: Vec<TimedMark>, now: u64, place: SightPlace)
+    needs { std.sys.Net, bwl.ScmSys } fails { WlClientError }
+{
+    let (w, h, scale) = overlay_dimensions(o)?
+    let canvas = Canvas { width: w.to_i64(), height: h.to_i64(), pixels: Vec.filled<u8>(w * h * 4, 0), shm: true,
+        scale: scale.to_i64(), horizontal: place.horizontal, vertical: place.vertical }
     for t in marks {
         let age = now.saturating_sub(t.at)
-        if age >= t.mark.ttl_ms { continue }
-        if logical && t.mark.kind is .Grid { canvas.grid(t.mark.step.to_i64(), o.scale.to_i64()) }
-        else { canvas.draw(buffer_mark(t.mark, if logical { o.scale } else { 120 }), age) }
+        if age < t.mark.ttl_ms { canvas_draw(mut canvas, t.mark, age) }
     }
     // Never repaint into storage owned by the compositor. The pool and client proxy can
     // both die immediately after commit; the compositor retains its own fd and mapping.
@@ -431,7 +476,7 @@ priv fn Overlay.present(mut o: Overlay, mut l: SightWire, marks: Vec<TimedMark>,
         if o.viewport != 0 {
             bwl.proto.viewporter.encode_wp_viewport_set_destination(mut writer, o.viewport, o.width.to_i32(), o.height.to_i32())?
         } else if o.compositor_version >= 3 {
-            bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut writer, o.surface, std.num.max(1, (o.scale / 120).to_i32()))?
+            bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut writer, o.surface, std.num.max(1, (scale / 120).to_i32()))?
         }
         bwl.proto.wayland.encode_wl_surface_attach(mut writer, o.surface, .Some(buffer), 0, 0)?
         bwl.proto.wayland.encode_wl_surface_damage(mut writer, o.surface, 0, 0, o.width.to_i32(), o.height.to_i32())?
@@ -482,6 +527,7 @@ priv fn SightWire.flush(mut l: SightWire) needs { std.sys.Net } fails { WlClient
 }
 
 priv struct SightState {
+    basis: Option<(TargetId, ShotSize)> = .None
     target: TargetId = TargetId { value: "" }
     marks: Vec<TimedMark> = []
 }
@@ -529,7 +575,7 @@ priv fn sight_snapshot(state: std.sync.Shared<std.sync.Mutex<SightState>>) -> Si
 @derive(std.Json)
 priv struct SightWorld { world_id: u64, socket_path: str }
 @derive(std.Json)
-priv struct SightWorlds { principal_world_id: u64 = 1, worlds: Vec<SightWorld> }
+priv struct SightWorlds { worlds: Vec<SightWorld>, outputs: Vec<SightOutput> }
 @derive(std.Json)
 priv struct SightStatus { win_id: u64, status: Option<str> }
 
@@ -540,24 +586,111 @@ priv fn sight_rpc(path: str, method: str, params: str) -> jsonrpc.Response
     bleed_call(path, method, params, { => monotonic_ms() >= until })?
 }
 
-priv fn world_display(backend: BackendChoice) -> str
+priv struct SightPlace {
+    display: str = ""
+    output: str = ""
+    horizontal: SightAxis = SightAxis {}
+    vertical: SightAxis = SightAxis {}
+}
+
+@derive(std.Json)
+priv struct SightOutput { output_id: u64, name: str, width: u32, height: u32, scale_x120: u32 }
+
+@derive(Copy, std.Json)
+priv struct SightWindow { win_id: u64, world_id: u64, output_id: u64, rect: BleedRect }
+
+@derive(Copy, std.Json)
+priv struct ShotSize { width: u32, height: u32 }
+
+priv fn bleed_place(path: str, first: SightState) -> SightPlace
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
+{
+    let id = bleed_id(first.target)?
+    let status: SightWorlds = bleed_result(sight_rpc(path, "status", "{}")?)?
+    let windows: Vec<SightWindow> = bleed_result(sight_rpc(path, "windows", "{}")?)?
+    for w in windows {
+        if w.win_id != id { continue }
+        let display = ""
+        for world in status.worlds { if world.world_id == w.world_id { display = world.socket_path.clone() } }
+        if display.is_empty() { break }
+        for out in status.outputs {
+            if out.output_id != w.output_id { continue }
+            let units = out.scale_x120.to_i64()
+            if units == 0 || out.width == 0 || out.height == 0 || w.rect.w == 0 || w.rect.h == 0 || w.rect.w > 32768 || w.rect.h > 32768 { break }
+            // Explicit desktop.mark/grid can run before capture. In that case ask
+            // only for shot metadata; bleed_call closes the attached memfd.
+            let frame = if first.basis is .Some((target, size)) && target == first.target { size } else {
+                let params = "{\"target\":{\"Window\":{\"win_id\":$id}},\"format\":\"memfd_rgba8\"}"
+                bleed_result<ShotSize>(sight_rpc(path, "shot", params)?)?
+            }
+            if canvas_len(frame.width, frame.height) == 0 { break }
+            return SightPlace { display, output: out.name.clone(),
+                horizontal: SightAxis { origin: w.rect.x.to_i64(), extent: w.rect.w.to_i64(), frame: frame.width.to_i64(), units },
+                vertical: SightAxis { origin: w.rect.y.to_i64(), extent: w.rect.h.to_i64(), frame: frame.height.to_i64(), units } }
+        }
+    }
+    fail .NotFound { detail: "no World/output for window $id" }
+}
+
+// Read the same IPC as NiriTransport/HyprlandTransport on independent
+// connections. Never move a seat, borrow the input link, or guess focus.
+priv fn sight_output(backend: BackendChoice, target: TargetId) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Env } fails { WlClientError }
+{
+    let name = target.value.clone()
+    if name.starts_with("output:") && name.len() > 7 { return name[7..name.len()].clone() }
+    if backend is .Niri { niri_socket, .. } && name.starts_with("niri:") {
+        for w in fetch_niri_windows(given_or_env(niri_socket, "NIRI_SOCKET")?)? {
+            if name == "niri:${w.id}" && w.output is .Some(output) { return output.clone() }
+        }
+    }
+    if backend is .Hyprland { socket: .Some(path), .. } && name.starts_with("hyprland:") {
+        let clients = hypr_clients(ask_hypr(path, "j/clients")?, "{}")?
+        let monitors = hypr_monitors(ask_hypr(path, "j/monitors")?)?
+        for w in clients {
+            if name != "hyprland:${w.address}" { continue }
+            for m in monitors { if w.monitor == m.id { return m.output.name.clone() } }
+        }
+    }
+    fail .NotFound { detail: "no monitor for $name" }
+}
+
+priv fn sight_place(backend: BackendChoice, first: SightState) -> SightPlace
     needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env } fails { DesktopError }
 {
     match backend {
-        .Argos { socket } => std.path.join(std.path.parent(socket) ?? ".", "wayland/wayland-0")
-        .Bleed { socket } => {
-            let status: SightWorlds = bleed_result(sight_rpc(bleed_socket(socket)?, "status", "{}")?)?
-            for w in status.worlds { if w.world_id == status.principal_world_id { return w.socket_path.clone() } }
-            fail .NotFound { detail: "no World socket" }
-        }
+        .Bleed { socket } => bleed_place(bleed_socket(socket)?, first)?
         .Niri { wayland_display, .. } | .Hyprland { wayland_display, .. } => {
+            let output = sight_output(backend, first.target) catch { e => fail wl_failed(e) }
             let display = given_or_env(wayland_display, "WAYLAND_DISPLAY") catch { e => fail wl_failed(e) }
-            if display.starts_with("/") { return display }
-            let runtime = given_or_env(.None, "XDG_RUNTIME_DIR") catch { e => fail wl_failed(e) }
-            std.path.join(runtime, display)
+            if !display.starts_with("/") {
+                let runtime = given_or_env(.None, "XDG_RUNTIME_DIR") catch { e => fail wl_failed(e) }
+                display = std.path.join(runtime, display)
+            }
+            SightPlace { display, output }
         }
+        .Argos { .. } => SightPlace {}
         .Broker { .. } => fail .Unsupported { detail: "no local display" }
     }
+}
+
+@derive(std.Json)
+priv struct HudFrame { win_id: u64, clear: bool, marks: Vec<AnnotateMark> }
+@derive(Copy, std.Json)
+priv struct HudReply { active_marks: u64 }
+
+// Each submission replaces a whole snapshot, including the empty clear frame.
+// A legacy daemon's -32601 leaves window status usable, but is not visual success.
+priv fn native_hud(socket: str, target: TargetId, marks: Vec<TimedMark>, now: u64) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
+{
+    let frame = HudFrame { win_id: window_of(target)?, clear: true, marks: [] }
+    for t in marks {
+        let age = now.saturating_sub(t.at)
+        if age < t.mark.ttl_ms { frame.marks.push(AnnotateMark { ttl_ms: t.mark.ttl_ms - age, ..t.mark.clone() }) }
+    }
+    let reply: HudReply = bleed_result(sight_rpc(socket, "set_hud_marks", std.json.encode(frame))?)?
+    reply.active_marks > 0
 }
 
 priv fn native_status(backend: BackendChoice, target: TargetId, label: Option<str>)
@@ -583,17 +716,17 @@ priv fn open_sight_wire(path: str) -> SightWire needs { std.sys.Net, std.sys.Uni
     SightWire { sock: move sock, poller: move poller, tx: bwl.WireWriter.new(), rx: bwl.ConnBuf.new(), chunk: std.bytes.Bytes.new() }
 }
 
-priv fn show_until_empty(backend: BackendChoice, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, first: SightState) -> bool
+priv fn show_until_empty(backend: BackendChoice, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, first: SightState, standalone: bool = false) -> bool
     needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env }
 {
     let target = first.target.clone()
-    let display = world_display(backend) ?? ""
-    let wire = try open_sight_wire(display)
+    let place = sight_place(backend, first) ?? SightPlace {}
+    let wire = try open_sight_wire(place.display)
     let overlay = Overlay {}
     let live = false
-    let output = if target.value.starts_with("output:") { target.value[7..target.value.len()].clone() } else { "" }
+    let hud = false
     wire = match move wire {
-        .Ok(l) => { live = (try overlay.start(mut l, output)).is_ok(); .Ok(move l) }
+        .Ok(l) => { live = (try overlay.start(mut l, place.output)).is_ok(); .Ok(move l) }
         .Err(e) => .Err(e)
     }
     let shown: Option<str> = .None
@@ -602,27 +735,36 @@ priv fn show_until_empty(backend: BackendChoice, state: std.sync.Shared<std.sync
     let redraw = true
     loop {
         let label: Option<str> = .None
-        for t in current.marks { if t.mark.label.is_some() { label = t.mark.label.clone() } }
+        for t in current.marks {
+            if t.mark.label.is_some() && (label.is_none() || t.mark.kind is .Chip) { label = t.mark.label.clone() }
+        }
         if label != shown {
             let accepted = (try native_status(backend, target, label)).is_ok()
-            shown = if accepted { label.clone() } else { .None }
+            if accepted { shown = label.clone() }
+        }
+        if backend is .Argos { socket } && redraw && (hud || !current.marks.is_empty()) {
+            hud = native_hud(socket, target, current.marks, monotonic_ms()) ?? false
         }
         wire = match move wire {
             .Ok(l) => {
                 if live { live = (try overlay.receive(mut l)).is_ok() }
-                if live && (redraw || overlay.changed) { live = (try overlay.present(mut l, current.marks, monotonic_ms(), backend is .Niri { .. } | .Hyprland { .. })).is_ok() }
+                if live && (redraw || overlay.changed) {
+                    live = (try overlay.present(mut l, current.marks, monotonic_ms(), place)).is_ok()
+                    // Flush the final transparent commit before disconnecting.
+                    if live && current.marks.is_empty() { live = (try overlay.sync(mut l, false)).is_ok() }
+                }
                 .Ok(move l)
             }
             .Err(e) => .Err(e)
         }
-        if current.marks.is_empty() || closing { break }
-        let animated = current.marks.any { t => t.mark.kind is .Ripple }
+        if current.marks.is_empty() || closing || (standalone && !live && !hud) { break }
+        let animated = live && current.marks.any { t => t.mark.kind is .Ripple }
         let before = current.marks.len()
         let signal = wake.recv_timeout(32_000_000)
         current = sight_snapshot(state)
         closing = signal is .Err(.Closed)
         if current.target != target || closing { current.marks.clear() }
-        redraw = animated || signal.is_ok() || current.marks.len() != before
+        redraw = animated || closing || signal.is_ok() || current.marks.len() != before
     }
     if shown.is_some() { native_status(backend, target, .None) ?? () }
     match move wire {
@@ -642,23 +784,5 @@ priv fn sight_worker(backend: BackendChoice, state: std.sync.Shared<std.sync.Mut
             if first.marks.is_empty() { break }
             if show_until_empty(backend, state, wake, first) { return }
         }
-    }
-}
-
-
-// Physical desktop captures are upright logical pixels. Native agent shots already use
-// physical pixels, so pass scale 120 for those and convert only output-frame marks.
-priv fn buffer_point(v: i32, scale: u32) -> i32 {
-    let n = v.to_i64() * scale.to_i64()
-    std.num.clamp(n / 120, -2147483648, 2147483647).to_i32()
-}
-
-priv fn buffer_mark(m: AnnotateMark, scale: u32) -> AnnotateMark {
-    if scale == 120 { return m.clone() }
-    AnnotateMark {
-        x: buffer_point(m.x, scale), y: buffer_point(m.y, scale), w: buffer_point(m.w, scale), h: buffer_point(m.h, scale),
-        to_x: if m.to_x is .Some(x) { .Some(buffer_point(x, scale)) } else { .None },
-        to_y: if m.to_y is .Some(y) { .Some(buffer_point(y, scale)) } else { .None },
-        ..m.clone()
     }
 }

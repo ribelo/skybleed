@@ -384,7 +384,7 @@ pub fn desktop_handoff(target: TargetId, reason: str) -> DesktopHandoffResult ne
 ///
 /// A failure tells in its detail what was applied before it.
 pub fn desktop_run(req: DesktopRunRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     check_steps(req.steps)?
@@ -407,7 +407,7 @@ pub fn desktop_run(req: DesktopRunRequest, secrets: Option<Vec<str>> = .None) ->
 ///
 /// In the result, `total_steps` counts the steps that were begun, since nobody planned any.
 pub fn desktop_do(req: DesktopDoRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     if req.goal.trim().is_empty() {
@@ -424,21 +424,6 @@ pub fn desktop_do(req: DesktopDoRequest, secrets: Option<Vec<str>> = .None) -> D
 
 /// Takes the steps of `req`, or those that lead to the goal of `sprint`, until something ends the run.
 priv fn run_to_halt(mut cache: GroundingCache, req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>, progress: (u64, u64, str) -> (), replay: Vec<PlanStep> = []) -> DesktopRunResult
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
-    fails { ReflexError }
-{
-    provide { Annotate.Off } { run_with_sight(mut cache, req, sprint, secrets, progress, replay)? }
-}
-
-priv fn sight_run(req: DesktopRunRequest, secrets: Option<Vec<str>>) -> DesktopRunResult
-    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
-{
-    check_steps(req.steps)?
-    let cache = GroundingCache {}
-    run_with_sight(mut cache, req, .None, secrets, { _, _, _ => () })?
-}
-
-priv fn run_with_sight(mut cache: GroundingCache, req: DesktopRunRequest, sprint: Option<DesktopDoRequest>, secrets: Option<Vec<str>>, progress: (u64, u64, str) -> (), replay: Vec<PlanStep> = []) -> DesktopRunResult
     needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
@@ -671,7 +656,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     }
     let usual = ScriptLimits {}
     let kept_calls: u32 = if checked { 1 } else { 0 }
-    let ended = sight_script(mut run.recorded, run.secrets, run.run_id, DesktopEvalRequest {
+    let ended = journaled_script(mut run.recorded, run.secrets, run.run_id, DesktopEvalRequest {
         target: .Some(req.target.clone()),
         name: if path is .Some(p) && name == "<step>" { p.clone() } else { name },
         code: if path is .Some(p) && code.is_empty() { read_script(p)? } else { code },
@@ -2767,14 +2752,28 @@ priv fn sight_marks(mut cursor: SightCursor, target: TargetId, events: Vec<Deskt
     marks
 }
 
-priv layer SightDesktop(cursor: std.sync.Shared<std.sync.Mutex<SightCursor>>): Desktop needs { Desktop, Annotate } {
+priv fn sight_basis(state: std.sync.Shared<std.sync.Mutex<SightState>>, target: TargetId, token: FrameToken) {
+    if !token.opaque.starts_with("bleed:") { return }
+    if (try bleed_basis(bleed_id(target) ?? 0, token)) is .Ok((_, g)) {
+        state.with_mutex { mut s => s.basis = .Some((target.clone(), ShotSize { width: g.width, height: g.height })) }
+    }
+}
+
+priv layer SightDesktop(cursor: std.sync.Shared<std.sync.Mutex<SightCursor>>, state: std.sync.Shared<std.sync.Mutex<SightState>>): Desktop needs { Desktop, Annotate } {
     fn caps() -> DesktopCaps { Desktop.caps() }
     fn targets() -> Vec<TargetInfo> fails { DesktopError } { Desktop.targets()? }
-    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } { Desktop.capture(target, include_popups)? }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let frame = Desktop.capture(target, include_popups)?
+        sight_basis(state, target, frame.token)
+        frame
+    }
     fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
-        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+        let settled = Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+        sight_basis(state, target, settled.token)
+        settled
     }
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        sight_basis(state, target, basis)
         let marks = cursor.with_mutex(|mut c: SightCursor| -> Vec<AnnotateMark> { sight_marks(mut c, target, events) })
         let _ = Annotate.show(target, marks, false)
         Desktop.act(target, basis, events, guard)?

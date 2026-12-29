@@ -183,7 +183,7 @@ priv fn projected_action(p: PlanStep, w: u32, h: u32) -> Action {
 }
 
 pub fn desktop_replay(a: DesktopReplayRequest, secrets: Option<Vec<str>> = .None) -> DesktopRunResult
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
 {
     if a.plan.version != 1 || a.plan.steps.is_empty() { fail invalid("expected a nonempty version 1 plan") }
     for key in a.plan.slots {

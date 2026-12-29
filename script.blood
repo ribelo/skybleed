@@ -326,7 +326,7 @@ pub fn skybleed_dts() -> str {
 ///
 /// The decision model is asked for nothing but `d1` calls.
 pub fn desktop_eval(req: DesktopEvalRequest) -> DesktopEvalResult
-    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     if (try std.json.Value.parse(req.args_json)) is .Err(bad) {
@@ -339,12 +339,6 @@ pub fn desktop_eval(req: DesktopEvalRequest) -> DesktopEvalResult
 
 /// [[desktop_eval]] as a part of the run `run_id`, on a target that shows `seen` now if that is known.
 priv fn run_script(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
-    needs { Desktop, Decider, std.sys.Clock }
-{
-    provide { Annotate.Off } { run_script_live(run_id, req, seen) }
-}
-
-priv fn run_script_live(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
     needs { Annotate, Desktop, Decider, std.sys.Clock }
 {
     let started_ms = monotonic_ms()
@@ -796,47 +790,4 @@ priv fn ScriptRun.last_frame(mut s: ScriptRun, ok: bool) -> Option<str> needs { 
         return .Some(std.enc.base64_str(png.bytes, .Standard))
     }
     .None
-}
-
-// Keep the journal around the entire VM run, including failed script calls. The host
-// needs Annotate while the VM runs, not after the script has returned.
-priv fn sight_script(mut recorded: Vec<PlanStep>, secrets: Option<Vec<str>>, id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
-    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
-{
-    if req.code.trim().is_empty() {
-        fail .InvalidInput { detail: "the script is empty" }
-    }
-    if req.code.len() > req.limits.max_source_bytes {
-        fail .InvalidInput { detail: "the script has ${req.code.len()} bytes, more than ${req.limits.max_source_bytes}" }
-    }
-    let .Some(path) = req.journal_path else { return run_script_live(id, req, seen) }
-    let _ = append_journal(path, .ScriptStarted {
-        run_id: id.clone(), name: req.name.clone(), target_id: if req.target is .Some(t) { t.value.clone() } else { "" },
-        code_bytes: req.code.len(), timestamp_ms: wall_ms(),
-    }, secrets) catch { e => fail .Journal { err: e } }
-    let trace = std.sync.Shared.new_mutex(ScriptTrace {})
-    defer trace.release_mutex()
-    if seen is .Some(f) { trace.with_mutex { mut t => t.width = f.width; t.height = f.height } }
-    let ended = provide { TracedDesktop(trace), TracedDecider(trace) } {
-        run_script_live(id, req, seen)
-    }
-    let steps = trace.with_mutex(|mut t: ScriptTrace| -> Vec<PlanStep> { std.mem.replace(mut t.steps, []) })
-    // Pinned scripts belong in the parent's ordered RunStopped trace.
-    if seen.is_some() { for step in steps { recorded.push(step.clone()) }; steps.clear() }
-    let _ = append_journal(path, .ScriptEnded {
-        run_id: id.clone(), name: req.name.clone(), ok: ended.result.ok, host_calls: ended.result.host_calls,
-        decider_calls: ended.result.decider_calls, cost_usd: ended.result.total_cost_usd, elapsed_ms: ended.result.elapsed_ms,
-        error: ended.result.error.clone(), timestamp_ms: wall_ms(),
-        steps, decisions: trace.with_mutex(|mut t: ScriptTrace| -> Vec<ScriptDecision> { std.mem.take(mut t.decisions) }),
-    }, secrets) catch { e => fail .Journal { err: e } }
-    ended
-}
-
-priv fn sight_eval(secrets: Option<Vec<str>>, req: DesktopEvalRequest) -> DesktopEvalResult
-    needs { Annotate, Desktop, Decider, std.sys.Clock, std.sys.Fs } fails { ReflexError }
-{
-    if (try std.json.Value.parse(req.args_json)) is .Err(bad) { fail invalid(bad.format()) }
-    let ns = std.num.max(std.sys.Clock.wall().ns, 0)
-    let recorded: Vec<PlanStep> = []
-    sight_script(mut recorded, secrets, "eval-$ns", req, .None)?.result.clone()
 }
