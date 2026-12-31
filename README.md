@@ -7,9 +7,13 @@
 
 *Live headless `argos` + `skybleed eval` run: 193 continuous `desktop.path` points and 4 live clicks inside Chromium over pure-Blood `wl_shm` Wayland with zero API calls.*
 
+### Why two thresholds matter ([`docs/phase0-eval.md`](docs/phase0-eval.md))
+
+Asking local `d1-2B` to locate an absent `"Close pull request"` button boxed the browser window's close button at `found = 0.94, confidence = 0.61`. Gating on `found >= 0.50` alone produced **7/300** absent-target false positives (max FP confidence `0.753`). Requiring **`found >= 0.90 && confidence >= 0.80`** dropped absent-target false positives from **7/300 -> 0/300** while keeping **89.5%** of concrete grounding calls local (~100 ms, $0) before escalating to `d1.3-ultra`.
+
 Blood-native god-mode MCP & CLI desktop reflex runner with an embedded pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript VM. Drives Liquid AI decision models (`d1-2B` local CUDA sidecar, `d1.3`, `d1.3-ultra`) or any OpenAI-compatible vision endpoint (`--local auto` / `--offline` with Ollama, llama.cpp, LM Studio, or OpenRouter).
 
-- **99.5% concrete box hit** (2.0 px median error) on 210 real 1280x800 Chrome/Electron/GTK4/Qt6/foot frames, **0.0%** 2-image false positives (`docs/phase0-eval.md`).
+- **99.5% concrete box hit** (2.0 px median error) on 210 real 1280x800 Chrome/Electron/GTK4/Qt6/foot frames, **0/300** absent-target false positives at `found >= 0.90 && confidence >= 0.80`, and **0.0%** 2-image `noul` false positives ([`docs/phase0-eval.md`](docs/phase0-eval.md)).
 - **89.5% local cascade** (~100 ms, $0) via `d1-2B` -> `d1.3-ultra`, or run 100% offline with `--local auto --offline` against Ollama/LM Studio.
 - **Zero-API-key direct execution:** `desktop.*` PsychoScript and direct coordinate/key/path commands run with unset API keys, zero model calls, and zero external planner.
 
@@ -21,8 +25,8 @@ Status: **0.2.0 experimental**. Built and tested with Blood `0.0.24` on `x86_64`
 |---|---|---|---|
 | Protocol & compositor core | [**`bwl`**](https://github.com/ribelo/bwl) | Pure-Blood Wayland wire codec, 43 protocol bindings, multi-World compositor & client library | Public (`0.1.0`) |
 | Headless agent WM | [**`argos`**](https://github.com/ribelo/argos) | Headless window-centric virtual Wayland WM ("tmux for Wayland desktops") + Agent-WM v1 MCP | Public (`0.0.2`) |
-| Visual reflex executor | **`skybleed`** | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `bleed` | Public (`0.2.0`) |
-| Full desktop compositor | `bleed` | Local scrollable tiling Wayland compositor built on `bwl` | Local unreleased (`0.0.1-dev`) |
+| Visual reflex executor | **`skybleed`** | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `pnyx` | Public (`0.2.0`) |
+| Full desktop compositor | [**`pnyx`**](https://github.com/ribelo/pnyx) | Scrollable tiling Wayland compositor built on `bwl` with isolated Agent Worlds and concurrent seats | Public (`0.0.1-dev`) |
 
 ## Quickstart
 
@@ -93,9 +97,9 @@ skybleed do --backend niri --max-steps 18 \
 |---|---|---|---|---|---|---|
 | Runtime & footprint | Single 12.4 MB pure-Blood binary (`libc` + `libm`) | Cloud / desktop app | Electron / Node | Desktop agent app | Node + browser binary | Python + VM container |
 | Internal LLM planner | None (calling MCP agent plans) | Built-in | Built-in | Built-in | None | Built-in |
-| Desktop scope | Any Wayland app (`argos`, `niri`, `bleed`) | Full OS | Full OS | Full OS | Browser DOM only | Containerized OS |
+| Desktop scope | Any Wayland app (`argos`, `niri`, `pnyx`; Hyprland/macOS/Windows backends in tree) | Full OS | Full OS | Full OS | Browser DOM only | Containerized OS |
 | Wayland transport | Direct `bwl` wire + `SCM_RIGHTS` memfd | OS APIs | Subprocess / OS APIs | OS APIs | CDP | VNC / X11 |
-| Headless multi-agent isolation | First-class (`argos` / `bleed` Worlds, zero focus race) | Shared desktop | Shared desktop | Shared desktop | Per-browser context | Heavy per-VM |
+| Headless multi-agent isolation | First-class (`argos` / `pnyx` Worlds, zero focus race) | Shared desktop | Shared desktop | Shared desktop | Per-browser context | Heavy per-VM |
 | In-process script VM | Embedded pure-Blood PsychoScript (`desktop.*` + `d1.*`) | No | No | No | JS (DOM only) | No |
 | Local / offline vision | `d1-2B` sidecar or Ollama/LM Studio (`--local auto --offline`) | Cloud only | BYO LLM | BYO LLM | N/A | BYO VLM |
 | Atomic freshness guards | Compositor `damage_seq` + region hash + 8x8 BLAKE3 loop ring | Screenshot polling | Screenshot polling | Screenshot polling | DOM selectors | Screenshot polling |
@@ -103,10 +107,15 @@ skybleed do --backend niri --max-steps 18 \
 ## Why
 
 - **Pure reflex runner + embedded TypeScript, zero internal LLM planner:** your calling agent (Codex, Claude Code, OpenCode, Mr. Robot) or your terminal is the planner. `skybleed` executes grounded visual step bursts (`run`), deterministic async waits (`wait` / `repeat`), continuous paced `Path` strokes, in-process TypeScript scripts (`eval` / `desktop_eval`, or pinned `script` steps inside `desktop_run`), and autonomous pure-`d1` goal loops (`do`) over `service Desktop`.
-- **Three first-class pure-Blood `service Desktop` backends** (zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero DOM/CDP scrapers):
-  - **`DesktopArgos` (`--backend argos`):** direct `agent.sock` + `SCM_RIGHTS` memfd, atomic `expect_seq` + `input_batch`, `damage_rects` + exact pixel-diff rebase for Chromium `wl_shm`.
-  - **`DesktopNiri` (`--backend niri`):** direct `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2, `zwp_virtual_keyboard_manager_v1`).
-  - **`Desktop.Bleed` (`--backend bleed`):** JSON-RPC over a `bleed` World control socket + sealed `SCM_RIGHTS` memfd frames, atomic `input_batch` with region guard and ignore masks.
+- **Pure-Blood `service Desktop` backends** (zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero DOM/CDP scrapers):
+  - **Live-verified on Linux `x86_64` Wayland:**
+    - **`DesktopArgos` (`--backend argos`):** direct `agent.sock` + `SCM_RIGHTS` memfd, atomic `expect_seq` + `input_batch`, `damage_rects` + exact pixel-diff rebase for Chromium `wl_shm`.
+    - **`DesktopNiri` (`--backend niri`):** direct `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2, `zwp_virtual_keyboard_manager_v1`).
+    - **`Desktop.Bleed` (`--backend bleed`):** connects to [`pnyx`](https://github.com/ribelo/pnyx) Agent World control sockets over JSON-RPC + sealed `SCM_RIGHTS` memfd frames, atomic `input_batch` with region guard and ignore masks (CLI flag retains `--backend bleed` for compatibility with current binaries).
+  - **Implemented in tree (unit/CI-tested, not yet released or live-verified on physical desktops):**
+    - **`DesktopHyprland` (`--backend hyprland`):** Hyprland IPC + `bwl` Wayland client (`pkg/skybleed_linux/desktop_hyprland.blood`).
+    - **`skybleed_macos` (`pkg/skybleed_macos`):** native macOS ARM64 backend package (CI-tested in `.github/workflows/macos.yml`).
+    - **`skybleed_win` (`pkg/skybleed_win`):** native Windows `x86_64` backend package (CI-tested in `.github/workflows/windows.yml`).
   - **`DesktopReplay`:** deterministic fault-injecting test layer + cap-keyed conformance suite (`skybleed conformance`).
 - **Pluggable vision (`Decider`) + `--offline`:** supports Liquid `d1` (`d1-2B` / `d1.3` / `d1.3-ultra`) and OpenAI-compatible vision endpoints (`--openai-url`, `--openai-model`, `--local auto`, `--offline` strict loopback latch). OpenAI-compat responses tag `calibrated: false` honestly instead of faking `d1` logprobs.
 - **Lean MCP surface + opt-in `--redact`:** 5 MCP tools (`desktop_targets`, `desktop_look`, `desktop_run`, `desktop_eval`, `desktop_handoff`) plus static MCP resource `skybleed://types/skybleed.d.ts` (trimming ~5 KB from tool descriptions). Opt-in `--redact` scrubs secrets/tokens from JSONL journals and masks `--redact-rect` / `redact_rects` regions on frames before any hosted API upload.
@@ -134,7 +143,7 @@ Live blind end-to-end runs verified on real 1080p60 sessions (zero DOM/CDP, zero
 ## Architecture
 
 Strictly two narrow Blood `service` boundaries + embedded pure-Blood PsychoScript (`vendor/psychoscript`, `caps: []`, zero FFI):
-- `Desktop` (`desktop_types.blood`): `DesktopArgos` (`desktop_argos.blood`), `DesktopNiri` (`desktop_niri.blood` over `bwl`), `Desktop.Bleed` (`desktop_bleed.blood`), and `DesktopReplay` (`desktop_replay.blood` + `desktop_conformance.blood`).
+- `Desktop` (`pkg/skybleed_core/desktop_types.blood`): Linux Wayland backends in `pkg/skybleed_linux` (`desktop_argos.blood`, `desktop_niri.blood`, `desktop_bleed.blood` for `pnyx` Worlds, `desktop_hyprland.blood`), native platform packages `pkg/skybleed_macos` and `pkg/skybleed_win`, and `DesktopReplay` (`desktop_replay.blood` + `desktop_conformance.blood`).
 - `Decider` (`decider_types.blood`, `decider.blood`): lazy `Decider.Tiered` routing Liquid `d1-2B` / `d1.3` / `d1.3-ultra` and `Decider.OpenAICompat` (Ollama / llama.cpp / LM Studio / OpenRouter) with `--local auto` and `--offline`.
 - `reflex.blood` (`reflex_types.blood`), `script.blood` (`script_types.blood`): step-burst executor, autonomous `do` loop, loop ring, freshness guards, and embedded PsychoScript VM.
 - `redact.blood`, `doctor.blood`, `connect.blood`, `cli.blood`, `mcp.blood`: opt-in secret/frame redaction, live diagnostics, 1-command MCP installers, CLI, and stdio MCP server with `skybleed://types/skybleed.d.ts` resource.
@@ -151,8 +160,8 @@ nix build --accept-flake-config --offline .#skybleed
 
 ## Known limitations
 
-- Currently ships with Linux `x86_64` Wayland backends (`argos`, `bleed`, and `niri`; native `Hyprland` backend is next on the v2 roadmap).
-- `DesktopNiri` relies on `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, and `zwp_virtual_keyboard_manager_v1`.
+- **Live-verified / released target:** Linux `x86_64` Wayland (`argos`, `niri`, and `pnyx` via `--backend bleed`). `DesktopHyprland`, `skybleed_macos` (ARM64), and `skybleed_win` (`x86_64`) are implemented in tree and covered by unit/CI checks, but are not yet live-verified on physical desktops or cut into binary releases.
+- `DesktopNiri` and `DesktopHyprland` rely on `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, and `zwp_virtual_keyboard_manager_v1`.
 - Optional local `d1-2B` Tier 0 sidecar (`sidecar/sidecar.py`) requires a CUDA GPU and PyTorch + `transformers`; OpenAI-compat local vision works with any vision model served by Ollama or LM Studio.
 
 ## Contributing
