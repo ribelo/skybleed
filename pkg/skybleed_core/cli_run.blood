@@ -92,7 +92,7 @@ pub fn execute_command(command: CliCommand, secrets: Option<Vec<str>>, control: 
                 print_out("'${picked.value}' conforms\n", 0)
             }
             .Mcp { setup, .. } => {
-                run_mcp_stdio(McpSetup { secrets: secrets.clone(), ..setup.clone() }, control)?
+                provide { ScopedDesktop(setup.target) } { run_mcp_stdio(McpSetup { secrets: secrets.clone(), ..setup.clone() }, control)? }
                 0
             }
             .Serve { .. } | .Compile { .. } | .Report { .. } | .Doctor { .. } | .Connect { .. } => EXIT_USAGE

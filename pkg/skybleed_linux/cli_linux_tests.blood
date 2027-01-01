@@ -4,12 +4,30 @@ test "cli: bleed session can precede command and resolves explicit, environment 
     assert parse_cli_args(["--backend", "bleed", "--bleed-socket", "/b", "conformance"])? ==
         .Conformance { backend: .Bleed { socket: .Some("/b") }, target: .None }
     let env = std.sys.EnvMap.from([("BLEED_SOCKET", "/env"), ("XDG_RUNTIME_DIR", "/run")])?
-    provide { std.sys.Env.Fixed(move env) } {
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
         assert bleed_socket(.Some("/explicit"))? == "/explicit"
         assert bleed_socket(.None)? == "/env"
     }
     let runtime = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run")])?
-    provide { std.sys.Env.Fixed(move runtime) } { assert bleed_socket(.None)? == "/run/bleed-ctl.sock" }
+    provide { std.sys.Env.Fixed(move runtime), std.sys.MemFs } { assert bleed_socket(.None)? == "/run/bleed-ctl.sock" }
+}
+
+test "cli: pnyx names the same session, its socket goes before that of bleed, and its runtime socket only when it is there" {
+    for args in [["targets", "--backend", "pnyx", "--pnyx-socket", "/p"], ["targets", "--backend", "bleed", "--bleed-socket", "/p"]] {
+        assert parse_cli_args(args)? == .Targets { backend: .Bleed { socket: .Some("/p") } }
+    }
+    let env = std.sys.EnvMap.from([("PNYX_SOCKET", "/pnyx"), ("BLEED_SOCKET", "/bleed"), ("XDG_RUNTIME_DIR", "/run")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } { assert bleed_socket(.None)? == "/pnyx" && bleed_socket(.Some("/x"))? == "/x" }
+    let blank = std.sys.EnvMap.from([("PNYX_SOCKET", ""), ("BLEED_SOCKET", "/bleed")])?
+    provide { std.sys.Env.Fixed(move blank), std.sys.MemFs } { assert bleed_socket(.None)? == "/bleed" }
+    let runtime = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run")])?
+    provide { std.sys.Env.Fixed(move runtime), std.sys.MemFs } {
+        assert bleed_socket(.None)? == "/run/bleed-ctl.sock"
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.write("/run/pnyx-ctl.sock", [])?
+        assert bleed_socket(.None)? == "/run/pnyx-ctl.sock"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?), std.sys.MemFs } { assert (try bleed_socket(.None)) is .Err(.Io { .. }) }
 }
 
 test "cli: doctor exits 1 without a reachable backend and 0 with one" {

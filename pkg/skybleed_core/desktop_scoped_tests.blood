@@ -1,0 +1,48 @@
+namespace skybleed
+
+priv fn two_windows() -> ReplayScenario {
+    let one = replay_scene(isolated_caps())
+    one.targets.push(TargetInfo { id: TargetId { value: "other" }, app_id: "x", title: "Other", width: 32, height: 16, focused: false })
+    one
+}
+
+test "ScopedDesktop: lists its one target, and every call on another is NotFound before it gets to the desktop" {
+    let other = TargetId { value: "other" }
+    provide { DesktopReplay(two_windows()) } {
+        provide { ScopedDesktop(.None) } { assert Desktop.targets()?.len() == 2 && Desktop.handoff(other, "x")? }
+        let before = ReplaySpy.snapshot().calls.len()
+        provide { ScopedDesktop(.Some(editor())) } {
+            assert [t.id.value.clone() for t in Desktop.targets()?] == ["editor"] && Desktop.caps() == isolated_caps()
+            assert (try Desktop.capture(other, true)) is .Err(.NotFound { .. })
+            assert (try Desktop.settle(other, tok("f1"), 1, 1, [])) is .Err(.NotFound { .. })
+            assert (try Desktop.act(other, tok("f1"), [.Move { x: 1.0, y: 1.0 }], .None)) is .Err(.NotFound { .. })
+            assert (try Desktop.handoff(other, "x")) is .Err(.NotFound { detail }) && detail.contains("other") && detail.contains("editor")
+            assert ReplaySpy.snapshot().calls.len() == before
+            let frame = Desktop.capture(editor(), true)?
+            assert Desktop.act(editor(), frame.token, [.Move { x: 1.0, y: 1.0 }], .None)? is .Applied { applied: 1, .. }
+        }
+        provide { ScopedDesktop(.Some(TargetId { value: "gone" })) } { assert Desktop.targets()?.is_empty() }
+    }
+}
+
+test "mcp: a server for one target hides the others from every tool" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(two_windows()), ScriptedModel([]) } {
+    provide { ScopedDesktop(.Some(editor())) } {
+        let setup = McpSetup { target: .Some(editor()) }
+        let listed = call_tool(setup, "desktop_targets", "{}")?
+        assert listed.contains("editor") && !listed.contains("other")
+        let cases: Vec<(str, str)> = [
+            ("desktop_look", r#"{"target":"other"}"#),
+            ("desktop_run", r#"{"target":"other","steps":[{"action":"key","key":"a"}],"return_frame":"never"}"#),
+            ("desktop_eval", r#"{"target":"other","code":"desktop.key('a')","return_frame":"never"}"#),
+            ("desktop_handoff", r#"{"target":"other","reason":"x"}"#),
+            ("desktop_annotate", r#"{"target":"other","grid_step":100}"#),
+        ]
+        for (name, args) in cases {
+            let answer = call_tool(setup, name, args)?
+            assert answer.contains("the only target here")
+        }
+        assert call_tool(setup, "desktop_look", r#"{"target":"editor"}"#)?.contains(r#""isError":true"#) == false
+    }
+    }
+}

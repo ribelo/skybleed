@@ -1,0 +1,31 @@
+/// Confines a caller to one target. Without one it may have them all.
+namespace skybleed
+
+priv fn in_scope(only: Option<TargetId>, target: TargetId) fails { DesktopError } {
+    if only is .Some(id) && id != target { fail .NotFound { detail: "'${target.value}' is not '${id.value}', the only target here" } }
+}
+
+pub layer ScopedDesktop(only: Option<TargetId>): Desktop needs { Desktop } {
+    fn caps() -> DesktopCaps { Desktop.caps() }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        let found = Desktop.targets()?
+        if only is .Some(id) { found.retain { t => t.id == id } }
+        found
+    }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        in_scope(only, target)?
+        Desktop.capture(target, include_popups)?
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        in_scope(only, target)?
+        Desktop.settle(target, since, quiet_ms, timeout_ms, ignore)?
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        in_scope(only, target)?
+        Desktop.act(target, basis, events, guard)?
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
+        in_scope(only, target)?
+        Desktop.handoff(target, reason)?
+    }
+}

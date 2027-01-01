@@ -3,11 +3,16 @@ namespace skybleed
 
 priv const BLEED_REPLY_LIMIT: u64 = 67_108_864
 
-priv fn bleed_socket(explicit: Option<str>) -> str needs { std.sys.Env } fails { DesktopError } {
+priv fn bleed_socket(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { DesktopError } {
     if explicit is .Some(path) { return path.clone() }
-    if std.sys.Env.var("BLEED_SOCKET") is .Some(path) && !path.is_empty() { return path.clone() }
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() { return std.path.join(dir, "bleed-ctl.sock") }
-    fail .Io { detail: "set BLEED_SOCKET or XDG_RUNTIME_DIR, or pass --bleed-socket" }
+    for name in ["PNYX_SOCKET", "BLEED_SOCKET"] {
+        if std.sys.Env.var_non_empty(name) is .Some(path) { return path.clone() }
+    }
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) {
+        let pnyx = std.path.join(dir, "pnyx-ctl.sock")
+        return if std.sys.Fs.exists(pnyx) ?? false { pnyx } else { std.path.join(dir, "bleed-ctl.sock") }
+    }
+    fail .Io { detail: "set PNYX_SOCKET, BLEED_SOCKET or XDG_RUNTIME_DIR, or pass --pnyx-socket" }
 }
 
 @derive(Copy, std.Json, std.Eq, std.Show)
@@ -27,6 +32,7 @@ priv struct BleedWindow {
     app_id: str
     title: str
     focused: bool
+    damage_seq: u64 = 0
 }
 
 @derive(std.Json)
@@ -92,6 +98,97 @@ priv enum BleedWait {
 
 @derive(Copy, std.Json)
 priv struct BleedWaited { satisfied: bool, win_id: Option<u64>, damage_seq: u64 }
+
+@derive(std.Json)
+priv struct PnyxSeat {
+    seat: u32
+    name: str
+    primary: bool
+    mine: bool
+}
+
+@derive(std.Json)
+priv struct PnyxSeatsReply {
+    world_id: u64
+    focus_policy: str
+    seats: Vec<PnyxSeat> = []
+}
+
+@derive(std.Json)
+priv struct PnyxLeaseAcquire {
+    win_id: u64
+    classes: Vec<str>
+    ttl_ms: u32 = 60_000
+}
+
+@derive(Copy, std.Json)
+priv struct PnyxLeaseReply {
+    grant_id: u64
+    win_id: u64
+    seat: u32
+    seq: u64
+}
+
+@derive(Copy, std.Json)
+priv struct PnyxLeaseRenew {
+    grant_id: u64
+    ttl_ms: u32 = 60_000
+}
+
+@derive(Copy, std.Json)
+priv struct PnyxLeaseRelease {
+    grant_id: u64
+}
+
+@derive(std.Json)
+priv struct PnyxLeasedEvent {
+    kind: str
+    text: str = ""
+    key: str = ""
+    mods: Vec<str> = []
+    action: str = "tap"
+    pointer_kind: str = "click"
+    x: f64 = 0.0
+    y: f64 = 0.0
+    button: str = "left"
+    clicks: u32 = 1
+    to_x: Option<f64> = .None
+    to_y: Option<f64> = .None
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct PnyxLeaseBatch {
+    grant_id: u64
+    expect_seq: Option<u64> = .None
+    events: Vec<PnyxLeasedEvent>
+}
+
+@derive(std.Json)
+priv struct PnyxInputRefusal {
+    index: u64
+    reason: str
+}
+
+@derive(std.Json)
+priv struct PnyxLeaseBatchReply {
+    applied: u64
+    total: u64
+    refused: Option<PnyxInputRefusal> = .None
+    seq: u64
+}
+
+priv struct PnyxLeaseEntry {
+    path: str
+    grant_id: u64
+    classes: Vec<str> = []
+}
+
+priv struct PnyxLeaseState {
+    human_seat: Map<str, bool> = Map.new()
+    grants: Map<u64, PnyxLeaseEntry> = Map.new()
+}
 
 priv fn close_bleed_files(files: Vec<i32>) needs { std.sys.Net } {
     for raw in files { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
@@ -159,6 +256,11 @@ priv const BLEED_PENDING_PERMISSION: i32 = -32001
 priv const BLEED_UNKNOWN_WINDOW: i32 = -32003
 priv const BLEED_BLOCKED_BY_TAKEOVER: i32 = -32004
 priv const BLEED_UNKNOWN_WORLD: i32 = -32007
+priv const PNYX_LEASE_CONFLICT: i32 = -32008
+priv const PNYX_LEASE_ENDED: i32 = -32009
+priv const PNYX_STALE: i32 = -32010
+priv const PNYX_NOT_LEASABLE: i32 = -32011
+priv const PNYX_NOT_BOUND: i32 = -32012
 
 priv fn bleed_error(e: jsonrpc.RpcError) -> DesktopError {
     if e.code == BLEED_UNKNOWN_WINDOW || e.code == BLEED_UNKNOWN_WORLD { return .NotFound { detail: e.message.clone() } }
@@ -174,7 +276,7 @@ priv fn bleed_call(path: str, method: str, params: str, cancelled: () -> bool) -
     let files: Vec<i32> = []
     defer close_bleed_files(files)
     let response = bleed_exchange(path, method, params, mut files, cancelled)?
-    if method != "input_batch" && response.error() is .Some(e) { fail bleed_error(e) }
+    if method != "input_batch" && !method.starts_with("input_lease_") && response.error() is .Some(e) { fail bleed_error(e) }
     response
 }
 
@@ -200,8 +302,11 @@ priv fn bleed_principal(path: str) -> u64 needs { BleedTransport } fails { Deskt
 priv fn bleed_windows(path: str, principal: u64) -> Vec<BleedWindow> needs { BleedTransport } fails { DesktopError } {
     let windows: Vec<BleedWindow> = bleed_result(BleedTransport.call(path, "windows", "{}")?)?
     // The human socket can address all Worlds. Agent sockets can enumerate metadata
-    // for other Worlds, but the compositor refuses input addressed there.
-    if principal != 1 { windows.retain { w => w.world_id == principal } }
+    // for other Worlds, but reach only their own, and the human's through a seat of their own there.
+    if principal != 1 {
+        let seated = BleedTransport.has_human_seat(path)
+        windows.retain { w => w.world_id == principal || seated && w.world_id == 1 }
+    }
     windows
 }
 
@@ -255,23 +360,135 @@ priv fn bleed_shot(path: str, win_id: u64, cancelled: () -> bool) -> (DesktopFra
 priv service BleedTransport {
     fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError }
     fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) fails { DesktopError }
+    fn has_human_seat(path: str) -> bool
+    fn lease_get(win_id: u64) -> Option<PnyxLeaseEntry>
+    fn lease_put(win_id: u64, entry: PnyxLeaseEntry)
+    fn lease_drop(win_id: u64)
 }
 
 priv linear enum BleedRequest {
     Call { path: str, method: str, params: str, reply: std.sync.Sink<Result<jsonrpc.Response, DesktopError>> }
     Shot { path: str, win_id: u64, reply: std.sync.Sink<Result<(DesktopFrame, Vec<Rect>), DesktopError>> }
+    HasHumanSeat { path: str, reply: std.sync.Sink<bool> }
+    LeaseGet { win_id: u64, reply: std.sync.Sink<Option<PnyxLeaseEntry>> }
+    LeasePut { win_id: u64, entry: PnyxLeaseEntry, reply: std.sync.Sink<()> }
+    LeaseDrop { win_id: u64, reply: std.sync.Sink<()> }
 }
 
-priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>, state: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } {
+/// How long a lease lives without a renewal, and how soon an idle worker renews it. An agent that thinks keeps its border and cursor.
+priv const LEASE_TTL_MS: u32 = 60_000
+priv const LEASE_RENEW_NS: u64 = 20_000_000_000
+
+/// pnyx answers a lease call at once. These bound a hung compositor, the second one on the way out.
+priv const LEASE_REPLY_MS: u64 = 5_000
+priv const LEASE_EXIT_MS: u64 = 500
+
+/// A lease call is never given up halfway, because its outcome decides what is still held down.
+priv fn lease_call(path: str, method: str, params: str, limit_ms: u64) -> jsonrpc.Response
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys } fails { DesktopError }
+{
+    let until = monotonic_ms() + limit_ms
+    bleed_call(path, method, params, { => monotonic_ms() >= until }) catch {
+        DesktopError.Cancelled { .. } => fail .Io { detail: "no answer to '$method' within $limit_ms ms" }
+        e => fail e
+    }
+}
+
+/// Whether pnyx gave this socket's World a seat of its own in the human World. Unreachable is no answer, so it is asked again.
+priv fn ask_human_seat(path: str, leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>, cancelled: () -> bool) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
+{
+    if leases.with_mutex({ mut s => s.human_seat.lookup(path) }) is .Some(known) { return known }
+    let seated = match (try bleed_call(path, "seats", r#"{"world_id":1}"#, cancelled)) {
+        .Ok(response) => if (try bleed_result<PnyxSeatsReply>(response)) is .Ok(r) { r.seats.any { s => s.mine && !s.primary } } else { false }
+        .Err(.Io { .. }) | .Err(.Cancelled { .. }) => return false
+        .Err(_) => false
+    }
+    leases.with_mutex { mut s => s.human_seat.insert(path.clone(), seated) }
+    seated
+}
+
+priv fn cached_leases(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>) -> Vec<(u64, str, u64)> {
+    leases.with_mutex { mut s => [(win_id, entry.path.clone(), entry.grant_id) for (win_id, entry) in s.grants.entries()] }
+}
+
+priv fn renew_leases(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
+{
+    for (win_id, path, grant_id) in cached_leases(leases) {
+        let params = std.json.encode(PnyxLeaseRenew { grant_id, ttl_ms: LEASE_TTL_MS })
+        let answer = try lease_call(path, "input_lease_renew", params, LEASE_REPLY_MS)
+        if answer is .Ok(response) && response.error() is .Some(_) {
+            leases.with_mutex { mut s =>
+                if s.grants.get_view(win_id) is .Some(entry) && entry.grant_id == grant_id { let _ = s.grants.remove(win_id) }
+            }
+        }
+    }
+}
+
+/// pnyx keeps a lease past its connection, so a worker that ends gives back what it took.
+priv fn release_leases(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
+{
+    for (_, path, grant_id) in cached_leases(leases) {
+        // A compositor that is gone took its leases along.
+        if (try lease_call(path, "input_lease_release", std.json.encode(PnyxLeaseRelease { grant_id }), LEASE_EXIT_MS)) is .Err(_) { break }
+    }
+    leases.with_mutex { mut s => s.grants.clear() }
+}
+
+priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>, state: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
+{
+    let leases = std.sync.Shared.new_mutex(PnyxLeaseState {})
+    defer leases.release_mutex()
+    serve_bleed_worker(requests, state, leases)
+    release_leases(leases)
+}
+
+priv fn run_cancelled(state: std.sync.Shared<std.sync.Atomic<u64>>) -> bool { state.with(|a| a.load(.Acquire)) % 4 == 2 }
+
+/// Several workers may serve the same requests. They share `leases`, and who started them releases those at the end.
+priv fn serve_bleed_worker(requests: std.sync.Channel<BleedRequest>, state: std.sync.Shared<std.sync.Atomic<u64>>,
+    leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
+{
     loop {
-        let request = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let request = match move requests.recv_timeout(LEASE_RENEW_NS) {
+            .Ok(next) => move next
+            .Err(.Timeout) => { renew_leases(leases); continue }
+            .Err(.Closed) => return
+        }
         match move request {
             .Call { path, method, params, reply } => {
-                let _ = reply.send(try bleed_call(path, method, params, { => state.with(|a| a.load(.Acquire)) % 4 == 2 }))
+                let answer: Result<jsonrpc.Response, DesktopError> = if !method.starts_with("input_lease_") {
+                    try bleed_call(path, method, params, { => run_cancelled(state) })
+                } else if run_cancelled(state) && method != "input_lease_release" {
+                    .Err(.Cancelled {})
+                } else { try lease_call(path, method, params, LEASE_REPLY_MS) }
+                let _ = reply.send(answer)
+                reply.release()
+            }
+            .HasHumanSeat { path, reply } => {
+                let _ = reply.send(ask_human_seat(path, leases, { => run_cancelled(state) }))
+                reply.release()
+            }
+            .LeaseGet { win_id, reply } => {
+                let _ = reply.send(leases.with_mutex { mut s => s.grants.lookup(win_id) })
+                reply.release()
+            }
+            .LeasePut { win_id, entry, reply } => {
+                leases.with_mutex { mut s => s.grants.insert(win_id, entry.clone()) }
+                let _ = reply.send(())
+                reply.release()
+            }
+            .LeaseDrop { win_id, reply } => {
+                leases.with_mutex { mut s => { let _ = s.grants.remove(win_id) } }
+                let _ = reply.send(())
                 reply.release()
             }
             .Shot { path, win_id, reply } => {
-                let _ = reply.send(try bleed_shot(path, win_id, { => state.with(|a| a.load(.Acquire)) % 4 == 2 }))
+                let _ = reply.send(try bleed_shot(path, win_id, { => run_cancelled(state) }))
                 reply.release()
             }
         }
@@ -293,12 +510,38 @@ priv layer BleedTransportLive(requests: std.sync.Channel<BleedRequest>): BleedTr
         let answer = ch.recv() catch { _ => fail .Io { detail: "bleed transport closed" } }
         answer?
     }
+    fn has_human_seat(path: str) -> bool {
+        let ch = std.sync.Channel.new<bool>(1)
+        defer ch.release()
+        if (try submit_bleed(requests, .HasHumanSeat { path: path.clone(), reply: ch.sink() })) is .Err(_) { return false }
+        ch.recv() ?? false
+    }
+    fn lease_get(win_id: u64) -> Option<PnyxLeaseEntry> {
+        let ch = std.sync.Channel.new<Option<PnyxLeaseEntry>>(1)
+        defer ch.release()
+        if (try submit_bleed(requests, .LeaseGet { win_id, reply: ch.sink() })) is .Err(_) { return .None }
+        ch.recv() ?? .None
+    }
+    fn lease_put(win_id: u64, entry: PnyxLeaseEntry) {
+        let ch = std.sync.Channel.new<()>(1)
+        defer ch.release()
+        if (try submit_bleed(requests, .LeasePut { win_id, entry: entry.clone(), reply: ch.sink() })) is .Ok(_) { ch.recv() ?? () }
+    }
+    fn lease_drop(win_id: u64) {
+        let ch = std.sync.Channel.new<()>(1)
+        defer ch.release()
+        if (try submit_bleed(requests, .LeaseDrop { win_id, reply: ch.sink() })) is .Ok(_) { ch.recv() ?? () }
+    }
 }
 
 priv fn discard_bleed_request(move request: BleedRequest) {
     match move request {
         .Call { reply, .. } => reply.release()
         .Shot { reply, .. } => reply.release()
+        .HasHumanSeat { reply, .. } => reply.release()
+        .LeaseGet { reply, .. } => reply.release()
+        .LeasePut { reply, .. } => reply.release()
+        .LeaseDrop { reply, .. } => reply.release()
     }
 }
 

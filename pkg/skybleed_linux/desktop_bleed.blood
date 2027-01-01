@@ -1,7 +1,8 @@
-/// Native compositor backend. The World is chosen by the socket, never by a desktop caller.
+/// Native compositor backend, for pnyx. The World is chosen by the socket, never by a desktop caller. An agent reaches its own
+/// World by `input_batch`, and windows of the human World by leases on its own seat there.
 namespace skybleed
 
-pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
+pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport, std.sys.Clock } {
     fn caps() -> DesktopCaps {
         DesktopCaps { freshness: .Atomic, capture: .WindowBuffer, damage: .CompositorSeq, seat: .PerTarget,
             popups: .Composited, max_concurrent_targets: 64, batch_scoped_input: true }
@@ -24,7 +25,14 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
         let (since_seq, before) = bleed_basis(win_id, since)?
         let wait: BleedWait = if quiet_ms == 0 { .WaitDamage { win_id, since_seq, timeout_ms } }
             else { .WaitIdle { win_id, quiet_ms, timeout_ms } }
-        let result: BleedWaited = bleed_result(BleedTransport.call(socket_path, "wait", std.json.encode(wait))?)?
+        let result: BleedWaited = match (try BleedTransport.call(socket_path, "wait", std.json.encode(wait))) {
+            .Ok(response) => bleed_result(response)?
+            // pnyx waits for an agent in its own World alone, seat or not.
+            .Err(e) => {
+                if !(e is .NotFound { .. }) || !BleedTransport.has_human_seat(socket_path) { fail e.clone() }
+                watch_window(socket_path, win_id, since_seq, quiet_ms, timeout_ms)?
+            }
+        }
         if result.win_id != .Some(win_id) { fail .NotFound { detail: "window $win_id disappeared" } }
         if result.damage_seq < since_seq { fail .InvalidToken { detail: "future sequence for $win_id" } }
         if result.damage_seq == since_seq {
@@ -36,7 +44,7 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
         let overflow = grid != before || seq != since_seq + 1 || rects.is_empty()
         let damage: Vec<Rect> = if overflow { [Rect { x: 0, y: 0, width: frame.width, height: frame.height }] } else {
             let scale = bleed_scale(grid)
-            [scale.pixels(r) for r in rects]
+            [frame_rect(scale, r) for r in rects]
         }
         let changed = [r for r in damage if !ignore.any(|mask| rect_holds(mask, r))]
         let ignored = changed.is_empty()
@@ -52,6 +60,7 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
         if bleed_grid(window, output_scale, grid.width, grid.height) != grid && !events.all(|e| e is .Release { .. }) {
             return .Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: grid.width, height: grid.height }], now: basis.clone() }
         }
+        if world_id == 1 && BleedTransport.has_human_seat(socket_path) { return leased_act(socket_path, win_id, seq, grid, events, guard)? }
         let scale = bleed_scale(grid)
         let plan = bleed_plan(world_id, events)?
         scale.points(mut plan.steps)
@@ -197,7 +206,7 @@ priv fn BleedScale.logical(s: BleedScale, r: Rect, inward: bool) -> Rect {
     Rect { x, y, width, height }
 }
 
-priv fn BleedScale.pixels(s: BleedScale, r: Rect) -> Rect {
+priv fn frame_rect(s: BleedScale, r: Rect) -> Rect {
     let inverse = BleedScale { sx: 1.0 / s.sx, sy: 1.0 / s.sy }
     inverse.logical(r, false)
 }
@@ -262,7 +271,7 @@ priv fn room_around(taken: Vec<Rect>) -> Vec<BleedRect> {
 priv fn bleed_aborted(result: BleedApplied, applied: u64, now: FrameToken, scale: BleedScale) -> InputOutcome {
     let why = result.reason.clone() ?? "batch aborted"
     if why is "stale" | "future sequence" {
-        return .Stale { applied, changed: [scale.pixels(from_bleed_rect(r)) for r in result.stale_rects], now: now.clone() }
+        return .Stale { applied, changed: [frame_rect(scale, from_bleed_rect(r)) for r in result.stale_rects], now: now.clone() }
     }
     if why == "takeover" || why.contains("has taken over") || why.contains("session locked") {
         return .Locked { applied, reason: why }
@@ -282,8 +291,8 @@ priv struct BleedPlan {
 /// How many events are whole after `count` steps.
 priv fn whole_events(p: BleedPlan, count: u64) -> u64 { [end for end in p.ends if end <= count].len() }
 
-/// Reuses the evdev expansion shared by the virtual devices. The compositor owns its modifier state and accepts UTF-8 directly.
-priv fn bleed_plan(world_id: u64, events: Vec<DesktopEvent>) -> BleedPlan fails { DesktopError } {
+/// A batch, or an act on a leased window, holds nothing beyond its end.
+priv fn check_paired(events: Vec<DesktopEvent>) fails { DesktopError } {
     check_holds(events)?
     for i in 0..events.len() {
         if events[i] is .Hold { key, button, .. } {
@@ -293,6 +302,11 @@ priv fn bleed_plan(world_id: u64, events: Vec<DesktopEvent>) -> BleedPlan fails 
             if !paired { fail .Unsupported { detail: "bleed holds require a matching release in the same input batch" } }
         }
     }
+}
+
+/// Reuses the evdev expansion shared by the virtual devices. The compositor owns its modifier state and accepts UTF-8 directly.
+priv fn bleed_plan(world_id: u64, events: Vec<DesktopEvent>) -> BleedPlan fails { DesktopError } {
+    check_paired(events)?
     let plan = BleedPlan {}
     let settle_ns: i64 = 0
     for event in events {

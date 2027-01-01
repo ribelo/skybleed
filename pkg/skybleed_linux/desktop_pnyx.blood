@@ -1,0 +1,376 @@
+/// Input on windows of the human World, by leases on the seat that pnyx gives an agent there. The human keeps the other seat.
+/// A lease outlives the act: pnyx draws the agent's border and cursor for as long as it lasts.
+namespace skybleed
+
+/// Between two moves of a stroke, so that the cursor of pnyx gets one for every frame at 60 Hz.
+priv const GLIDE_STEP_MS: u64 = 14
+
+/// The farthest the cursor jumps in one move of a drag, in logical pixels.
+priv const GLIDE_STRIDE: f64 = 32.0
+
+/// What pnyx types in one batch.
+priv const LEASE_TEXT_LIMIT: u64 = 4096
+
+/// The most events of one batch.
+priv const LEASE_EVENT_LIMIT: u64 = 256
+
+/// How long an act waits for another one of the same agent, which a drag or a path may keep busy.
+priv const LEASE_WAIT_MS: u64 = 5_000
+
+/// Between two looks at the sequence of a window in the human World.
+priv const WATCH_EVERY_MS: u64 = 16
+
+/// How often an act goes on after changes that all lie outside its guarded rectangles.
+priv const LEASE_REBASES: u64 = 3
+
+priv fn leased_pointer(kind: str, p: Pt, button: str = "left", clicks: u32 = 1) -> PnyxLeasedEvent {
+    PnyxLeasedEvent { kind: "pointer", pointer_kind: kind.clone(), x: p.x, y: p.y, button: button.clone(), clicks }
+}
+
+/// The batches for `events`: for each the event it belongs to, the nanoseconds to wait before it, and its input.
+priv fn lease_plan(events: Vec<DesktopEvent>, scale: BleedScale) -> Vec<(u64, u64, Vec<PnyxLeasedEvent>)> fails { DesktopError } {
+    check_paired(events)?
+    let plan: Vec<(u64, u64, Vec<PnyxLeasedEvent>)> = []
+    let settle_ns: u64 = 0
+    // pnyx takes a point for every button, and a hold may leave it to the last one.
+    let last: Option<Pt> = .None
+    for i in 0..events.len() {
+        let event = events[i]
+        let pause = if event is .Key { .. } | .Type { .. } { settle_ns } else { 0 }
+        settle_ns = match event {
+            .Click { .. } => CLICK_FOCUS_NS.to_u64()
+            .Key { mods, .. } if !mods.is_empty() => CHORD_SETTLE_NS.to_u64()
+            _ => 0
+        }
+        match event {
+            .Move { x, y } => {
+                last = .Some(lease_point(scale, x, y))
+                plan.push((i, pause, [leased_pointer("move", lease_point(scale, x, y))]))
+            }
+            .Click { x, y, button, clicks } => {
+                let _ = button_code(button) catch { e => fail wl_failed(e) }
+                let p = lease_point(scale, x, y)
+                last = .Some(p)
+                let batch: Vec<PnyxLeasedEvent> = [leased_pointer("move", p)]
+                let left = clicks
+                while left > 0 {
+                    let count = std.num.min(left, 3)
+                    batch.push(leased_pointer("click", p, button, count))
+                    left -= count
+                }
+                plan.push((i, pause, batch))
+            }
+            .Drag { x1, y1, x2, y2, button, steps } => {
+                let (from, to) = (lease_point(scale, x1, y1), lease_point(scale, x2, y2))
+                let strides = std.num.clamp(lease_distance(from, to) / GLIDE_STRIDE, 0.0, MAX_DRAG_STEPS.to_f64())
+                let moves = drag_moves(std.num.max(steps, std.f64.ceil(strides).to_u32()))
+                push_stroke(mut plan, i, glide([from, to], moves.to_u64()), button, GLIDE_STEP_MS * 1_000_000)?
+                last = .Some(to)
+            }
+            .Path { points, button, duration_ms } => {
+                if points.len() < 2 { fail .Protocol { detail: "a path needs at least 2 points" } }
+                let segment = path_step_ms(points.len(), duration_ms)
+                let parts = std.num.max(segment / GLIDE_STEP_MS, 1)
+                let scaled = [lease_point(scale, p.x, p.y) for p in points]
+                push_stroke(mut plan, i, glide(scaled, parts), button, segment * 1_000_000 / parts)?
+                last = .Some(scaled[scaled.len() - 1])
+            }
+            .Scroll { x, y, dx, dy } => {
+                let _ = (tenths(dx)?, tenths(dy)?)
+                last = .Some(lease_point(scale, x, y))
+                plan.push((i, pause, [PnyxLeasedEvent { dx, dy, ..leased_pointer("scroll", lease_point(scale, x, y)) }]))
+            }
+            .Key { key, mods } => {
+                // Refuses what pnyx has no key for before anything is sent.
+                let _ = chord_moves(key, mods) catch { e => fail wl_failed(e) }
+                let (name, shift) = lease_key(key)
+                let held = [alias_of(m, MOD_ALIASES) ?? m.clone() for m in mods]
+                if shift && !held.contains("Shift") { held.push("Shift") }
+                plan.push((i, pause, [PnyxLeasedEvent { kind: "focus" }, PnyxLeasedEvent { kind: "key", key: name, mods: held }]))
+            }
+            .Type { text, .. } => {
+                let from: u64 = 0
+                while from < text.len() {
+                    let end = std.num.min(from + LEASE_TEXT_LIMIT, text.len())
+                    while !text.is_char_boundary(end) { end -= 1 }
+                    plan.push((i, if from == 0 { pause } else { 0 }, [PnyxLeasedEvent { kind: "focus" }, PnyxLeasedEvent { kind: "type", text: text[from..end].clone() }]))
+                    from = end
+                }
+            }
+            .Hold { key, button, x, y } | .Release { key, button, x, y } => {
+                let down = event is .Hold { .. }
+                if x is .Some(px) && y is .Some(py) { last = .Some(lease_point(scale, px, py)) }
+                if key is .Some(k) {
+                    let _ = hold_keycode(k) catch { e => fail wl_failed(e) }
+                    let (name, _) = lease_key(k)
+                    plan.push((i, pause, [PnyxLeasedEvent { kind: "focus" }, PnyxLeasedEvent { kind: "key", key: name, action: if down { "down" } else { "up" } }]))
+                } else if button is .Some(b) {
+                    let _ = button_code(b) catch { e => fail wl_failed(e) }
+                    let .Some(p) = last else { fail .Unsupported { detail: "pnyx holds a button only at a point" } }
+                    plan.push((i, pause, [leased_pointer("move", p), leased_pointer(if down { "down" } else { "up" }, p, b)]))
+                }
+            }
+        }
+    }
+    plan
+}
+
+priv fn lease_point(scale: BleedScale, x: f64, y: f64) -> Pt { Pt { x: x * scale.sx, y: y * scale.sy } }
+
+priv fn lease_distance(a: Pt, b: Pt) -> f64 { std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)) }
+
+/// `points` with each way between two of them in `parts` equal ones.
+priv fn glide(points: Vec<Pt>, parts: u64) -> Vec<Pt> {
+    let out: Vec<Pt> = [points[0]]
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        for k in 1..parts {
+            let done = k.to_f64() / parts.to_f64()
+            out.push(Pt { x: a.x + (b.x - a.x) * done, y: a.y + (b.y - a.y) * done })
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// A press at the first of `points`, a batch for every move, and the release.
+priv fn push_stroke(mut plan: Vec<(u64, u64, Vec<PnyxLeasedEvent>)>, index: u64, points: Vec<Pt>, button: str, step_ns: u64) fails { DesktopError } {
+    let _ = button_code(button) catch { e => fail wl_failed(e) }
+    plan.push((index, 0, [leased_pointer("move", points[0]), leased_pointer("down", points[0], button)]))
+    for p in points.slice(1, points.len()) { plan.push((index, step_ns, [leased_pointer("move", p)])) }
+    plan.push((index, step_ns, [leased_pointer("up", points[points.len() - 1], button)]))
+}
+
+/// The name that pnyx has for `key`, and whether a US keyboard needs Shift for it.
+priv fn lease_key(key: str) -> (str, bool) {
+    if key.len() != 1 { return (alias_of(key, KEY_ALIASES) ?? alias_of(key, MOD_ALIASES) ?? key.clone(), false) }
+    let c = key.byte(0)
+    match c {
+        '\n' => return ("Return", false)
+        '\t' => return ("Tab", false)
+        ' ' => return ("Space", false)
+        _ => ()
+    }
+    let pairs = std.bytes.of_str(SHIFTED)
+    for i in 0..pairs.len() / 2 {
+        if pairs[i * 2] == c { return (std.text.from_utf8_lossy([pairs[i * 2 + 1]]), true) }
+    }
+    (std.text.from_utf8_lossy([lower_byte(c)]), lower_byte(c) != c)
+}
+
+/// What a lease must allow for `plan`. A family comes whole, so that a click after a scroll needs no other lease. Text has keys on
+/// pnyx up to U+FFFF, and only what lies beyond takes a client with a text input.
+priv fn lease_classes(plan: Vec<(u64, u64, Vec<PnyxLeasedEvent>)>) -> Vec<str> {
+    let classes: Vec<str> = []
+    let add: fn(mut Vec<str>, Vec<str>) = { mut all, more => for c in more { if !all.contains(c) { all.push(c.clone()) } } }
+    for (_, _, batch) in plan {
+        for e in batch {
+            if e.kind == "pointer" { add(mut classes, ["motion", "buttons", "scroll"]) } else { add(mut classes, ["focus", "keys"]) }
+            for c in e.text.chars() { if c > '\u{FFFF}' { add(mut classes, ["text"]) } }
+        }
+    }
+    classes
+}
+
+/// Gives up a lease, which lets go of all that it holds down.
+priv fn lease_release(path: str, grant_id: u64) -> bool needs { BleedTransport } {
+    let answer = try BleedTransport.call(path, "input_lease_release", std.json.encode(PnyxLeaseRelease { grant_id }))
+    answer is .Ok(response) && response.error().is_none()
+}
+
+/// A lease on `win_id` that allows `classes`: the one in hand, renewed, or a new one. It is the caller's until put back, so that
+/// no other act gives it up meanwhile.
+priv fn lease_grant(path: str, win_id: u64, classes: Vec<str>) -> PnyxLeaseEntry
+    needs { BleedTransport, std.sys.Clock } fails { DesktopError, jsonrpc.RpcError }
+{
+    let wanted = classes.clone()
+    if BleedTransport.lease_get(win_id) is .Some(entry) && entry.path == path {
+        BleedTransport.lease_drop(win_id)
+        if classes.all(|c| entry.classes.contains(c)) {
+            let renewed = BleedTransport.call(path, "input_lease_renew", std.json.encode(PnyxLeaseRenew { grant_id: entry.grant_id, ttl_ms: LEASE_TTL_MS }))?
+            let .Some(e) = renewed.error() else { return entry.clone() }
+            if e.code != PNYX_LEASE_ENDED { fail e.clone() }
+        } else {
+            for c in entry.classes { if !wanted.contains(c) { wanted.push(c.clone()) } }
+            let _ = lease_release(path, entry.grant_id)
+        }
+    }
+    let request = std.json.encode(PnyxLeaseAcquire { win_id, classes: wanted.clone(), ttl_ms: LEASE_TTL_MS })
+    let until = monotonic_ms() + LEASE_WAIT_MS
+    loop {
+        let response = BleedTransport.call(path, "input_lease_acquire", request)?
+        let .Some(e) = response.error() else {
+            let lease: PnyxLeaseReply = bleed_result(response)?
+            return PnyxLeaseEntry { path: path.clone(), grant_id: lease.grant_id, classes: wanted }
+        }
+        // The seat leases one window at a time. Moving on gives up the one before, or waits for the act that is at it.
+        let own = e.code == PNYX_LEASE_CONFLICT && (e.data ?? "").contains(r#""holder":"self""#)
+        if !own || monotonic_ms() >= until { fail e.clone() }
+        if !release_others(path, win_id)? { std.sys.Clock.sleep(std.time.Duration { ns: (GLIDE_STEP_MS * 1_000_000).to_i64() }) }
+    }
+}
+
+/// Whether there was another lease to give up.
+priv fn release_others(path: str, win_id: u64) -> bool needs { BleedTransport } fails { DesktopError } {
+    let released = false
+    for w in bleed_windows(path, 1)? {
+        if w.win_id == win_id || w.world_id != 1 { continue }
+        if BleedTransport.lease_get(w.win_id) is .Some(entry) && entry.path == path {
+            BleedTransport.lease_drop(w.win_id)
+            if lease_release(path, entry.grant_id) { released = true }
+        }
+    }
+    released
+}
+
+/// What an error of pnyx comes to when `applied` events went before it.
+priv fn lease_refused(e: jsonrpc.RpcError, applied: u64) -> InputOutcome fails { DesktopError } {
+    let why = if e.data is .Some(data) { "${e.message}: $data" } else { e.message.clone() }
+    match e.code {
+        BLEED_PENDING_PERMISSION => .Locked { applied, reason: bleed_permission(e) }
+        BLEED_BLOCKED_BY_TAKEOVER | PNYX_LEASE_CONFLICT | PNYX_LEASE_ENDED => .Locked { applied, reason: why }
+        PNYX_NOT_LEASABLE if why.contains("session_locked") || why.contains("blocked") || why.contains("owner_world_frozen") => .Locked { applied, reason: why }
+        PNYX_NOT_LEASABLE | PNYX_NOT_BOUND => fail .Unsupported { detail: why }
+        BLEED_UNKNOWN_WINDOW | BLEED_UNKNOWN_WORLD => .TargetLost { applied, why }
+        _ => fail bleed_error(e)
+    }
+}
+
+/// Waits on the sequence that `windows` tells, as `wait` of pnyx does: for a change since `since_seq`, or for `quiet_ms` without one.
+priv fn watch_window(path: str, win_id: u64, since_seq: u64, quiet_ms: u64, timeout_ms: u64) -> BleedWaited
+    needs { BleedTransport, std.sys.Clock } fails { DesktopError }
+{
+    let start = monotonic_ms()
+    let (seq, still_from) = (since_seq, start)
+    loop {
+        let now = monotonic_ms()
+        let pause = std.num.min(WATCH_EVERY_MS, std.num.min((still_from + quiet_ms).saturating_sub(now), (start + timeout_ms).saturating_sub(now)))
+        if pause > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (pause * 1_000_000).to_i64() }) }
+        let (window, _) = bleed_window(path, win_id)?
+        now = monotonic_ms()
+        if window.damage_seq != seq { seq = window.damage_seq; still_from = now }
+        let satisfied = if quiet_ms == 0 { seq > since_seq } else { now - still_from >= quiet_ms }
+        if satisfied || now - start >= timeout_ms { return BleedWaited { satisfied, win_id: .Some(win_id), damage_seq: seq } }
+        if quiet_ms == 0 { std.sys.Clock.sleep(std.time.Duration { ns: (std.num.min(WATCH_EVERY_MS, start + timeout_ms - now) * 1_000_000).to_i64() }) }
+    }
+}
+
+priv fn rects_meet(a: Rect, b: Rect) -> bool {
+    a.x.to_i64() < b.x.to_i64() + b.width.to_i64() && b.x.to_i64() < a.x.to_i64() + a.width.to_i64() &&
+        a.y.to_i64() < b.y.to_i64() + b.height.to_i64() && b.y.to_i64() < a.y.to_i64() + a.height.to_i64()
+}
+
+/// Whether a change of `r` is one that `guard` looks out for.
+priv fn guard_minds(guard: InputGuard, r: Rect) -> bool {
+    match guard {
+        .None => false
+        .WholeTarget => true
+        .Region { rects, ignore } => !ignore.any(|mask| rect_holds(mask, r)) && (rects.is_empty() || rects.any(|g| rects_meet(padded(g), r)))
+    }
+}
+
+/// A lease guards the whole window by its sequence. What one commit changed elsewhere is no matter for a guarded region, and the
+/// act goes on from the sequence this gives. More commits than one have no known extent.
+priv fn lease_rebase(path: str, win_id: u64, seq: u64, grid: BleedGrid, guard: InputGuard) -> Result<u64, InputOutcome>
+    needs { BleedTransport } fails { DesktopError }
+{
+    let (frame, damage) = bleed_capture(path, win_id)?
+    let (latest, now) = bleed_basis(win_id, frame.token)?
+    let scale = bleed_scale(grid)
+    let known = now == grid && latest == seq + 1 && !damage.is_empty()
+    let changed: Vec<Rect> = if known { [frame_rect(scale, r) for r in damage] } else { [Rect { x: 0, y: 0, width: frame.width, height: frame.height }] }
+    if known && !changed.any(|r| guard_minds(guard, r)) { .Ok(latest) } else { .Err(.Stale { applied: 0, changed, now: frame.token }) }
+}
+
+/// Whether `batch` is one move of a stroke.
+priv fn is_glide(pause_ns: u64, batch: Vec<PnyxLeasedEvent>) -> bool { pause_ns > 0 && batch.len() == 1 && batch[0].pointer_kind == "move" }
+
+/// Keeps track of what is down after `batch`.
+priv fn note_held(mut held: Vec<str>, batch: Vec<PnyxLeasedEvent>) {
+    for e in batch {
+        let (name, change) = if e.kind == "key" { (e.key.clone(), e.action.clone()) } else if e.kind == "pointer" { (e.button.clone(), e.pointer_kind.clone()) } else { continue }
+        if change == "down" { held.push(name) } else if change == "up" { held.retain { h => h != name } }
+    }
+}
+
+priv fn leased_act(path: str, win_id: u64, basis_seq: u64, grid: BleedGrid, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
+    needs { BleedTransport, std.sys.Clock } fails { DesktopError }
+{
+    let plan = lease_plan(events, bleed_scale(grid))?
+    let proof: FreshnessProof = if guard is .None { .Unchecked } else { .Atomic }
+    let seq = basis_seq
+    if plan.is_empty() { return .Applied { applied: events.len(), proof, now: bleed_frame_token(win_id, seq, grid) } }
+    let classes = lease_classes(plan)
+    let lease = lease_grant(path, win_id, classes) catch {
+        jsonrpc.RpcError { code, message, data } => return lease_refused(jsonrpc.RpcError { code, message: message.clone(), data: data.clone() }, 0)?
+        e => fail e
+    }
+    // Only the release of the lease lets go of what an earlier batch pressed when the act breaks off.
+    let held: Vec<str> = []
+    let ended = false
+    defer { if !held.is_empty() { let _ = lease_release(path, lease.grant_id) } else if !ended { BleedTransport.lease_put(win_id, lease) } }
+    let (rebases, renewed) = (0u64, false)
+    let (due, renewed_at) = (std.sys.Clock.now(), std.sys.Clock.now())
+    let sent: u64 = 0
+    while sent < plan.len() {
+        let (index, pause_ns, batch) = plan[sent].clone()
+        let gliding = is_glide(pause_ns, batch)
+        due = (if gliding { due } else { std.sys.Clock.now() }) + pause_ns
+        let spare = due.saturating_sub(std.sys.Clock.now())
+        if spare > 0 { std.sys.Clock.sleep(std.time.Duration { ns: spare.to_i64() }) }
+        let now = std.sys.Clock.now()
+        // A compositor at less than 60 Hz answers later than the next move is due. What is overdue goes along, so that the stroke
+        // keeps both its points and its duration.
+        let taken: u64 = 1
+        while gliding && sent + taken < plan.len() && batch.len() < LEASE_EVENT_LIMIT {
+            let (_, more_ns, more) = plan[sent + taken].clone()
+            if !is_glide(more_ns, more) || due + more_ns > now { break }
+            due += more_ns
+            batch.push(more[0].clone())
+            taken += 1
+        }
+        if now - renewed_at > LEASE_RENEW_NS {
+            // A lease that is over shows in the next batch.
+            if (try BleedTransport.call(path, "input_lease_renew", std.json.encode(PnyxLeaseRenew { grant_id: lease.grant_id, ttl_ms: LEASE_TTL_MS }))) is .Ok(_) { renewed_at = now }
+        }
+        let request = PnyxLeaseBatch { grant_id: lease.grant_id, expect_seq: if sent == 0 && !(guard is .None) { .Some(seq) } else { .None }, events: batch.clone() }
+        let response = BleedTransport.call(path, "input_lease_batch", std.json.encode(request)) catch {
+            DesktopError.Cancelled { .. } => fail .Cancelled { released: held.clone() }
+            e => fail e
+        }
+        if response.error() is .Some(e) {
+            if e.code == PNYX_STALE && sent == 0 {
+                match lease_rebase(path, win_id, seq, grid, guard)? {
+                    .Ok(latest) if rebases < LEASE_REBASES => { seq = latest; rebases += 1; continue }
+                    .Ok(latest) => return .Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: grid.width, height: grid.height }], now: bleed_frame_token(win_id, latest, grid) }
+                    .Err(stale) => return stale.clone()
+                }
+            }
+            ended = e.code == PNYX_LEASE_ENDED
+            if !ended || renewed || !held.is_empty() { return lease_refused(e, index)? }
+        } else {
+            let reply: PnyxLeaseBatchReply = bleed_result(response)?
+            seq = reply.seq
+            if reply.refused is .Some(r) {
+                ended = r.reason == "ended"
+                    if !ended || renewed || !held.is_empty() || reply.applied > 0 {
+                    if r.reason is "ended" | "busy" { return .Locked { applied: index, reason: "pnyx: ${r.reason}" } }
+                    if index == 0 && r.reason is "no_text_sink" | "unheard" { fail .Unsupported { detail: "the window takes no such input: ${r.reason}" } }
+                    return .TargetLost { applied: index, why: "pnyx: ${r.reason}" }
+                }
+            } else if reply.applied != batch.len() { fail .Protocol { detail: "invalid applied count ${reply.applied} for ${batch.len()} events" } }
+        }
+        if ended {
+            renewed = true
+            lease = lease_grant(path, win_id, classes) catch {
+                jsonrpc.RpcError { code, message, data } => return lease_refused(jsonrpc.RpcError { code, message: message.clone(), data: data.clone() }, index)?
+                e => fail e
+            }
+            ended = false
+            continue
+        }
+        note_held(mut held, batch)
+        sent += taken
+    }
+    .Applied { applied: events.len(), proof, now: bleed_frame_token(win_id, seq, grid) }
+}

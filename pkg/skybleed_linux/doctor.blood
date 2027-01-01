@@ -79,7 +79,7 @@ priv fn doctor(json: bool) -> (str, u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, http.Client }
 {
     let checks: Map<str, bool> = Map.new()
-    for key in ["SKYBLEED_BROKER_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
+    for key in ["SKYBLEED_BROKER_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "ARGOS_SOCKET", "ARGOS_AGENT_SOCKET", "PNYX_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "LIQUID_API_KEY", "OPENAI_API_KEY"] {
         checks.insert(key.clone(), std.sys.Env.var_non_empty(key).is_some())
     }
     let niri = socket_ready(std.sys.Env.var_non_empty("NIRI_SOCKET") ?? "")
@@ -93,6 +93,7 @@ priv fn doctor(json: bool) -> (str, u8)
     checks.insert("hyprland", hyprland)
     checks.insert("argos", argos)
     checks.insert("bleed", bleed)
+    checks.insert("pnyx", bleed)
     let registry = check_registry() ?? RegistryCheck {}
     checks.insert("wayland_registry", registry.connected)
     checks.insert("zwlr_screencopy_manager_v1", registry.zwlr_screencopy_manager_v1)

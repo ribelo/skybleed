@@ -13,6 +13,11 @@ test "connect: preview leaves no directory and equals the atomic install for all
     }
 }
 
+test "connect: pnyx registers under its own name" {
+    assert server_args(.Bleed { socket: .Some("/p") }) == ["mcp", "--backend", "pnyx", "--pnyx-socket", "/p"]
+    assert server_args(.Bleed { socket: .None }) == ["mcp", "--backend", "pnyx"]
+}
+
 test "connect: JSON preserves keys, other servers and existing skybleed environment" {
     let source = r#"{"user":"Test","mcpServers":{"other":{"command":"custom"},"skybleed":{"env":{"K":"V"},"command":"old"}}}"#
     let merged = std.json.Value.parse(merge_json_config(source, ["mcp"], false)?)?

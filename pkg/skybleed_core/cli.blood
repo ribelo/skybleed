@@ -5,7 +5,8 @@ priv const LINUX_SESSION_HELP: str = """
     SESSION is the desktop to act on. Without any of it, that is the niri session you are in.
       --backend hyprland [--hyprland-socket PATH] [--wayland-display NAME|PATH], instead of HYPRLAND_INSTANCE_SIGNATURE and WAYLAND_DISPLAY
       --backend niri [--niri-socket PATH] [--wayland-display NAME|PATH], instead of NIRI_SOCKET and WAYLAND_DISPLAY
-      --backend bleed [--bleed-socket PATH], otherwise BLEED_SOCKET or XDG_RUNTIME_DIR/bleed-ctl.sock
+      --backend pnyx [--pnyx-socket PATH], otherwise PNYX_SOCKET, BLEED_SOCKET or XDG_RUNTIME_DIR/pnyx-ctl.sock, or else bleed-ctl.sock.
+        bleed and --bleed-socket are other names of the same
       --broker PATH or --backend broker with SKYBLEED_BROKER_SOCKET
       [--backend argos] --socket PATH or --argos-socket PATH, the agent.sock of an argos session
     """
@@ -34,7 +35,7 @@ pub fn cli_usage(session_help: str = LINUX_SESSION_HELP) -> str {
       replay [SESSION] [--annotate] --plan FILE [--slot name=value]... [--target ID] [--allow-d1] [--journal FILE]
       report --journal FILE [--json]
       journal --path FILE
-      mcp [SESSION] [--annotate] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+      mcp [SESSION] [--target ID] [--annotate] [--journal PATH] [MODELS] [--escalate small|ultra|none]
 
     """
     let details = """
@@ -46,7 +47,7 @@ pub fn cli_usage(session_help: str = LINUX_SESSION_HELP) -> str {
     Without either, do asks the model ultra, and the others ask small.
 
     ID is one that targets lists, such as output:DP-4, niri:12, hyprland:0xabc or win:1. Without --target it is the first one with the
-    focus, which in niri is the output, or else the first one. The key of the Liquid API is read from LIQUID_API_KEY. The
+    focus, which in niri is the output, or else the first one. mcp --target serves that one only and hides all others. The key of the Liquid API is read from LIQUID_API_KEY. The
     model local is a server on this computer and needs no key.
 
     run takes plain steps, such as "click One way" "type Warsaw into Where from?" "press Enter". A step is one of
@@ -119,6 +120,7 @@ pub struct McpSetup {
     pub secrets: Option<Vec<str>> = .None
     pub offline: bool = false
     pub journal: Option<str> = .None
+    pub target: Option<TargetId> = .None
     pub model: ModelTier = .Small
     pub escalate: Option<ModelTier> = .Some(.Ultra)
 }
@@ -327,6 +329,7 @@ pub fn parse_cli_args(args: [str], default_backend: str = "niri") -> CliCommand 
             setup: McpSetup {
                 offline: access.offline,
                 journal: options.remove("--journal"),
+                target: take_target(mut options),
                 model,
                 escalate,
             },
@@ -428,7 +431,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
             | "--openai-url" | "--openai-model" | "--config-path" | "--redact-rect"
             | "--socket" | "--broker" | "--argos-socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
-            | "--bleed-socket" | "--hyprland-socket" | "--wayland-display" => match given {
+            | "--pnyx-socket" | "--bleed-socket" | "--hyprland-socket" | "--wayland-display" => match given {
                 .Some(value) => value.clone()
                 .None => {
                     if i == args.len() {
@@ -477,11 +480,11 @@ priv fn take_target(mut options: Map<str, str>) -> Option<TargetId> {
 /// Leave options of other backends unconsumed so the parser refuses them.
 priv fn take_backend(mut options: Map<str, str>, default_backend: str) -> BackendChoice fails { ReflexError } {
     let name = options.remove("--backend") ?? if options.contains("--broker") { "broker" }
-        else if options.contains("--socket") || options.contains("--argos-socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else if options.contains("--hyprland-socket") { "hyprland" } else { default_backend.clone() }
+        else if options.contains("--socket") || options.contains("--argos-socket") { "argos" } else if options.contains("--pnyx-socket") || options.contains("--bleed-socket") { "pnyx" } else if options.contains("--hyprland-socket") { "hyprland" } else { default_backend.clone() }
     match name {
         "win" => .Win
         "macos" => .MacOS
-        "bleed" => .Bleed { socket: optional(mut options, "--bleed-socket")? }
+        "pnyx" | "bleed" => .Bleed { socket: optional(mut options, if options.contains("--pnyx-socket") { "--pnyx-socket" } else { "--bleed-socket" })? }
         "broker" => .Broker { socket: optional(mut options, "--broker")? }
         "argos" => {
             let option = if options.contains("--socket") { "--socket" } else { "--argos-socket" }
@@ -489,7 +492,7 @@ priv fn take_backend(mut options: Map<str, str>, default_backend: str) -> Backen
         }
         "hyprland" => .Hyprland { socket: optional(mut options, "--hyprland-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
         "niri" => .Niri { niri_socket: optional(mut options, "--niri-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
-        _ => fail invalid("a backend is argos, bleed, broker, hyprland, macos, niri or win, not '$name'")
+        _ => fail invalid("a backend is argos, bleed, broker, hyprland, macos, niri, pnyx or win, not '$name'")
     }
 }
 

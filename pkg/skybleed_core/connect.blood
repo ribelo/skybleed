@@ -20,8 +20,8 @@ priv fn server_args(backend: BackendChoice) -> Vec<str> {
         .Broker { socket } => if socket is .Some(path) { ["mcp", "--broker", path.clone()] } else { ["mcp", "--backend", "broker"] }
         .Argos { socket } => ["mcp", "--backend", "argos", "--socket", socket.clone()]
         .Bleed { socket } => {
-            let args: Vec<str> = ["mcp", "--backend", "bleed"]
-            if socket is .Some(path) { args.push("--bleed-socket"); args.push(path.clone()) }
+            let args: Vec<str> = ["mcp", "--backend", "pnyx"]
+            if socket is .Some(path) { args.push("--pnyx-socket"); args.push(path.clone()) }
             args
         }
         .Hyprland { socket, wayland_display } => {

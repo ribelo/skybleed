@@ -319,7 +319,7 @@ priv fn sight_output(backend: BackendChoice, target: TargetId) -> str
 }
 
 priv fn sight_place(backend: BackendChoice, first: SightState) -> SightPlace
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env } fails { DesktopError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env, std.sys.Fs } fails { DesktopError }
 {
     match backend {
         .Bleed { socket } => bleed_place(bleed_socket(socket)?, first)?
@@ -358,7 +358,7 @@ priv fn native_hud(socket: str, target: TargetId, marks: Vec<TimedMark>, now: u6
 }
 
 priv fn native_status(backend: BackendChoice, target: TargetId, label: Option<str>)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env } fails { DesktopError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env, std.sys.Fs } fails { DesktopError }
 {
     let (path, win_id) = match backend {
         .Argos { socket } => (socket.clone(), window_of(target)?)
@@ -381,7 +381,7 @@ priv fn open_sight_wire(path: str) -> SightWire needs { std.sys.Net, std.sys.Uni
 }
 
 priv fn show_until_empty(backend: BackendChoice, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>, first: SightState, standalone: bool = false) -> bool
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env, std.sys.Fs }
 {
     let target = first.target.clone()
     let place = sight_place(backend, first) ?? SightPlace {}
@@ -439,7 +439,7 @@ priv fn show_until_empty(backend: BackendChoice, state: std.sync.Shared<std.sync
 }
 
 priv fn sight_worker(backend: BackendChoice, state: std.sync.Shared<std.sync.Mutex<SightState>>, wake: std.sync.Channel<bool>)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys, std.sys.Env, std.sys.Fs }
 {
     loop {
         if (try wake.recv()).is_err() { return }

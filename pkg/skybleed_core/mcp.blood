@@ -275,7 +275,7 @@ priv fn run_mcp_tool(mut cache: GroundingCache, setup: McpSetup, name: str, args
 {
     try {
         match name {
-            "desktop_annotate" => mcp.Tool.Result.structured(mcp_annotate(decode_args(args)?)?)?
+            "desktop_annotate" => mcp.Tool.Result.structured(mcp_annotate(decode_args(args)?, setup.target)?)?
             "desktop_targets" => {
                 let _: McpTargetsArgs = decode_args(args)?
                 mcp.Tool.Result.structured(desktop_targets()?)?
@@ -651,7 +651,7 @@ priv fn check_mark(mark: AnnotateMark) fails { ReflexError } {
     if mark.kind is .Chip && mark.label.is_none() { fail invalid("Chip needs label") }
 }
 
-priv fn mcp_annotate(a: McpAnnotateArgs) -> SightReply needs { Desktop, Annotate } fails { ReflexError } {
+priv fn mcp_annotate(a: McpAnnotateArgs, only: Option<TargetId>) -> SightReply needs { Desktop, Annotate } fails { ReflexError } {
     let marks = a.marks.clone()
     if a.grid_step is .Some(step) { marks.push(AnnotateMark { kind: .Grid, x: 0, y: 0, step }) }
     if marks.len() > 128 || (marks.is_empty() && !a.clear) { fail invalid("supply 1..128 marks, grid_step or clear") }
@@ -660,5 +660,6 @@ priv fn mcp_annotate(a: McpAnnotateArgs) -> SightReply needs { Desktop, Annotate
         check_mark(mark)?
     }
     let target = if a.target is .Some(id) { TargetId { value: id.clone() } } else if a.clear && marks.is_empty() { TargetId { value: "" } } else { pick_target(.None)? }
+    if !target.value.is_empty() { in_scope(only, target) catch { e => fail .Desktop { err: e } } }
     SightReply { active_marks: Annotate.show(target, marks, a.clear), backend: Annotate.backend() }
 }

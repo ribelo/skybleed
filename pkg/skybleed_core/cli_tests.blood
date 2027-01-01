@@ -21,6 +21,10 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
         (["--hyprland-socket=/h", "--wayland-display=w"], .Hyprland { socket: .Some("/h"), wayland_display: .Some("w") }),
         (["--backend", "bleed"], .Bleed { socket: .None }),
         (["--bleed-socket=/b"], .Bleed { socket: .Some("/b") }),
+        (["--backend", "pnyx"], .Bleed { socket: .None }),
+        (["--pnyx-socket", "/p"], .Bleed { socket: .Some("/p") }),
+        (["--backend=pnyx", "--bleed-socket=/b"], .Bleed { socket: .Some("/b") }),
+        (["--backend=bleed", "--pnyx-socket=/p"], .Bleed { socket: .Some("/p") }),
         (["--niri-socket", "/n", "--wayland-display=wayland-7"], .Niri { niri_socket: .Some("/n"), wayland_display: .Some("wayland-7") }),
         (["--socket", "/s"], argos_at("/s")),
         (["--backend=argos", "--socket", "/s"], argos_at("/s")),
@@ -47,6 +51,7 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     let wrong: Vec<Vec<str>> = [
         ["--backend", "sway"], ["--backend", "argos"], ["--backend", "niri", "--socket", "/s"], ["--socket", "/s", "--niri-socket", "/n"],
         ["--backend", "bleed", "--socket", "/s"], ["--backend=niri", "--bleed-socket=/b"], ["--bleed-socket="],
+        ["--pnyx-socket="], ["--backend=niri", "--pnyx-socket=/p"], ["--pnyx-socket=/p", "--bleed-socket=/b"],
         ["--socket", ""], ["--niri-socket", ""], ["--wayland-display"],
     ]
     for options in wrong {
@@ -113,6 +118,7 @@ test "cli: look, run and mcp have defaults, and take the models" {
     }
     let serve: Vec<str> = ["mcp", "--socket", "/s"]
     assert parse_cli_args(serve)? == .Mcp { backend: argos_at("/s"), access: ModelAccess {}, setup: McpSetup {} }
+    assert parse_cli_args(args_of(serve, ["--target", "win:7"]))? is .Mcp { setup, .. } && setup == McpSetup { target: .Some(win7()) }
     for arg in ["--journal", "/j", "--escalate", "small"] { serve.push(arg.clone()) }
     for arg in models { serve.push(arg.clone()) }
     assert parse_cli_args(serve)? == .Mcp {

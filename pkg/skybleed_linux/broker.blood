@@ -590,12 +590,15 @@ priv fn run_broker(listen_at: Option<str>, backend: BackendChoice, signals: std.
             defer requests.close_drain({ move item => discard_bleed_request(move item) })
             let state = control.state.share()
             defer state.release_atomic()
+            let leases = std.sync.Shared.new_mutex(PnyxLeaseState {})
+            defer leases.release_mutex()
             scope {
                 let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-                for _ in 0..8 { workers.push(fork { serve_bleed_requests(requests, state) }) }
+                for _ in 0..8 { workers.push(fork { serve_bleed_worker(requests, state, leases) }) }
                 let result = provide { BleedTransportLive(requests), Desktop.Bleed(remote) } { try broker_until_signal(path, signals, control) }
                 requests.close()
                 for worker in move workers { worker.join_ok() }
+                release_leases(leases)
                 result?
             }
         }

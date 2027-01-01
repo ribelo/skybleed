@@ -94,6 +94,11 @@ priv fn serve_test_bleed(listener: std.os.Fd, cancel: () -> bool) -> TestBleedLo
             "handoff" => { log.handoff = raw.contains("\"win_id\":7,\"reason\":\"log in\""); r#"{"pending_req_id":9}"# }
             "takeover" => { log.takeover = raw.contains("\"client_id\":42"); "null" }
             "action" => { log.action = raw.contains("ToggleOverview"); "null" }
+            // A bleed from before seats.
+            "seats" => {
+                std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n")?
+                continue
+            }
             _ => { assert false; "null" }
         }
         let wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}\n"
@@ -396,6 +401,10 @@ test "R2 AF_UNIX bleed mid-pause cancellation sends an up before EOF and returns
 
 /// Test the actual Desktop layer, including the JSON handed to input_batch and stale/settled replies.
 priv layer ScaledBleed(scale: u32): BleedTransport {
+    fn has_human_seat(path: str) -> bool { false }
+    fn lease_get(win_id: u64) -> Option<PnyxLeaseEntry> { .None }
+    fn lease_put(win_id: u64, entry: PnyxLeaseEntry) {}
+    fn lease_drop(win_id: u64) {}
     fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) {
         let side = scale / 3
         (DesktopFrame { token: bleed_token(win_id, 7, side, side), width: side, height: side,
@@ -437,7 +446,7 @@ priv layer ScaledBleed(scale: u32): BleedTransport {
 
 test "bleed: 1x, 1.25x, 1.5x and 2x pointer gestures, padded guards, masks, stale and settle damage" {
     for scale in [120u32, 150, 180, 240] {
-        provide { ScaledBleed(scale), Desktop.Bleed("fixture") } {
+        provide { std.sys.Clock.Test, ScaledBleed(scale), Desktop.Bleed("fixture") } {
             let target = TargetId { value: "7" }
             let basis = Desktop.capture(target, true)?.token
             let a = scale.to_f64() / 20.0
@@ -467,7 +476,7 @@ test "bleed: per-axis floor, missing output, resize and scale changes invalidate
     assert bleed_axis(0, 150, 100) == 0.8 && bleed_axis(1, 240, 2) == 0.5
     assert output_scale_for([BleedOutput { output_id: 1, scale_x120: 240 }], 9) == 120
     assert output_scale_for([BleedOutput { output_id: 9, scale_x120: 0 }], 9) == 120
-    provide { ScaledBleed(150), Desktop.Bleed("fixture") } {
+    provide { std.sys.Clock.Test, ScaledBleed(150), Desktop.Bleed("fixture") } {
         let target = TargetId { value: "7" }
         let (_, captured) = bleed_basis(7, Desktop.capture(target, true)?.token)?
         for previous in [BleedGrid { physical_w: 75, ..captured }, BleedGrid { scale: 180, ..captured }] {

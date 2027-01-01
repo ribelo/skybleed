@@ -1,0 +1,302 @@
+/// A pnyx with an agent's seat in the human World, as far as leases go: one at a time, kept past the connection.
+namespace skybleed
+
+@derive(std.Json)
+priv struct TestLeaseAcquire { params: PnyxLeaseAcquire }
+
+@derive(std.Json)
+priv struct TestLeaseBatch { params: PnyxLeaseBatch }
+
+priv const TEST_WINDOWS: str = r#"[{"win_id":6,"world_id":1,"client_id":12,"rect":{"x":50,"y":60,"w":400,"h":200},"title":"board","app_id":"chess","focused":true},{"win_id":8,"world_id":1,"client_id":13,"rect":{"x":0,"y":0,"w":400,"h":200},"title":"board 2","app_id":"chess","focused":false},{"win_id":7,"world_id":2,"client_id":42,"rect":{"x":9,"y":8,"w":2,"h":1},"title":"own","app_id":"foot","focused":true},{"win_id":9,"world_id":3,"client_id":43,"rect":{"x":9,"y":8,"w":2,"h":1},"title":"foreign","app_id":"foot","focused":true}]"#
+
+/// Every lease call in order, with its params. A typed text steers what comes next: "expire" ends the lease, "expire-late" ends it
+/// once it is renewed, and "draw" has the top left corner change. `third` runs at the third batch.
+priv fn serve_test_pnyx(listener: std.os.Fd, third: () -> ()) -> Vec<(str, str)>
+    needs { std.sys.Net, std.sys.Unix, bwl.ScmSys } fails { std.sys.IoError, std.os.Errno, std.json.Bad }
+{
+    let pixels = Vec.filled<u8>(800 * 400 * 4, 9)
+    let memfd = bwl.memfd_from_bytes(c"skybleed-pnyx", pixels.view_of(), true)?
+    defer std.sys.Net.close_quiet(move memfd)
+    let log: Vec<(str, str)> = []
+    let live: Option<(u64, u64)> = .None
+    let (next, seq, batches) = (100u64, 10u64, 0u64)
+    let late = false
+    loop {
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").ends_with("\n") {
+            if std.sys.Net.recv_upto(peer, mut got, 65536)? == 0 { return log }
+        }
+        let raw = got.to_str() ?? ""
+        let method = std.json.decode<TestBleedRequest>(raw)?.method
+        if method.starts_with("input_lease_") { log.push((method.clone(), raw.clone())) }
+        let mine = live is .Some((id, _)) && raw.contains("\"grant_id\":$id")
+        let ended = r#""error":{"code":-32009,"message":"lease ended","data":{"LeaseEnded":{"reason":"expired"}}}"#
+        let attached = method == "shot"
+        let body = match method {
+            "status" => r#""result":{"principal_world_id":2}"#
+            "windows" => "\"result\":${TEST_WINDOWS.replace("\"win_id\":6,", "\"win_id\":6,\"damage_seq\":$seq,")}"
+            "wait" => r#""error":{"code":-32007,"message":"unknown world 1","data":{"UnknownWorld":{"world_id":1}}}"#
+            "seats" => r#""result":{"world_id":1,"focus_policy":"single_active","seats":[{"seat":1,"name":"agent-2","primary":false,"mine":true}]}"#
+            "shot" => {
+                let shot = BleedShot { width: 800, height: 400, stride: 3200, format: "rgba8", damage_seq: seq,
+                    damage_rects: [BleedRect { x: 0, y: 0, w: 10, h: 10 }], memfd_attached: true, blake3_hex: std.enc.hex_str(std.hash.blake3(pixels)) }
+                "\"result\":${std.json.encode(shot)}"
+            }
+            "input_lease_acquire" => {
+                let p = std.json.decode<TestLeaseAcquire>(raw)?.params
+                if live.is_some() { r#""error":{"code":-32008,"message":"lease conflict","data":{"LeaseConflict":{"with":"input_lease","holder":"self","free_seats":[]}}}"# }
+                else {
+                    next += 1
+                    live = .Some((next, p.win_id))
+                    "\"result\":{\"grant_id\":$next,\"win_id\":${p.win_id},\"handle\":\"a\",\"seat\":1,\"route\":\"real_seat\",\"support\":\"unverified\",\"classes\":[],\"region\":null,\"ttl_ms\":60000,\"bound\":{},\"seq\":$seq}"
+                }
+            }
+            "input_lease_renew" => if mine {
+                if late { live = .None; late = false }
+                r#""result":{"grant_id":1,"ttl_ms":60000}"#
+            } else { ended }
+            "input_lease_release" => if mine { live = .None; r#""result":{"released":{"keys":[],"buttons":[]}}"# } else { ended }
+            "input_lease_batch" => {
+                batches += 1
+                if batches == 3 { third() }
+                let p = std.json.decode<TestLeaseBatch>(raw)?.params
+                if !mine { ended }
+                else if p.expect_seq is .Some(expected) && expected != seq {
+                    "\"error\":{\"code\":-32010,\"message\":\"stale input target\",\"data\":{\"Stale\":{\"win_id\":6,\"expected_seq\":$expected,\"seq\":$seq}}}"
+                } else {
+                    for e in p.events {
+                        match e.text { "expire" => live = .None, "expire-late" => late = true, _ => () }
+                    }
+                    let answer = "\"result\":{\"applied\":${p.events.len()},\"total\":${p.events.len()},\"refused\":null,\"released\":{\"keys\":[],\"buttons\":[]},\"held\":{\"keys\":[],\"buttons\":[]},\"seq\":$seq}"
+                    if p.events.any(|e| e.text == "draw") { seq += 1 }
+                    answer
+                }
+            }
+            _ => { assert false; "" }
+        }
+        let wire = "{\"jsonrpc\":\"2.0\",\"id\":1,$body}\n"
+        if attached { assert bwl.scm_send_raw(peer.borrow().raw_fd(), std.bytes.of_str(wire), [memfd.borrow().raw_fd()])? == wire.len() }
+        else { std.sys.Net.send(peer, wire)? }
+    }
+}
+
+priv fn methods_from(log: Vec<(str, str)>, start: u64) -> Vec<str> {
+    [log[i].0.split("_")[2].clone() for i in start..log.len()]
+}
+
+priv fn exercise_leases() needs { Desktop, std.sys.Clock } fails { DesktopError } {
+    let (board, second) = (TargetId { value: "6" }, TargetId { value: "8" })
+    assert [t.id.value.clone() for t in Desktop.targets()?] == ["6", "8", "7"]
+    let basis = Desktop.capture(board, true)?.token
+    // The frame has two pixels for every logical one.
+    assert Desktop.act(board, basis, [.Click { x: 100.0, y: 60.0, clicks: 2 }], .WholeTarget)? is .Applied { applied: 1, proof: .Atomic, now } && now == basis
+    let start = std.sys.Clock.now()
+    assert Desktop.act(board, basis, [.Drag { x1: 100.0, y1: 60.0, x2: 740.0, y2: 60.0, steps: 2 }], .WholeTarget)? is .Applied { applied: 1, .. }
+    assert std.sys.Clock.now() - start >= 11 * 14_000_000
+    // Keys take more than the lease for the pointer allows.
+    assert Desktop.act(board, basis, [.Key { key: "A", mods: ["ctrl"] }, .Type { text: "draw" }], .None)? is .Applied { applied: 2, proof: .Unchecked, .. }
+    // pnyx refuses an agent's wait in the human World, so the sequence of the window tells.
+    let changed = Desktop.settle(board, basis, 0, 500, [])?
+    assert changed.quiet && changed.changed_rects == [Rect { x: 0, y: 0, width: 20, height: 20 }] && changed.token.opaque.starts_with("bleed:6:11:")
+    let from = std.sys.Clock.now()
+    let still = Desktop.settle(board, changed.token, 50, 500, [])?
+    assert still.quiet && still.changed_rects.is_empty()
+    assert std.sys.Clock.now() - from >= 50_000_000
+    assert !Desktop.settle(board, changed.token, 0, 30, [])?.quiet
+    // The corner changed: no matter for a region elsewhere, but for one there and for the whole window.
+    let far = InputGuard.Region { rects: [Rect { x: 300, y: 300, width: 20, height: 20 }] }
+    let near = InputGuard.Region { rects: [Rect { x: 10, y: 10, width: 20, height: 20 }] }
+    let click: Vec<DesktopEvent> = [.Click { x: 310.0, y: 310.0 }]
+    assert Desktop.act(board, basis, click, far)? is .Applied { applied: 1, now, .. } && now.opaque.starts_with("bleed:6:11:")
+    for guard in [near, .WholeTarget] {
+        assert Desktop.act(board, basis, click, guard)? is .Stale { applied: 0, changed, now }
+            && changed == [Rect { x: 0, y: 0, width: 20, height: 20 }] && now.opaque.starts_with("bleed:6:11:")
+    }
+    // The seat leases one window at a time.
+    let other = Desktop.capture(second, true)?.token
+    assert Desktop.act(second, other, [.Type { text: "expire" }], .None)? is .Applied { .. }
+    assert Desktop.act(second, other, [.Type { text: "expire-late" }], .None)? is .Applied { .. }
+    assert Desktop.act(second, other, [.Scroll { x: 2.0, y: 4.0, dx: 0.0, dy: 15.0 }, .Move { x: 4.0, y: 4.0 }], .None)? is .Applied { applied: 2, .. }
+    assert (try Desktop.act(second, other, [.Hold { button: .Some("left"), x: .Some(2.0), y: .Some(2.0) }], .None)) is .Err(.Unsupported { .. })
+}
+
+@timeout(ms: 30000)
+test "pnyx: a lease in the human World is taken once, kept, widened, moved, taken anew when it ended and given back at exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys } {
+        let dir = std.r#test.TempDir.with_prefix("pnyx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ctl")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let requests = std.sync.Channel.new<BleedRequest>(1)
+        defer requests.close_drain({ move item => discard_bleed_request(move item) })
+        let control = std.sync.Shared.new_atomic<u64>(0)
+        defer control.release_atomic()
+        let log = scope {
+            let server = fork { serve_test_pnyx(listener, { => () }) catch {
+                std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
+                std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
+                e => fail DesktopError.Protocol { detail: e.format() }
+            } }
+            let worker = fork { serve_bleed_requests(requests, control) }
+            let result = provide { BleedTransportLive(requests), Desktop.Bleed(path) } { try exercise_leases() }
+            requests.close()
+            worker.join_ok()
+            match move (try std.sys.Unix.connect(path)) {
+                .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                .Err(_) => assert false
+            }
+            let seen = server.join()?
+            result?
+            seen
+        }
+        assert log[0].1.contains(r#""params":{"win_id":6,"classes":["motion","buttons","scroll"],"ttl_ms":60000}"#)
+        let click = std.json.decode<TestLeaseBatch>(log[1].1)?.params
+        assert click.expect_seq == .Some(10) && click.events.len() == 2
+        assert click.events[1].pointer_kind == "click" && click.events[1].clicks == 2 && click.events[1].x == 50.0 && click.events[1].y == 30.0
+        // 320 logical pixels in moves of 32, and the lease of the click before.
+        assert log[2].0 == "input_lease_renew"
+        let end: u64 = 3
+        let drag: Vec<PnyxLeasedEvent> = []
+        while log[end].0 == "input_lease_batch" {
+            let b = std.json.decode<TestLeaseBatch>(log[end].1)?.params
+            assert b.grant_id == click.grant_id && b.expect_seq == (if end == 3 { .Some(10u64) } else { .None })
+            for e in b.events { drag.push(e.clone()) }
+            end += 1
+        }
+        // A machine too slow for 60 Hz sends several moves at once, but always all of them.
+        assert end > 5 && drag.len() == 13 && drag[1].pointer_kind == "down" && drag[12].pointer_kind == "up" && drag[12].x == 370.0
+        for i in 1..11u64 { assert drag[i + 1].pointer_kind == "move" && drag[i + 1].x == 50.0 + 32.0 * i.to_f64() }
+        assert methods_from(log, end) == [
+            "release", "acquire", "batch", "batch", // the key and the text
+            "renew", "batch", "batch", "renew", "batch", "renew", "batch", // fresh after a look, and stale twice
+            "acquire", "release", "acquire", "batch", // the other window
+            "renew", "acquire", "batch", // ended before the act
+            "release", "acquire", "batch", "batch", // wider, which takes the place of the lease that ends late
+            "release", // at exit
+        ]
+        assert log[end + 1].1.contains(r#"["focus","keys","motion","buttons","scroll"]"#)
+        let chord = std.json.decode<TestLeaseBatch>(log[end + 2].1)?.params.events
+        assert chord[1].key == "a" && chord[1].mods == ["Ctrl", "Shift"]
+        assert log[log.len() - 1].1.contains(r#""grant_id":105"#)
+    }
+}
+
+@timeout(ms: 30000)
+test "pnyx: a lease that ends between its renewal and the batch is taken anew, and a drag cancelled halfway gives its lease up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys } {
+        let dir = std.r#test.TempDir.with_prefix("pnyx-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ctl")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        for stops in [false, true] {
+            let requests = std.sync.Channel.new<BleedRequest>(1)
+            defer requests.close_drain({ move item => discard_bleed_request(move item) })
+            let control = RunControl.new()
+            defer control.close()
+            let gen = control.begin_run()
+            let state = control.state.share()
+            defer state.release_atomic()
+            let log = scope {
+                let server = fork { serve_test_pnyx(listener, { => if stops { let stop = RunControl.over(state.share()); defer stop.close(); let _ = stop.cancel(.Some(gen)) } }) catch {
+                    std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
+                    std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
+                    e => fail DesktopError.Protocol { detail: e.format() }
+                } }
+                let worker = fork { serve_bleed_requests(requests, state) }
+                provide { BleedTransportLive(requests), Desktop.Bleed(path) } {
+                    let board = TargetId { value: "6" }
+                    let basis = bleed_frame_token(6, 10, BleedGrid { width: 400, height: 200, physical_w: 400, physical_h: 200, scale: 120 })
+                    if stops {
+                        let broken = try Desktop.act(board, basis, [.Drag { x1: 1.0, y1: 1.0, x2: 90.0, y2: 1.0, button: "right" }], .None)
+                        assert broken is .Err(.Cancelled { released }) && released == ["right"]
+                    } else {
+                        assert (try Desktop.act(board, basis, [.Type { text: "expire-late" }], .None)) is .Ok(.Applied { .. })
+                        assert (try Desktop.act(board, basis, [.Type { text: "a" }], .None)) is .Ok(.Applied { .. })
+                    }
+                }
+                requests.close()
+                worker.join_ok()
+                match move (try std.sys.Unix.connect(path)) {
+                    .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                    .Err(_) => assert false
+                }
+                server.join()?
+            }
+            let want: Vec<str> = if stops { ["acquire", "batch", "batch", "batch", "release"] }
+                else { ["acquire", "batch", "renew", "batch", "acquire", "batch", "release"] }
+            assert methods_from(log, 0) == want
+        }
+    }
+}
+
+priv fn dragged(win_id: u64) -> bool needs { Desktop } {
+    let basis = bleed_frame_token(win_id, 10, BleedGrid { width: 400, height: 200, physical_w: 400, physical_h: 200, scale: 120 })
+    (try Desktop.act(TargetId { value: "$win_id" }, basis, [.Drag { x1: 1.0, y1: 1.0, x2: 90.0, y2: 1.0 }], .None)) is .Ok(.Applied { .. })
+}
+
+@timeout(ms: 30000)
+test "pnyx: of two acts at a time in the human World, the later waits until the drag of the earlier is done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys } {
+        let dir = std.r#test.TempDir.with_prefix("pnyx-two")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ctl")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let requests = std.sync.Channel.unbounded<BleedRequest>()
+        defer requests.close_drain({ move item => discard_bleed_request(move item) })
+        let state = std.sync.Shared.new_atomic<u64>(0)
+        defer state.release_atomic()
+        let leases = std.sync.Shared.new_mutex(PnyxLeaseState {})
+        defer leases.release_mutex()
+        let log = scope {
+            let server = fork { serve_test_pnyx(listener, { => () }) catch {
+                std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
+                std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
+                e => fail DesktopError.Protocol { detail: e.format() }
+            } }
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..2 { workers.push(fork { serve_bleed_worker(requests, state, leases) }) }
+            provide { BleedTransportLive(requests), Desktop.Bleed(path) } {
+                let first = fork { dragged(6) }
+                let second = fork { dragged(8) }
+                let done = (first.join_ok(), second.join_ok())
+                assert done == (true, true)
+            }
+            requests.close()
+            for worker in move workers { worker.join_ok() }
+            release_leases(leases)
+            match move (try std.sys.Unix.connect(path)) {
+                .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                .Err(_) => assert false
+            }
+            server.join()?
+        }
+        let grants: Vec<u64> = []
+        for (method, raw) in log { if method == "input_lease_batch" { grants.push(std.json.decode<TestLeaseBatch>(raw)?.params.grant_id) } }
+        let first = [g for g in grants if g == 101].len()
+        assert first > 2 && first < grants.len() && grants.slice(0, first).all(|g| g == 101) && grants.slice(first, grants.len()).all(|g| g == 102)
+    }
+}
+
+test "lease_plan: holds end in the act, a path keeps its duration, a shifted character keeps its key, and long text goes in parts" {
+    let scale = BleedScale {}
+    let path = lease_plan([.Path { points: [Pt { x: 0.0, y: 0.0 }, Pt { x: 10.0, y: 0.0 }, Pt { x: 10.0, y: 10.0 }], duration_ms: 280 }], scale)?
+    // 140 ms a side, in ten moves of 14.
+    assert path.len() == 22 && path[1].1 == 14_000_000 && path[10].2[0].x == 10.0 && path[20].2[0].y == 10.0
+    let held = lease_plan([.Hold { key: .Some("shift") }, .Hold { button: .Some("left"), x: .Some(3.0), y: .Some(4.0) }, .Release { button: .Some("left") }, .Release { key: .Some("shift") }], scale)?
+    assert held[0].2[1].key == "Shift" && held[0].2[1].action == "down" && held[3].2[1].action == "up"
+    assert held[2].2[1].pointer_kind == "up" && held[2].2[1].x == 3.0 && held[2].0 == 2
+    assert lease_classes(held) == ["focus", "keys", "motion", "buttons", "scroll"]
+    for bad in [DesktopEvent.Hold { key: .Some("a") }, .Key { key: "nokey" }, .Click { x: 0.0, y: 0.0, button: "side" }, .Scroll { x: 0.0, y: 0.0, dx: std.f64.NAN, dy: 0.0 }] {
+        assert (try lease_plan([bad.clone()], scale)).is_err()
+    }
+    assert lease_key("!") == ("1", true) && lease_key("Q") == ("q", true) && lease_key("esc") == ("Escape", false) && lease_key(" ") == ("Space", false)
+    let typed = lease_plan([.Click { x: 1.0, y: 1.0 }, .Type { text: "ł".repeat(3000) }], scale)?
+    assert typed.len() == 3 && typed[1].1 == CLICK_FOCUS_NS.to_u64() && typed[2].1 == 0 && typed[1].2[1].text.len() == 4096 && typed[2].2[1].text.len() == 1904
+    assert lease_classes(typed) == ["motion", "buttons", "scroll", "focus", "keys"]
+    assert lease_classes(lease_plan([.Type { text: "😀" }], scale)?) == ["focus", "keys", "text"]
+}
