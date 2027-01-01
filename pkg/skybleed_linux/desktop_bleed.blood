@@ -55,9 +55,9 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport, std.s
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
         let win_id = bleed_id(target)?
         let (seq, grid) = bleed_basis(win_id, basis)?
-        let (window, output_scale) = bleed_window(socket_path, win_id)?
+        let (window, projection) = bleed_window(socket_path, win_id)?
         let world_id = window.world_id
-        if bleed_grid(window, output_scale, grid.width, grid.height) != grid && !events.all(|e| e is .Release { .. }) {
+        if bleed_grid(window, projection, grid.width, grid.height) != grid && !events.all(|e| e is .Release { .. }) {
             return .Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: grid.width, height: grid.height }], now: basis.clone() }
         }
         if world_id == 1 && BleedTransport.has_human_seat(socket_path) { return leased_act(socket_path, win_id, seq, grid, events, guard)? }
@@ -120,10 +120,22 @@ priv fn output_scale_for(outputs: Vec<BleedOutput>, id: u64) -> u32 {
     120
 }
 
-priv fn bleed_window(path: str, win_id: u64) -> (BleedWindow, u32) needs { BleedTransport } fails { DesktopError } {
+/// How the `rect` of a window comes from its own size.
+@derive(Copy)
+priv struct BleedProjection { scale: u32, zoom: f64 }
+
+/// The magnification in the `rect` of `w`, or 0 when the status does not tell it: the overview fits every workspace by a factor
+/// of its own, and `zoom_factor` is not that one. Zoom leaves alone what is not drawn, and the projections of agent Worlds.
+priv fn bleed_zoom(status: BleedStatus, w: BleedWindow) -> f64 {
+    if w.occluded { return 1.0 }
+    if status.overview_active { return 0.0 }
+    if w.world_id == 1 { status.zoom_factor } else { 1.0 }
+}
+
+priv fn bleed_window(path: str, win_id: u64) -> (BleedWindow, BleedProjection) needs { BleedTransport } fails { DesktopError } {
     let status = bleed_status(path)?
     let windows = bleed_windows(path, status.principal_world_id)?
-    for w in windows { if w.win_id == win_id { return (w.clone(), output_scale_for(status.outputs, w.output_id)) } }
+    for w in windows { if w.win_id == win_id { return (w.clone(), BleedProjection { scale: output_scale_for(status.outputs, w.output_id), zoom: bleed_zoom(status, w) }) } }
     fail .NotFound { detail: "unknown window $win_id" }
 }
 
@@ -132,15 +144,24 @@ priv fn bleed_window(path: str, win_id: u64) -> (BleedWindow, u32) needs { Bleed
 @derive(Copy, std.Eq)
 priv struct BleedGrid { width: u32, height: u32, physical_w: u32, physical_h: u32, scale: u32 }
 
-priv fn bleed_grid(w: BleedWindow, scale: u32, width: u32, height: u32) -> BleedGrid {
-    BleedGrid { width, height, physical_w: w.rect.w, physical_h: w.rect.h, scale }
+priv fn bleed_grid(w: BleedWindow, p: BleedProjection, width: u32, height: u32) -> BleedGrid {
+    BleedGrid { width, height, physical_w: bleed_extent(w.rect.w, p.zoom, width), physical_h: bleed_extent(w.rect.h, p.zoom, height), scale: p.scale }
+}
+
+/// The length that pnyx drew as `shown` at `zoom`: input and damage know no zoom. pnyx rounds what it draws, so several lengths
+/// may come to `shown`, and that of the buffer is the right one among them. 0 stands for an unknown length.
+priv fn bleed_extent(shown: u32, zoom: f64, buffer: u32) -> u32 {
+    if !(zoom > 0.0) || shown == 0 { return 0 }
+    // The zoom is an f32 in pnyx, so a half may come out a little more.
+    if (buffer.to_f64() * zoom - shown.to_f64()).abs() <= 0.501 { return buffer }
+    std.num.clamp(std.f64.round(shown.to_f64() / zoom), 1.0, std.u32.MAX.to_f64()).to_u32()
 }
 
 priv fn bleed_capture(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) needs { BleedTransport } fails { DesktopError } {
-    let (window, scale) = bleed_window(path, win_id)?
+    let (window, projection) = bleed_window(path, win_id)?
     let (frame, damage) = BleedTransport.shot(path, win_id)?
     let (seq, _) = bleed_basis(win_id, frame.token)?
-    frame.token = bleed_frame_token(win_id, seq, bleed_grid(window, scale, frame.width, frame.height))
+    frame.token = bleed_frame_token(win_id, seq, bleed_grid(window, projection, frame.width, frame.height))
     (move frame, move damage)
 }
 

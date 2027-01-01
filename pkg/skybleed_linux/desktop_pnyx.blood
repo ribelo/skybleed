@@ -172,28 +172,31 @@ priv fn lease_classes(plan: Vec<(u64, u64, Vec<PnyxLeasedEvent>)>) -> Vec<str> {
     classes
 }
 
-/// Gives up a lease, which lets go of all that it holds down.
-priv fn lease_release(path: str, grant_id: u64) -> bool needs { BleedTransport } {
-    let answer = try BleedTransport.call(path, "input_lease_release", std.json.encode(PnyxLeaseRelease { grant_id }))
-    answer is .Ok(response) && response.error().is_none()
+/// Gives up a lease, which lets go of all that it holds down. Without an error it is over.
+priv fn lease_release(path: str, grant_id: u64) -> Option<jsonrpc.RpcError> needs { BleedTransport } fails { DesktopError } {
+    let response = BleedTransport.call(path, "input_lease_release", std.json.encode(PnyxLeaseRelease { grant_id }))?
+    if lease_ended(response) { .None } else { response.error().clone() }
 }
 
 /// A lease on `win_id` that allows `classes`: the one in hand, renewed, or a new one. It is the caller's until put back, so that
-/// no other act gives it up meanwhile.
+/// no other act gives it up meanwhile. An error puts back the one in hand, which pnyx may still keep alive.
 priv fn lease_grant(path: str, win_id: u64, classes: Vec<str>) -> PnyxLeaseEntry
     needs { BleedTransport, std.sys.Clock } fails { DesktopError, jsonrpc.RpcError }
 {
     let wanted = classes.clone()
     if BleedTransport.lease_get(win_id) is .Some(entry) && entry.path == path {
         BleedTransport.lease_drop(win_id)
+        let unsettled = true
+        defer { if unsettled { BleedTransport.lease_put(win_id, entry) } }
         if classes.all(|c| entry.classes.contains(c)) {
             let renewed = BleedTransport.call(path, "input_lease_renew", std.json.encode(PnyxLeaseRenew { grant_id: entry.grant_id, ttl_ms: LEASE_TTL_MS }))?
-            let .Some(e) = renewed.error() else { return entry.clone() }
+            let .Some(e) = renewed.error() else { unsettled = false; return entry.clone() }
             if e.code != PNYX_LEASE_ENDED { fail e.clone() }
         } else {
             for c in entry.classes { if !wanted.contains(c) { wanted.push(c.clone()) } }
-            let _ = lease_release(path, entry.grant_id)
+            if lease_release(path, entry.grant_id)? is .Some(e) { fail e.clone() }
         }
+        unsettled = false
     }
     let request = std.json.encode(PnyxLeaseAcquire { win_id, classes: wanted.clone(), ttl_ms: LEASE_TTL_MS })
     let until = monotonic_ms() + LEASE_WAIT_MS
@@ -210,14 +213,14 @@ priv fn lease_grant(path: str, win_id: u64, classes: Vec<str>) -> PnyxLeaseEntry
     }
 }
 
-/// Whether there was another lease to give up.
+/// Whether another lease was given up. One that pnyx may still keep alive goes back on the record.
 priv fn release_others(path: str, win_id: u64) -> bool needs { BleedTransport } fails { DesktopError } {
     let released = false
     for w in bleed_windows(path, 1)? {
         if w.win_id == win_id || w.world_id != 1 { continue }
         if BleedTransport.lease_get(w.win_id) is .Some(entry) && entry.path == path {
             BleedTransport.lease_drop(w.win_id)
-            if lease_release(path, entry.grant_id) { released = true }
+            if (try lease_release(path, entry.grant_id)) is .Ok(.None) { released = true } else { BleedTransport.lease_put(w.win_id, entry) }
         }
     }
     released
@@ -308,7 +311,7 @@ priv fn leased_act(path: str, win_id: u64, basis_seq: u64, grid: BleedGrid, even
     // Only the release of the lease lets go of what an earlier batch pressed when the act breaks off.
     let held: Vec<str> = []
     let ended = false
-    defer { if !held.is_empty() { let _ = lease_release(path, lease.grant_id) } else if !ended { BleedTransport.lease_put(win_id, lease) } }
+    defer { if !held.is_empty() { let _ = try lease_release(path, lease.grant_id) } else if !ended { BleedTransport.lease_put(win_id, lease) } }
     let (rebases, renewed) = (0u64, false)
     let (due, renewed_at) = (std.sys.Clock.now(), std.sys.Clock.now())
     let sent: u64 = 0

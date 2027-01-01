@@ -111,7 +111,7 @@ skybleed do --backend niri --max-steps 18 \
   - **Live-verified on Linux `x86_64` Wayland:**
     - **`DesktopArgos` (`--backend argos`):** direct `agent.sock` + `SCM_RIGHTS` memfd, atomic `expect_seq` + `input_batch`, `damage_rects` + exact pixel-diff rebase for Chromium `wl_shm`.
     - **`DesktopNiri` (`--backend niri`):** direct `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2, `zwp_virtual_keyboard_manager_v1`).
-    - **`Desktop.Bleed` (`--backend bleed`):** connects to [`pnyx`](https://github.com/ribelo/pnyx) Agent World control sockets over JSON-RPC + sealed `SCM_RIGHTS` memfd frames, atomic `input_batch` with region guard and ignore masks (CLI flag retains `--backend bleed` for compatibility with current binaries).
+    - **`Desktop.Bleed` (`--backend pnyx`, also `bleed`):** connects to [`pnyx`](https://github.com/ribelo/pnyx) Agent World control sockets (`--pnyx-socket`, `PNYX_SOCKET`) over JSON-RPC + sealed `SCM_RIGHTS` memfd frames, atomic `input_batch` with region guard and ignore masks. With `concurrent_seats` on, an agent also acts on windows of the human World through input leases on its own seat. `skybleed mcp --target ID` confines a server to one window.
   - **Implemented in tree (unit/CI-tested, not yet released or live-verified on physical desktops):**
     - **`DesktopHyprland` (`--backend hyprland`):** Hyprland IPC + `bwl` Wayland client (`pkg/skybleed_linux/desktop_hyprland.blood`).
     - **`skybleed_macos` (`pkg/skybleed_macos`):** native macOS ARM64 backend package (CI-tested in `.github/workflows/macos.yml`).
@@ -160,7 +160,7 @@ nix build --accept-flake-config --offline .#skybleed
 
 ## Known limitations
 
-- **Live-verified / released target:** Linux `x86_64` Wayland (`argos`, `niri`, and `pnyx` via `--backend bleed`). `DesktopHyprland`, `skybleed_macos` (ARM64), and `skybleed_win` (`x86_64`) are implemented in tree and covered by unit/CI checks, but are not yet live-verified on physical desktops or cut into binary releases.
+- **Live-verified / released target:** Linux `x86_64` Wayland (`argos`, `niri`, and `pnyx`). `DesktopHyprland`, `skybleed_macos` (ARM64), and `skybleed_win` (`x86_64`) are implemented in tree and covered by unit/CI checks, but are not yet live-verified on physical desktops or cut into binary releases.
 - `DesktopNiri` and `DesktopHyprland` rely on `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, and `zwp_virtual_keyboard_manager_v1`.
 - Optional local `d1-2B` Tier 0 sidecar (`sidecar/sidecar.py`) requires a CUDA GPU and PyTorch + `transformers`; OpenAI-compat local vision works with any vision model served by Ollama or LM Studio.
 

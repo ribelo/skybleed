@@ -487,3 +487,100 @@ test "bleed: per-axis floor, missing output, resize and scale changes invalidate
         }
     }
 }
+
+/// How pnyx shows a window of 801 by 603 pixels of the human World: `scene_extent` of its scene.blood rounds its size on the screen.
+@derive(Copy)
+priv struct ShownWindow { zoom: f64, drawn_at: f64, overview: bool = false, occluded: bool = false, seated: bool = true, density: u32 = 1 }
+
+priv fn shown_len(size: u32, by: f64) -> u32 { std.f64.round(size.to_f64() * by).to_u32() }
+
+/// Records the params of every input in `sent`.
+priv layer ZoomedPnyx(window: ShownWindow, sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): BleedTransport {
+    fn has_human_seat(path: str) -> bool { window.seated }
+    fn lease_get(win_id: u64) -> Option<PnyxLeaseEntry> { .None }
+    fn lease_put(win_id: u64, entry: PnyxLeaseEntry) {}
+    fn lease_drop(win_id: u64) {}
+    fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) {
+        let (w, h) = (801 * window.density, 603 * window.density)
+        (DesktopFrame { token: bleed_token(win_id, 7, w, h), width: w, height: h, rgba: [] }, [Rect { x: 700, y: 500, width: 40, height: 30 }])
+    }
+    fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError } {
+        let result = match method {
+            "status" => "{\"principal_world_id\":${if window.seated { 2u64 } else { 1 }},\"outputs\":[],\"overview_active\":${window.overview},\"zoom_factor\":${window.zoom}}"
+            "windows" => "[{\"win_id\":6,\"world_id\":1,\"client_id\":12,\"rect\":{\"x\":-50,\"y\":60,\"w\":${shown_len(801, window.drawn_at)},\"h\":${shown_len(603, window.drawn_at)}},\"title\":\"board\",\"app_id\":\"chess\",\"focused\":true,\"occluded\":${window.occluded}}]"
+            "wait" => std.json.encode(BleedWaited { satisfied: true, win_id: .Some(6), damage_seq: 7 })
+            "input_lease_acquire" => r#"{"grant_id":1,"win_id":6,"seat":1,"seq":7}"#
+            "input_lease_batch" => {
+                sent.with_mutex { mut s => s.push(params.clone()) }
+                let batch = std.json.decode<PnyxLeaseBatch>(params) catch { _ => fail .Protocol { detail: "batch" } }
+                "{\"applied\":${batch.events.len()},\"total\":${batch.events.len()},\"refused\":null,\"seq\":7}"
+            }
+            "input_batch" => {
+                sent.with_mutex { mut s => s.push(params.clone()) }
+                let batch = std.json.decode<BleedBatch>(params) catch { _ => fail .Protocol { detail: "batch" } }
+                std.json.encode(BleedApplied { applied: batch.steps.len().to_u32(), aborted: false, damage_seq: 7 })
+            }
+            _ => fail .Protocol { detail: "unexpected $method" }
+        }
+        try { jsonrpc.parse_response_view_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}", jsonrpc.Options.default())?.to_response()? } catch { _ => fail .Protocol { detail: "response" } }
+    }
+}
+
+test "pnyx: a click, a guard and damage keep to the window's own pixels at 0.5x, 2x, in the overview and off the screen" {
+    let views: Vec<ShownWindow> = [
+        ShownWindow { zoom: 1.0, drawn_at: 1.0 }, ShownWindow { zoom: 0.5, drawn_at: 0.5 }, ShownWindow { zoom: 2.0, drawn_at: 2.0 },
+        ShownWindow { zoom: 0.55, drawn_at: 0.55 }, ShownWindow { zoom: 1.25, drawn_at: 1.25 },
+        // The overview has a zoom that the status does not give, and what is not drawn keeps its own size.
+        ShownWindow { zoom: 1.0, drawn_at: 0.43, overview: true }, ShownWindow { zoom: 2.0, drawn_at: 0.43, overview: true },
+        ShownWindow { zoom: 0.5, drawn_at: 1.0, occluded: true }, ShownWindow { zoom: 2.0, drawn_at: 1.0, overview: true, occluded: true },
+    ]
+    for shown in views {
+        for seated in [true, false] {
+            let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer sent.release_mutex()
+            provide { std.sys.Clock.Test, ZoomedPnyx(ShownWindow { seated, ..shown }, sent), Desktop.Bleed("fixture") } {
+                let target = TargetId { value: "6" }
+                let basis = Desktop.capture(target, false)?.token
+                // The same token at every zoom, so that a change of it makes no frame stale.
+                assert basis.opaque == (if shown.overview && !shown.occluded { "bleed:6:7:801:603:0:0:120" } else { "bleed:6:7:801:603:801:603:120" })
+                let guard = InputGuard.Region { rects: [Rect { x: 780, y: 590, width: 20, height: 12 }] }
+                assert Desktop.act(target, basis, [.Click { x: 790.0, y: 600.0 }], guard)? is .Applied { applied: 1, proof: .Atomic, .. }
+                let raw = sent.with_mutex { mut s => s[0].clone() }
+                if seated {
+                    let batch = std.json.decode<PnyxLeaseBatch>(raw)?
+                    assert batch.events.len() == 2 && batch.events.all(|e| e.x == 790.0 && e.y == 600.0)
+                } else {
+                    let batch = std.json.decode<BleedBatch>(raw)?
+                    assert batch.steps[0] == .PointerMotion { world_id: 1, x: 790.0, y: 600.0 }
+                    assert batch.guard_rect == .Some(BleedRect { x: 780, y: 590, w: 20, h: 12 }) && batch.guard_margin == GUARD_MARGIN.to_u32()
+                }
+                let (_, grid) = bleed_basis(6, basis)?
+                let settled = Desktop.settle(target, bleed_frame_token(6, 6, grid), 0, 100, [])?
+                assert !settled.damage_overflow && settled.changed_rects == [Rect { x: 700, y: 500, width: 40, height: 30 }]
+            }
+        }
+    }
+}
+
+test "pnyx: a buffer of twice the density keeps its ratio at 0.5x and 2x, and every length comes back from its rounding" {
+    for zoom in [0.5f64, 1.0, 2.0] {
+        let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer sent.release_mutex()
+        provide { std.sys.Clock.Test, ZoomedPnyx(ShownWindow { zoom, drawn_at: zoom, density: 2 }, sent), Desktop.Bleed("fixture") } {
+            let target = TargetId { value: "6" }
+            let basis = Desktop.capture(target, false)?.token
+            assert Desktop.act(target, basis, [.Move { x: 1580.0, y: 1200.0 }], .None)? is .Applied { .. }
+            let at = std.json.decode<PnyxLeaseBatch>(sent.with_mutex { mut s => s[0].clone() })?.events[0].clone()
+            // Half of a pixel on the screen is one of the window at 0.5x.
+            assert (at.x - 790.0).abs() <= 1.0 && (at.y - 600.0).abs() <= 1.0
+        }
+    }
+    for size in 1..2000u32 {
+        for zoom in [0.5f64, 0.55, 0.8, 1.0, 1.25, 2.0, 8.0] {
+            let drawn = std.num.max(1, shown_len(size, zoom))
+            assert bleed_extent(drawn, zoom, size) == size
+            assert (bleed_extent(drawn, zoom, size * 4).to_f64() - size.to_f64()).abs() <= 0.5 / zoom + 0.5
+        }
+    }
+    assert bleed_extent(400, 0.0, 800) == 0 && bleed_extent(0, 1.0, 800) == 0
+}

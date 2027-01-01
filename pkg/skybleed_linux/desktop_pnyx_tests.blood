@@ -300,3 +300,124 @@ test "lease_plan: holds end in the act, a path keeps its duration, a shifted cha
     assert lease_classes(typed) == ["motion", "buttons", "scroll", "focus", "keys"]
     assert lease_classes(lease_plan([.Type { text: "😀" }], scale)?) == ["focus", "keys", "text"]
 }
+
+/// What a scripted pnyx does with the lease calls. `trouble` names how the next renewals and releases fail: "io", "refused" or
+/// "ended", and "" for none.
+priv struct LeaseScript {
+    grants: Map<u64, PnyxLeaseEntry> = Map.new()
+    trouble: str = ""
+    calls: Vec<str> = []
+}
+
+priv layer ScriptedLeases(script: std.sync.Shared<std.sync.Mutex<LeaseScript>>): BleedTransport {
+    fn has_human_seat(path: str) -> bool { true }
+    fn lease_get(win_id: u64) -> Option<PnyxLeaseEntry> { script.with_mutex { mut s => s.grants.lookup(win_id) } }
+    fn lease_put(win_id: u64, entry: PnyxLeaseEntry) { script.with_mutex { mut s => s.grants.insert(win_id, entry.clone()) } }
+    fn lease_drop(win_id: u64) { script.with_mutex { mut s => { let _ = s.grants.remove(win_id) } } }
+    fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) fails { DesktopError } { fail .Protocol { detail: "no shot here" } }
+    fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError } {
+        let trouble = script.with_mutex { mut s => s.calls.push(method.clone()); s.trouble.clone() }
+        let body = match method {
+            "windows" => "\"result\":$TEST_WINDOWS"
+            "input_lease_acquire" => r#""result":{"grant_id":900,"win_id":6,"seat":1,"seq":10}"#
+            _ => match trouble {
+                "io" => fail .Io { detail: "gone" }
+                "refused" => r#""error":{"code":-32004,"message":"blocked"}"#
+                "ended" => r#""error":{"code":-32009,"message":"lease ended"}"#
+                _ => r#""result":{}"#
+            }
+        }
+        try { jsonrpc.parse_response_view_with("{\"jsonrpc\":\"2.0\",\"id\":1,$body}", jsonrpc.Options.default())?.to_response()? } catch { _ => fail .Protocol { detail: "response" } }
+    }
+}
+
+priv fn grant_of(script: std.sync.Shared<std.sync.Mutex<LeaseScript>>, win_id: u64) -> Option<u64> {
+    script.with_mutex { mut s => if s.grants.lookup(win_id) is .Some(entry) { .Some(entry.grant_id) } else { .None } }
+}
+
+test "pnyx: a lease stays on the record when its renewal or its release fails, and leaves it when pnyx says that it is over" {
+    let script = std.sync.Shared.new_mutex(LeaseScript {})
+    defer script.release_mutex()
+    provide { std.sys.Clock.Test, ScriptedLeases(script) } {
+        let motion: Vec<str> = ["motion"]
+        // The lease in hand is renewed for what it allows, and released for more.
+        for wanted in [motion.clone(), ["keys"]] {
+            for trouble in ["io", "refused", "ended", ""] {
+                let held = PnyxLeaseEntry { path: "ctl", grant_id: 41, classes: motion.clone() }
+                script.with_mutex { mut s => s.trouble = trouble.clone(); s.calls.clear(); s.grants.insert(6, held.clone()) }
+                let got: Option<PnyxLeaseEntry> = try lease_grant("ctl", 6, wanted)
+                let calls = script.with_mutex { mut s => s.calls.clone() }
+                assert calls[0] == (if wanted == motion { "input_lease_renew" } else { "input_lease_release" })
+                if trouble is "io" | "refused" {
+                    assert got.is_none() && calls.len() == 1 && grant_of(script, 6) == .Some(41)
+                } else {
+                    let renewed = trouble == "" && wanted == motion
+                    // It is the caller's now, who puts it back.
+                    assert got is .Some(entry) && entry.grant_id == (if renewed { 41u64 } else { 900 }) && grant_of(script, 6).is_none()
+                }
+            }
+        }
+    }
+}
+
+test "pnyx: moving on to another window forgets a lease only once pnyx gave it up" {
+    let script = std.sync.Shared.new_mutex(LeaseScript {})
+    defer script.release_mutex()
+    provide { ScriptedLeases(script) } {
+        for trouble in ["io", "refused", "ended", ""] {
+            script.with_mutex { mut s => s.trouble = trouble.clone(); s.grants.insert(8, PnyxLeaseEntry { path: "ctl", grant_id: 42 }) }
+            let gone = trouble is "ended" | ""
+            assert release_others("ctl", 6)? == gone
+            assert grant_of(script, 8) == (if gone { .None } else { .Some(42u64) })
+        }
+    }
+}
+
+/// Answers `count` lease calls by their grant: 1 and 5 by hanging up, 3 with its end, 4 with a refusal, and others with success.
+priv fn serve_lease_trouble(listener: std.os.Fd, count: u64) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError }
+{
+    let asked: Vec<u64> = []
+    while asked.len() < count {
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").ends_with("\n") { if std.sys.Net.recv_upto(peer, mut got, 4096)? == 0 { break } }
+        let raw = got.to_str() ?? ""
+        let id: u64 = for n in 1..6u64 { if raw.contains("\"grant_id\":$n") { break n } } else { 0 }
+        asked.push(id)
+        let body = match id {
+            1 | 5 => continue
+            3 => r#""error":{"code":-32009,"message":"lease ended"}"#
+            4 => r#""error":{"code":-32004,"message":"blocked"}"#
+            _ => r#""result":{}"#
+        }
+        std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,$body}\n")?
+    }
+    asked
+}
+
+@timeout(ms: 20000)
+test "pnyx: one lease that fails keeps no other from its renewal or its release, and only those that are over are forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys } {
+        let dir = std.r#test.TempDir.with_prefix("pnyx-trouble")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ctl")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        for releases in [false, true] {
+            // A lease that was renewed stays, and one that was released does not.
+            let left: Vec<u64> = if releases { [1, 4, 5] } else { [1, 2, 4, 5] }
+            let leases = std.sync.Shared.new_mutex(PnyxLeaseState {})
+            defer leases.release_mutex()
+            leases.with_mutex { mut s => for n in 1..6u64 { s.grants.insert(n + 10, PnyxLeaseEntry { path: path.clone(), grant_id: n }) } }
+            let asked = scope {
+                let server = fork { serve_lease_trouble(listener, 5) catch { e => fail DesktopError.Io { detail: e.kind.message() } } }
+                if releases { release_leases(leases) } else { renew_leases(leases) }
+                server.join()?
+            }
+            let kept = [grant_id for (_, _, grant_id) in cached_leases(leases)]
+            for n in 1..6u64 { assert asked.contains(n) && kept.contains(n) == left.contains(n) }
+        }
+    }
+}

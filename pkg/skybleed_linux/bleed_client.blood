@@ -32,6 +32,8 @@ priv struct BleedWindow {
     app_id: str
     title: str
     focused: bool
+    /// Not drawn anywhere. Else pnyx gives the rectangle on the screen as `rect`, with the zoom in it.
+    occluded: bool = false
     damage_seq: u64 = 0
 }
 
@@ -288,7 +290,7 @@ priv fn bleed_result<T: std.Json>(response: jsonrpc.Response) -> T fails { Deskt
 priv struct BleedOutput { output_id: u64, scale_x120: u32 }
 
 @derive(std.Json)
-priv struct BleedStatus { principal_world_id: u64 = 1, outputs: Vec<BleedOutput> = [] }
+priv struct BleedStatus { principal_world_id: u64 = 1, outputs: Vec<BleedOutput> = [], overview_active: bool = false, zoom_factor: f64 = 1.0 }
 
 priv fn bleed_status(path: str) -> BleedStatus needs { BleedTransport } fails { DesktopError } {
     bleed_result(BleedTransport.call(path, "status", "{}")?)?
@@ -412,29 +414,35 @@ priv fn cached_leases(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>) -
     leases.with_mutex { mut s => [(win_id, entry.path.clone(), entry.grant_id) for (win_id, entry) in s.grants.entries()] }
 }
 
+/// Whether `response` to a renewal or a release says that the lease is over. Any other error leaves it alive in pnyx.
+priv fn lease_ended(response: jsonrpc.Response) -> bool { response.error() is .Some(e) && e.code == PNYX_LEASE_ENDED }
+
+/// Takes `grant_id` off the record, unless the window has another lease by now.
+priv fn forget_lease(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>, win_id: u64, grant_id: u64) {
+    leases.with_mutex { mut s =>
+        if s.grants.get_view(win_id) is .Some(entry) && entry.grant_id == grant_id { let _ = s.grants.remove(win_id) }
+    }
+}
+
 priv fn renew_leases(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>)
     needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
 {
     for (win_id, path, grant_id) in cached_leases(leases) {
         let params = std.json.encode(PnyxLeaseRenew { grant_id, ttl_ms: LEASE_TTL_MS })
         let answer = try lease_call(path, "input_lease_renew", params, LEASE_REPLY_MS)
-        if answer is .Ok(response) && response.error() is .Some(_) {
-            leases.with_mutex { mut s =>
-                if s.grants.get_view(win_id) is .Some(entry) && entry.grant_id == grant_id { let _ = s.grants.remove(win_id) }
-            }
-        }
+        if answer is .Ok(response) && lease_ended(response) { forget_lease(leases, win_id, grant_id) }
     }
 }
 
-/// pnyx keeps a lease past its connection, so a worker that ends gives back what it took.
+/// pnyx keeps a lease past its connection, so a worker that ends gives back what it took. One that fails holds up no other, and
+/// stays on the record.
 priv fn release_leases(leases: std.sync.Shared<std.sync.Mutex<PnyxLeaseState>>)
     needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bwl.ScmSys }
 {
-    for (_, path, grant_id) in cached_leases(leases) {
-        // A compositor that is gone took its leases along.
-        if (try lease_call(path, "input_lease_release", std.json.encode(PnyxLeaseRelease { grant_id }), LEASE_EXIT_MS)) is .Err(_) { break }
+    for (win_id, path, grant_id) in cached_leases(leases) {
+        let answer = try lease_call(path, "input_lease_release", std.json.encode(PnyxLeaseRelease { grant_id }), LEASE_EXIT_MS)
+        if answer is .Ok(response) && (response.error().is_none() || lease_ended(response)) { forget_lease(leases, win_id, grant_id) }
     }
-    leases.with_mutex { mut s => s.grants.clear() }
 }
 
 priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>, state: std.sync.Shared<std.sync.Atomic<u64>>)
